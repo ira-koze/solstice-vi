@@ -16,10 +16,10 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 - `CARRY.md`: earlier Darner features brought to `base-next`. Topics: port PRs, carry list, switches.
 - `PARITY.md`: checks before `base-next` replaces `main`. Topics: parity checklist, switch-over.
 - `README.md`: Solstice VI overview, quick start, presets, and highlights. Topics: download, quick start, presets, Solstice Studio, FAQ, licence.
-- `ROADMAP.md`: Wave 33 release status, community testing priorities, and Wave 1–33 history. Topics: roadmap, milestones, benchmarks, wave history.
+- `ROADMAP.md`: Wave 34 release status, Wave 35 candidates, community testing priorities, and Wave 1–34 history. Topics: roadmap, milestones, benchmarks, wave history.
 - `SECURITY.md`: safety boundaries, loopback/allowlist guarantees, and private vulnerability reporting. Topics: security, privacy, boundaries, legal.
 - `SUPPORT.md`: how to get setup help, triage crashes, or submit F11 forensics and FPS benchmarks. Topics: support, troubleshooting, feedback.
-- `NOTICE.md`: upstream projects and licences. Topics: licence, upstream, attribution, Solstice VI Wave 1–33 credits.
+- `NOTICE.md`: upstream projects and licences. Topics: licence, upstream, attribution, Solstice VI Wave 1–34 credits.
 - `CREDITS.md`: contributors and Solstice VI ecosystem credits. Topics: credits, authors, 34-mod catalog.
 - `THIRD-PARTY-NOTICES.md`: licence texts for code adapted from other projects. Topics: licence, BCPack BC2, attribution.
 
@@ -46,7 +46,7 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 - `native/`: direct in-process Windows DirectX 12 native runtime (`darner_native.dll`, `darner-native.exe`) and TrueKeys KBM (`native/truekeys/`). Topics: native renderer, 4-way lighting split, spins, masked stores, OpenSix VFS, F1/F3/F4/F11.
 - `shaders/`: replacement shaders. Topics: replacement HLSL, shaders by hash.
 - `locales/`: translated UI strings. Topics: translations, languages, i18n.
-- `scripts/`: portable Windows readiness and helper scripts. Topics: readiness check, ReBAR, SDK verification.
+- `scripts/`: portable Windows readiness (`check-ready.ps1`) and README screenshot showcase (`capture-showcase.ps1`) helpers. Topics: readiness check, ReBAR, SDK verification, screenshots, showcase.
 
 ## Tools
 
