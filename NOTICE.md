@@ -116,7 +116,7 @@ Darner's own contributors are in the git history.
 
 ## Solstice VI Additions (Waves 1–34)
 
-Solstice VI (`github.com/ira-koze/solstice-vi`) builds directly on Darner (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later) and Hustler (`git.gtahub.st/skodar/CoinTosser`, GPL-3.0-or-later) and incorporates findings, patches, and architectural ports from the following open-source projects (all credited in [CREDITS.md](CREDITS.md) and in-game F1 > Credits):
+Solstice VI (`github.com/ira-koze/solstice-vi` · `git.gtahub.st/lisanalgaib/solstice-vi`) builds directly on Darner (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later) and Hustler (`git.gtahub.st/skodar/CoinTosser`, GPL-3.0-or-later) and incorporates findings, patches, and architectural ports from the following open-source projects (all credited in [CREDITS.md](CREDITS.md) and in-game F1 > Credits):
 
 - **hustler-amd** by Macko (`git.gtahub.st/Macko/hustler-amd`, GPL-3.0-or-later): surgical AMD RDNA 2 conformance (`PerUav` coherence, `FINITE_PRODUCTS`, Wave64 shader lowering), FSR 3.1.6 Frame Generation slot isolation (`between_car`), double-pane glass normal unification (`panes`), lifted FPS cap, high-speed `> 100 km/h` texture-mip throttle lift (`engine/at_speed.rs`, PR #112 `8a309695`), and concurrent listener-removal UAF serialization (`engine/listeners.rs`, PR #108 `2e944125`).
 - **VCRR** by sh4rron (`github.com/sh4rron/vcrr`, GPL-3.0-or-later): settled-PSO `AtomicPtr` fast-path, per-list CBV raw-SRV dedup, 32-entry batched descriptor seqlock gathers, hoisted bind plan, full-res reflection grid guard, and 30-frame FG hitch recovery.

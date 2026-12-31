@@ -118,6 +118,6 @@ Run `darner.exe zip-logs` (or press **F11** in-game to capture a 12-frame forens
 
 ## Project links
 
-[Solstice Studio source](apps/solstice-studio/) · [Native Launcher source](apps/solstice-launcher/) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Get help](SUPPORT.md) · [Report a security issue](SECURITY.md#report-a-security-or-safety-issue)
+[GitHub](https://github.com/ira-koze/solstice-vi) · [GTAHub mirror](https://git.gtahub.st/lisanalgaib/solstice-vi) · [Solstice Studio source](apps/solstice-studio/) · [Native Launcher source](apps/solstice-launcher/) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Get help](SUPPORT.md) · [Report a security issue](SECURITY.md#report-a-security-or-safety-issue)
 
 [GPL-3.0](LICENSE) · [Upstream notices](NOTICE.md) · [Full credits](CREDITS.md) · [Support development on Ko-fi](https://ko-fi.com/hrntirakoze)
