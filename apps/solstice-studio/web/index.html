@@ -1,0 +1,875 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Solstice Studio</title>
+  <script>
+    (() => {
+      try {
+        const valid = ["obsidian", "leonida", "vice", "ocean", "crimson", "daylight"];
+        const saved = localStorage.getItem("solstice_theme");
+        if (saved && valid.includes(saved)) {
+          document.documentElement.dataset.theme = saved;
+        }
+        if (window.__SOLSTICE_DESKTOP__ && window.__SOLSTICE_DESKTOP__.isNative) {
+          document.documentElement.dataset.solsticeDesktop = "true";
+          document.documentElement.classList.add("is-solstice-desktop");
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23e0b05c'/%3E%3Cstop offset='1' stop-color='%23c48a34'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='%2307080a'/%3E%3Crect x='2' y='2' width='60' height='60' rx='13' fill='none' stroke='rgba(224,176,92,0.34)' stroke-width='2'/%3E%3Cpath d='M14 31 A18 18 0 0 1 50 31 L42.5 31 A10.5 10.5 0 0 0 21.5 31 Z' fill='url(%23g)'/%3E%3Cpath d='M18.5 40 A15.5 15.5 0 0 0 45.5 40 L40.5 40 A10.5 10.5 0 0 1 23.5 40 Z' fill='%23e0b05c' opacity='0.48'/%3E%3Crect x='10' y='33.2' width='44' height='3.8' rx='1.9' fill='%23edeff4'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar" data-drag-region>
+    <div class="topbar-inner" data-drag-region>
+      <button type="button" class="brand" id="brand-home" aria-label="Solstice home" title="Home">
+        <svg class="brand-svg" viewBox="0 0 40 36" width="34" height="31" aria-hidden="true">
+          <path fill="currentColor" d="M3 18a17 17 0 0 1 34 0H3Zm-1 2h36v3H2zm4 5h28v2.8H6zm4 4.8h20v2.4H10z"/>
+        </svg>
+        <span class="brand-wordmark">Solstice</span>
+      </button>
+      <nav class="seg-nav no-drag" id="main-nav" role="tablist" aria-label="Main navigation">
+        <span class="seg-indicator" id="nav-indicator" aria-hidden="true"></span>
+        <button class="seg-btn active" data-tab="play" role="tab" aria-selected="true" type="button">Play</button>
+        <button class="seg-btn" data-tab="settings" role="tab" aria-selected="false" type="button">
+          Settings <span class="seg-dot hidden" id="nav-draft-dot" aria-hidden="true"></span>
+        </button>
+        <button class="seg-btn" data-tab="controls" role="tab" aria-selected="false" type="button">Controls <span class="seg-dot hidden" id="nav-controls-dot" aria-hidden="true"></span></button>
+        <button class="seg-btn" data-tab="saves" role="tab" aria-selected="false" type="button">Saves</button>
+        <button class="seg-btn" data-tab="mods" role="tab" aria-selected="false" type="button">
+          Mods <span class="seg-count tabular" id="nav-mod-badge"></span>
+        </button>
+      </nav>
+      <div class="pop-anchor tool-wrap no-drag">
+        <button type="button" id="btn-tools" aria-expanded="false" aria-controls="tools-popover">
+          <span id="tools-label">Tools</span><span data-icon="down"></span><span class="seg-count" id="debug-mod-badge"></span>
+        </button>
+        <div class="popover hidden" id="tools-popover" aria-label="Tools">
+          <div class="menu-list">
+            <button type="button" class="menu-item" data-destination="benchmark"><span data-icon="activity"></span>Benchmark</button>
+            <button type="button" class="menu-item" data-destination="system"><span data-icon="chip"></span>System</button>
+            <hr>
+            <button type="button" class="menu-item" id="btn-folders-popover" aria-expanded="false" aria-controls="folders-popover"><span data-icon="folder"></span>Quick folders<span data-icon="right"></span></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="caption-space" data-drag-region></div>
+      <div class="topbar-right" data-drag-region>
+        <button class="cmd-trigger no-drag" id="btn-cmd-open" type="button" aria-label="Search commands (Ctrl+K)" title="Search commands (Ctrl+K)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5" />
+            <path d="M10.7 10.7L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span class="cmd-trigger-lbl">Search</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+
+        
+        <div class="pop-anchor no-drag">
+          <div class="popover pop-right hidden" id="folders-popover" role="region" aria-label="Quick folders">
+            <div class="popover-head">
+              <span class="popover-title">Quick folders</span>
+              <span class="muted-sm" id="folders-bridge-mode">Explorer</span>
+            </div>
+            <div class="menu-list">
+              <button class="menu-item" data-open-path="runtime" type="button">
+                <span>Runtime folder</span><code class="tabular">darner-run</code>
+              </button>
+              <button class="menu-item" data-open-path="saves" type="button">
+                <span>Save files</span><code class="tabular">saves</code>
+              </button>
+              <button class="menu-item" data-open-path="mods" type="button">
+                <span>Mods &amp; vicerpf</span><code class="tabular">mods</code>
+              </button>
+              <button class="menu-item" data-open-path="captures" type="button">
+                <span>F11 captures</span><code class="tabular">captures</code>
+              </button>
+              <button class="menu-item" data-open-path="logs" type="button">
+                <span>Runtime logs</span><code class="tabular">logs</code>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        
+        <div class="pop-anchor no-drag">
+          <button class="icon-btn" id="btn-theme-popover" aria-label="Change theme" type="button" aria-expanded="false" aria-controls="theme-popover" title="Change theme">
+            <span data-icon="palette"></span>
+          </button>
+          <div class="popover pop-right hidden" id="theme-popover" role="region" aria-label="Theme palette">
+            <div class="popover-head">
+              <span class="popover-title">Appearance</span>
+              <span class="muted-sm" id="theme-active-name">Obsidian</span>
+            </div>
+            <div class="theme-grid-pop" id="theme-popover-grid"></div>
+          </div>
+        </div>
+
+        
+        <div id="solstice-win-controls" class="solstice-win-controls no-drag" data-window-controls aria-label="Window controls">
+          <button class="win-ctrl-btn" id="win-btn-min" data-win-action="min" type="button" title="Minimize" aria-label="Minimize">
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2" /></svg>
+          </button>
+          <button class="win-ctrl-btn" id="win-btn-max" data-win-action="max" type="button" title="Maximize" aria-label="Maximize">
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2" /></svg>
+          </button>
+          <button class="win-ctrl-btn win-close" id="win-btn-close" data-win-action="close" type="button" title="Close" aria-label="Close">
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.25" /></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="stage">
+    <section class="view active" id="tab-play" role="tabpanel">
+      <div class="play-container">
+        <div class="hero-stage" id="hero-stage">
+          <canvas id="leonida-canvas" class="leonida-canvas" aria-hidden="true"></canvas>
+          <div class="hero-scrim" aria-hidden="true"></div>
+          <div class="hero-content">
+            <div class="dock-status-group">
+              <span class="status-led" id="dock-status-led"></span>
+              <span class="dock-eyebrow tabular" id="hero-status-line" role="status">Checking runtime</span>
+            </div>
+            <h1 class="dock-title" aria-label="Solstice VI">
+              <svg viewBox="0 0 500 86" role="img" aria-hidden="true">
+                <defs>
+                  <linearGradient id="title-gold" x1="0" x2="0" y2="1">
+                    <stop stop-color="var(--sun-ink)"/>
+                    <stop offset="1" stop-color="var(--sun-edge)"/>
+                  </linearGradient>
+                  <path id="s-type" d="M48 15Q48 0 32 0H17Q1 0 1 16V25Q1 35 10 41L28 53Q31 55 31 59V63Q31 68 26 68H23Q18 68 18 63V54H0V67Q0 82 16 82H32Q49 82 49 66V55Q49 46 40 40L22 28Q19 26 19 22V19Q19 14 24 14H26Q31 14 31 19V26H48Z"/>
+                </defs>
+                <g transform="translate(13 2) skewX(-8)" fill="#fffaf1">
+                  <use href="#s-type"/>
+                  <path fill-rule="evenodd" d="M55 17Q55 0 72 0H89Q106 0 106 17V65Q106 82 89 82H72Q55 82 55 65ZM73 20V62Q73 67 78 67H83Q88 67 88 62V20Q88 15 83 15H78Q73 15 73 20Z"/>
+                  <path d="M113 0H132V66H156V82H113Z"/>
+                  <use href="#s-type" x="160"/>
+                  <path d="M213 0H264V16H248V82H229V16H213ZM270 0H289V82H270Z"/>
+                  <path d="M346 30H328V20Q328 15 323 15H319Q314 15 314 20V62Q314 67 319 67H323Q328 67 328 62V51H346V65Q346 82 329 82H313Q296 82 296 65V17Q296 0 313 0H329Q346 0 346 17Z"/>
+                  <path d="M353 0H397V16H371V33H393V48H371V66H397V82H353Z"/>
+                  <path fill="url(#title-gold)" d="M411 0H431L438 59L446 0H465L451 82H425ZM471 0H490V82H471Z"/>
+                </g>
+              </svg>
+            </h1>
+            <button class="hero-stats" id="open-session" type="button" title="View benchmark history">
+              <span data-icon="clock"></span><span id="hero-playtime-pill">Playtime</span>
+              <span class="stat-divider"></span><span data-icon="activity"></span><span id="hero-bestfps-pill">Best average</span>
+            </button>
+            <div class="dock-actions">
+              <div class="launch-group">
+                <button class="btn btn-play-hero" id="btn-hero-launch" type="button" aria-label="Play Solstice VI">
+                  <span data-icon="play"></span><span id="hero-launch-text">PLAY</span>
+                </button>
+                <button type="button" id="btn-launch-options" class="launch-options" title="Launch options" aria-label="Launch options" aria-expanded="false" aria-controls="launch-popover"><span data-icon="down"></span></button>
+              </div>
+              <button class="btn danger btn-play-hero hidden" id="btn-hero-stop" type="button"><span data-icon="stop"></span>Stop game</button>
+            </div>
+          </div>
+          <button type="button" id="scene-motion" hidden aria-label="Pause scenery">
+            <span data-icon="pause"></span><span data-icon="play"></span>
+          </button>
+        </div>
+
+        <div id="launch-popover" class="popover hidden" aria-label="Launch options">
+          <div class="popover-head"><span class="popover-title">Launch options</span></div>
+          <div class="menu-list">
+            <button class="menu-item" id="preview-launch" type="button"><span data-icon="terminal"></span>Dry run<span class="muted-sm">Preview only</span></button>
+            <button class="menu-item" id="open-hotkeys" type="button"><span data-icon="keyboard"></span>In-game shortcuts</button>
+            <button class="menu-item" id="open-profile" type="button"><span data-icon="tune"></span>Graphics settings</button>
+          </div>
+        </div>
+
+        <div class="play-dock">
+          <button type="button" class="profile-picker" id="open-presets" aria-haspopup="dialog" title="Choose a graphics preset">
+            <span data-icon="tune"></span>
+            <span class="profile-copy"><span>Graphics preset</span><strong id="hero-summary">Loading…</strong></span>
+            <span data-icon="up"></span>
+          </button>
+          <span class="dock-divider"></span>
+          <button class="btn auto-tune-btn" id="btn-auto-optimize" type="button" title="Apply settings matched to your display and graphics card">
+            <span data-icon="sparkle"></span><span id="tune-text">Auto-Tune</span><span id="auto-optimize-label"></span>
+          </button>
+          <button id="crash-doctor-card" class="crash-doctor-card hidden" type="button" aria-haspopup="dialog">
+            <span data-icon="pulse"></span><span>Review last crash</span><span data-icon="right"></span>
+          </button>
+          <div class="hw-wrap no-drag">
+          <button class="hw-pill-btn tabular" id="btn-hw-popover" type="button" aria-expanded="false" aria-controls="hw-popover" title="Runtime readiness summary">
+            <span class="hw-dot" id="hw-dot"></span>
+            <span id="hw-pill-label">Checking system…</span><span data-icon="up"></span>
+          </button>
+          <div class="popover hidden" id="hw-popover" role="region" aria-label="System readiness">
+            <div class="popover-head">
+              <span class="popover-title">System readiness</span>
+              <div class="row-gap">
+                <button class="btn-link" id="btn-hw-goto-system" type="button">System</button>
+                <button class="btn-link" id="btn-refresh-health" type="button">Refresh</button>
+              </div>
+            </div>
+            <div class="popover-list" id="hw-popover-list"></div>
+          </div>
+        </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="tab-settings" role="tabpanel" aria-label="Settings">
+      <div class="workbench">
+        <aside class="rail">
+          <h1>Settings</h1>
+          <div id="settings-subtabs" class="pane-nav" role="tablist" aria-label="Settings" aria-orientation="vertical">
+          <button class="sub-btn pane-link active" type="button" data-sub="display" role="tab" aria-selected="true"><span data-icon="display"></span>Display</button>
+          <button class="sub-btn pane-link" type="button" data-sub="quality" role="tab" aria-selected="false"><span data-icon="image"></span>Graphics</button>
+          <button class="sub-btn pane-link" type="button" data-sub="world" role="tab" aria-selected="false"><span data-icon="world"></span>World</button>
+          <button class="sub-btn pane-link" type="button" data-sub="audio" role="tab" aria-selected="false"><span data-icon="sound"></span>Audio & HDR</button>
+          <button class="sub-btn pane-link" type="button" data-sub="engine" role="tab" aria-selected="false"><span data-icon="chip"></span>Advanced</button></div>
+                  <section class="vram-card" id="vram-budget-card" aria-label="VRAM Budget Predictor">
+          <div id="vram-info" class="vram-head">
+            <button type="button" id="vram-more" class="row-gap" aria-haspopup="dialog" title="Memory breakdown and reference presets">
+              <span class="vram-title">Estimated VRAM</span><span data-icon="right"></span>
+              <span class="tag mint tabular" id="vram-tier-pill">SAFE</span>
+              <span class="vram-delta-badge tabular hidden" id="vram-delta-pill"></span>
+            </button>
+            <div class="vram-readout tabular" id="vram-readout">0.00 / 16.00 GiB</div>
+          </div>
+          <div class="vram-bar-track" role="progressbar" id="vram-bar-wrap" aria-label="Video memory usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="vram-bar-fill safe" id="vram-bar-fill" style="width:0%"></div>
+            <span class="vram-mark" style="left:82%" title="82% High Headroom"></span>
+            <span class="vram-mark danger" style="left:93%" title="93% WDDM Spillover Risk"></span>
+          </div>
+          <div class="vram-warning hidden" id="vram-warning"></div>
+        </section>
+        </aside>
+        <div class="workspace">
+          <div class="workspace-tools">
+          <div class="search-kbd-wrap">
+            <span data-icon="search"></span><input type="search" class="input search-input" id="settings-search" aria-label="Find a setting" placeholder="Search all settings" autocomplete="off"><kbd>/</kbd>
+          </div>
+          <button class="pill" id="btn-settings-changed-only" aria-pressed="false" type="button">Changed only</button>
+          <button class="icon-btn" id="btn-settings-reload" title="Reload saved settings" aria-label="Reload saved settings" type="button"><span data-icon="refresh"></span></button>
+        </div>
+          <div class="subpanel active" id="sub-display" role="tabpanel"></div>
+          <div class="subpanel" id="sub-quality" role="tabpanel"></div>
+          <div class="subpanel" id="sub-world" role="tabpanel"></div>
+          <div class="subpanel" id="sub-audio" role="tabpanel"></div>
+          <div class="subpanel" id="sub-engine" role="tabpanel"></div>
+          <button type="button" id="settings-camera" class="group-card camera-link" hidden>
+            <span data-icon="camera"></span>Camera and field of view<span>Controls</span><span data-icon="right"></span>
+          </button>
+          <div class="empty-state hidden" id="settings-filter-empty">
+            <span id="empty-filter-message">No matching settings.</span>
+            <button class="btn-link" type="button" id="clear-settings">Clear filters</button>
+          </div>
+          <div class="draft-bar hidden" id="draft-bar" role="region" aria-label="Pending changes">
+            <div class="draft-bar-top">
+              <button class="btn-link" id="review-draft" type="button" aria-expanded="false" aria-controls="draft-diffs">
+                <span id="draft-summary" class="tabular"></span><span data-icon="down"></span>
+              </button>
+              <div class="row-gap">
+                <button class="btn subtle" id="btn-draft-discard" type="button">Discard</button>
+                <button class="btn primary" id="btn-draft-apply" type="button">Apply changes</button>
+              </div>
+            </div>
+            <div class="draft-diffs" id="draft-diffs" hidden></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="view" id="tab-controls" role="tabpanel" aria-label="Controls">
+      <div class="workbench">
+        <aside class="rail">
+          <h1>Controls</h1>
+          <div class="pane-nav" aria-label="Control groups" role="group">
+          <button type="button" class="pane-link" data-pane="mouse" aria-pressed="true"><span data-icon="mouse"></span>Mouse</button>
+          <button type="button" class="pane-link" data-pane="camera" aria-pressed="false"><span data-icon="camera"></span>Camera & FOV</button>
+          <button type="button" class="pane-link" data-pane="driving" aria-pressed="false"><span data-icon="drive"></span>Movement</button>
+          <button type="button" class="pane-link" data-pane="shortcuts" aria-pressed="false"><span data-icon="keyboard"></span>Shortcuts</button></div>
+          <button class="btn-link rail-action" id="btn-controls-reset" type="button"><span data-icon="reset"></span>Reset to defaults</button>
+        </aside>
+        <div class="workspace">
+          
+          <div data-panel="mouse"><div class="group-card"><div class="group-head"><h2>Mouse sensitivity</h2></div><div id="controls-mouse-body"></div></div></div>
+          <div data-panel="camera" hidden><div class="group-card"><div class="group-head"><h2>Field of view</h2><button type="button" id="stock-fov" class="btn-link">Use stock FOV</button></div><div id="controls-camera-body"></div></div></div>
+          <div data-panel="driving" hidden><div class="group-card"><div class="group-head"><h2>Driving and movement</h2></div><div id="controls-driving-body"></div></div></div>
+          <div data-panel="shortcuts" hidden><div class="group-card"><div class="group-head"><h2>Keyboard shortcuts</h2></div><div class="shortcut-matrix" id="controls-shortcuts-list"></div></div></div><div class="draft-bar hidden" id="controls-dirty-tag">
+            <div class="draft-bar-top">
+              <span id="control-changes">Unsaved controls</span>
+              <div class="row-gap">
+                <button class="btn subtle" id="btn-controls-cancel" type="button">Discard</button>
+                <button class="btn primary" id="btn-controls-save" type="button">Apply controls</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="view" id="tab-saves" role="tabpanel" aria-label="Saves">
+      <div class="workbench">
+        <aside class="rail">
+          <h1>Saves</h1>
+          <div class="pane-nav" aria-label="Saves" role="group">
+          <button type="button" class="pane-link" data-pane="vault" aria-pressed="true"><span data-icon="backup"></span>Backups</button>
+          <button type="button" class="pane-link" data-pane="profiles" aria-pressed="false"><span data-icon="save"></span>Slots & profiles</button>
+          <button type="button" class="pane-link" data-pane="import" aria-pressed="false"><span data-icon="import"></span>Import saves</button></div>
+          <div class="rail-actions"><button class="btn-link rail-action" id="btn-saves-open-dir" type="button"><span data-icon="folder"></span>Open save folder</button><button class="btn-link rail-action" id="btn-saves-refresh" type="button"><span data-icon="refresh"></span>Rescan</button></div>
+        </aside>
+        <div class="workspace">
+          
+          <div data-panel="vault">        <section class="vault-backup-bar" aria-label="Create save backup">
+          <div class="vault-backup-info">
+            <div class="row-gap">
+              <span class="vram-title">Back up current saves</span>
+              <span class="tag mint tabular" id="saves-total-pill">0 files</span>
+            </div>
+            <div class="muted-sm mono" id="saves-dir-label">saves/</div>
+          </div>
+          <form class="vault-backup-form" id="save-backup-form" autocomplete="off">
+            <input class="input" id="save-backup-label" aria-label="Backup label (optional)" maxlength="48" placeholder="Label (optional)" />
+            <button class="btn primary" id="btn-save-backup" type="submit">Create backup</button>
+          </form>
+        </section>
+
+          <div class="group-card">
+            <div class="group-head">
+              <div>
+                <h2>Backup history</h2>
+                <span class="muted-sm">Restoring creates a backup of your current saves first.</span>
+              </div>
+              <span class="tag tabular" id="saves-backups-count">0</span>
+            </div>
+            <div class="rpf9-list pad-list" id="saves-backups-list"></div>
+          </div>
+
+</div>
+          <div data-panel="profiles" hidden><div class="group-head"><h2>Slots and profiles</h2><span class="muted-sm" id="saves-summary"></span></div><div class="saves-slot-grid" id="saves-slots-grid"></div></div>
+          <div data-panel="import" hidden>          <div class="group-card">
+            <div class="group-head">
+              <div>
+                <h2>Import saves</h2>
+                <span class="muted-sm">Look for saves from Vodka, LARP or Water on this PC.</span>
+              </div>
+              <span class="tag ice tabular" id="saves-sources-count">0 found</span>
+            </div>
+            <div class="rpf9-list pad-list" id="saves-import-list"></div>
+          </div>
+</div>
+        </div>
+      </div>
+    </section>
+    <section class="view" id="tab-mods" role="tabpanel" aria-label="Mods">
+      <div class="workbench">
+        <aside class="rail">
+          <h1>Mods</h1>
+          <div class="pane-nav" aria-label="Mod tools" role="group">
+          <button type="button" class="pane-link" data-pane="forge" aria-pressed="true"><span data-icon="box"></span>Mod Forge</button>
+          <button type="button" class="pane-link" data-pane="garage" aria-pressed="false"><span data-icon="drive"></span>Garage</button>
+          <button type="button" class="pane-link" data-pane="overrides" aria-pressed="false"><span data-icon="layers"></span>File overrides</button>
+          <button type="button" class="pane-link" data-pane="trainer" aria-pressed="false"><span data-icon="bookmark"></span>F4 trainer</button></div>
+          <div class="rail-actions"><button class="btn-link rail-action" id="btn-mods-open-dir" type="button"><span data-icon="folder"></span>Open mod folder</button><button class="btn-link rail-action" id="btn-mods-refresh" type="button"><span data-icon="refresh"></span>Rescan</button></div>
+        </aside>
+        <div class="workspace">
+          
+          <div data-panel="forge">        <section class="forge-section" aria-label="Mod Forge Catalog">
+          <div class="mods-toolbar">
+            <input type="search" id="mod-search" class="input search-input" placeholder="Search mods or authors" aria-label="Search mods or authors" />
+            <button class="btn subtle" id="forge-filter-btn" type="button" aria-controls="forge-filters" aria-expanded="false"><span data-icon="tune"></span>Filters</button>
+            <button class="btn primary" type="button" id="manual-install"><span data-icon="plus"></span>Add files</button>
+          </div>
+          <div id="forge-filters" class="group-card" hidden>
+            <div class="filter-pills" id="mod-mode-pills">
+              <button class="pill active" data-mode="all" type="button">All</button>
+              <button class="pill" data-mode="installed" type="button">Installed</button>
+              <button class="pill" data-mode="loaders" type="button">Loaders</button>
+              <button class="pill" data-mode="github" type="button">GitHub</button>
+              <button class="pill" data-mode="builtin" type="button">Built in</button>
+            </div>
+          <div class="category-row" id="category-pills"></div>
+          </div>
+          <div class="mod-count" id="mods-summary"></div><div class="mod-list" id="mod-grid"></div>
+        </section>
+
+</div>
+          <div data-panel="garage" hidden>        <section class="vicerpf-section" id="vicerpf-garage" aria-label="True Add-On Garage">
+          <div class="rpf9-head">
+            <div class="head-title-row">
+              <h2>Add-on garage</h2>
+              <span class="tag gold tabular" id="vicerpf-ver-tag">vicerpf v0.17.0</span>
+              <span class="tag mint tabular" id="vicerpf-zero-replacer-tag">0 Vanilla Replacers · 327 Stock Pure</span>
+              
+            </div>
+            <button type="button" class="btn primary" id="add-vehicle"><span data-icon="plus"></span>Add vehicle</button>
+          </div>
+
+          <div class="vicerpf-card">
+            <div class="slot-meter-head">
+              <span class="slot-meter-label">Vehicle slots</span>
+              <span class="slot-meter-value tabular" id="vicerpf-slot-text">0 / 23 slots · 327 / 350 pool</span>
+            </div>
+            <div class="slot-meter-track" role="progressbar" id="vicerpf-slot-bar-wrap" aria-label="Vehicle slots used" aria-valuemin="0" aria-valuemax="23" aria-valuenow="0">
+              <div class="slot-meter-fill" id="vicerpf-slot-fill" style="width:0%"></div>
+            </div>
+
+            <div class="vicerpf-installed">
+              <div class="rpf9-subhead tabular">Vehicles (<span id="vicerpf-cars-count">0</span>)</div>
+              <div class="rpf9-list" id="vicerpf-cars-list"></div>
+            </div>
+          </div>
+          <details class="expandable">
+            <summary>Garage details</summary>
+            <div class="expand-body">
+              <div class="row-gap">
+                <button class="btn subtle" id="btn-vicerpf-gui" type="button">Open vicerpf</button>
+                <button class="btn subtle" id="btn-vicerpf-refresh" type="button">Rescan</button>
+                <span class="muted-sm" id="vicerpf-summary"></span>
+              </div>            <div class="vicerpf-status-row" id="vicerpf-status-pills"></div>
+
+            
+            <div class="replacer-drawer" id="replacer-drawer">
+              <button class="replacer-toggle" id="btn-replacer-toggle" type="button" aria-expanded="false" aria-controls="replacer-drawer-shell">
+                <span class="drawer-chevron" aria-hidden="true">›</span>
+                <span class="replacer-status-text" id="vicerpf-replacer-note">Checking replacer status…</span>
+                <span class="tag tabular" id="replacer-count-tag">0 files</span>
+              </button>
+              <div class="accordion-shell" id="replacer-drawer-shell">
+                <div class="accordion-inner">
+                  <div class="replacer-files-body" id="replacer-files-body"></div>
+                </div>
+              </div>
+            </div>
+
+            
+            </div>
+          </details>
+        </section>
+
+</div>
+          <div data-panel="overrides" hidden>
+            <section class="group-card">
+              <div class="group-head">
+                <div><h2>File overrides</h2><span class="muted-sm" id="rpf9-summary">Checking files…</span></div>
+                <button class="btn subtle" id="btn-rpf9-refresh" type="button">Rescan</button>
+              </div>
+              <div class="expand-body overrides-body">
+                <div class="drop-bar rpf9-drop" id="rpf9-dropzone" tabindex="0" role="button">
+                  <input type="file" id="rpf9-file-input" class="hidden" multiple>
+                  <span data-icon="import"></span><span>Drop an archive or asset here</span><span class="drop-browse">Browse</span>
+                </div>
+                <div class="rpf9-list" id="rpf9-overrides"></div>
+              </div>
+            </section>
+            <details class="expandable">
+              <summary id="archive-count">Game archives</summary>
+              <div class="expand-body"><div class="rpf9-list" id="rpf9-archives"></div></div>
+            </details>
+            <details class="expandable">
+              <summary>OpenSix integration</summary>
+              <div class="expand-body">
+                <div class="opensix-card" id="opensix-bridge"></div>
+                <button class="btn primary sm hidden" id="btn-opensix-launch" type="button">Launch OpenSix</button>
+                <a class="btn subtle sm" id="btn-opensix-get" href="https://opensix.org/" target="_blank" rel="noopener">Get OpenSix ↗</a>
+              </div>
+            </details>
+          </div>
+          <div data-panel="trainer" hidden>
+            <section class="group-card trainer-section" data-trainer="garage">
+              <div class="group-head">
+                <h2>Personal garage<span class="muted-sm" id="garage-count"></span></h2>
+                <button type="button" class="btn subtle" id="btn-garage-add" disabled><span data-icon="plus"></span>Add car</button>
+              </div>
+              <div id="garage-list" class="trainer-list"></div>
+              <div class="trainer-actions" hidden>
+                <button class="btn subtle" type="button" data-undo>Discard</button>
+                <button class="btn primary" id="btn-garage-save" type="button">Save garage</button>
+              </div>
+            </section>
+            <section class="group-card trainer-section" data-trainer="bookmarks">
+              <div class="group-head">
+                <h2>Teleport bookmarks<span class="muted-sm" id="bm-count"></span></h2>
+                <button type="button" class="btn subtle" id="btn-bm-add" disabled><span data-icon="plus"></span>Add spot</button>
+              </div>
+              <div id="bookmarks-list" class="trainer-list"></div>
+              <div class="trainer-actions" hidden>
+                <button class="btn subtle" type="button" data-undo>Discard</button>
+                <button class="btn primary" id="btn-bm-save" type="button">Save bookmarks</button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="tab-benchmark" role="tabpanel" aria-label="Benchmark">
+      <div class="workbench">
+        <aside class="rail">
+          <h1>Benchmark</h1>
+          <div class="pane-nav" aria-label="Performance" role="group">
+          <button type="button" class="pane-link" data-pane="history" aria-pressed="true"><span data-icon="activity"></span>Sessions</button>
+          <button type="button" class="pane-link" data-pane="gpu" aria-pressed="false"><span data-icon="chip"></span>GPU passes</button>
+          <button type="button" class="pane-link" data-pane="captures" aria-pressed="false"><span data-icon="image"></span>Captures</button></div>
+          <button type="button" class="btn-link rail-action" id="btn-bench-refresh"><span data-icon="refresh"></span>Refresh</button>
+        </aside>
+        <div class="workspace">
+          
+          <div data-panel="history">        <div class="session-summary">
+            <div><span>Time played</span><strong id="bench-kpi-playtime">—</strong></div>
+            <div><span>Sessions</span><strong id="bench-kpi-sessions">—</strong></div>
+            <div><span>Best average</span><strong id="bench-kpi-bestfps">—</strong></div>
+          </div>
+        <section class="bench-section-card" aria-label="Session comparison">
+          <div class="bench-chart-body" id="benchmark-chart-root"></div>
+        </section>
+
+</div>
+          <div data-panel="gpu" hidden>        <section class="bench-section-card" aria-label="D3D12 GPU Pass Breakdown">
+          <div class="group-head">
+            <div>
+              <h2>Graphics and async compute</h2>
+              <span class="muted-sm tabular" id="telemetry-source-label">Scanning DARNER_GPU_PROFILE logs…</span>
+            </div>
+            <button class="btn subtle sm" id="btn-telemetry-refresh" type="button">Refresh</button>
+          </div>
+          <div class="pad-card-body">
+            <div id="gpu-telemetry-root" class="gpu-telemetry-root"></div>
+          </div>
+        </section>
+
+</div>
+          <div data-panel="captures" hidden>        <section class="bench-section-card" aria-label="F11 Burst Captures">
+          <div class="group-head">
+            <div>
+              <h2>F11 captures</h2>
+              <span class="muted-sm mono">Frame bursts and motion heatmaps</span>
+            </div>
+            <div class="row-gap"><button class="btn subtle" id="btn-bench-open-captures" type="button">Open folder</button><button class="btn subtle sm" id="btn-captures-refresh" type="button">Rescan</button></div>
+          </div>
+          <div class="pad-card-body">
+            <div id="forensics-root" class="forensics-root"></div>
+          </div>
+        </section></div>
+        </div>
+      </div>
+    </section>
+    <section class="view" id="tab-system" role="tabpanel" aria-label="System">
+      <div class="workbench">
+        <aside class="rail">
+          <h1>System</h1>
+          <div class="pane-nav" aria-label="System tools" role="group">
+          <button type="button" class="pane-link" data-pane="health" aria-pressed="true"><span data-icon="pulse"></span>Overview</button>
+          <button type="button" class="pane-link" data-pane="switches" aria-pressed="false"><span data-icon="tune"></span>Switches</button>
+          <button type="button" class="pane-link" data-pane="logs" aria-pressed="false"><span data-icon="terminal"></span>Console</button>
+          <button type="button" class="pane-link" data-pane="about" aria-pressed="false"><span data-icon="info"></span>About</button></div>
+          
+        </aside>
+        <div class="workspace">
+          
+          <div data-panel="health"><div class="group-card health-card">
+            <div class="health-heading">
+              <span class="health-icon" data-icon="shield"></span>
+              <div><h2 id="health-title">Checking system…</h2>
+                <span class="muted-sm" id="readiness-score-badge"></span></div>
+              <button class="btn subtle" id="btn-sys-reprobe" type="button">Check again</button>
+            </div>
+            <div id="hardware-overview"></div>
+            <div id="health-issues"></div>
+          </div>
+          <details class="expandable" id="system-readiness-card">
+            <summary>All system checks</summary>
+            <div class="expand-body"><div class="readiness-grid" id="system-readiness-grid"></div></div>
+          </details></div>
+          <div data-panel="switches" hidden><div id="sub-debug" class="debug-inspector-wrap"></div></div>
+          <div data-panel="logs" hidden>        <section class="bench-section-card sys-block" aria-label="Live Console Log">
+          <div class="group-head">
+            <div>
+              <h2>Runtime console</h2>
+              <span class="muted-sm tabular" id="proc-text">Idle</span>
+            </div>
+            <div class="row-gap">
+              <button type="button" class="btn-link" id="btn-sys-open-logs">Open logs</button><button class="btn-link" id="btn-log-copy" type="button">Copy</button>
+              <button class="btn-link" id="btn-log-refresh" type="button">Reload</button>
+              <button class="btn-link" id="btn-log-clear" type="button">Clear</button>
+            </div>
+          </div>
+          <div class="pad-card-body">
+            <pre class="log-view" id="log-box">Waiting for log stream…</pre>
+          </div>
+        </section>
+
+</div>
+          <div data-panel="about" hidden>        <div class="drawer" id="credits-drawer">
+          <div class="drawer-bar">
+            <button class="drawer-toggle" id="btn-credits-toggle" type="button" aria-expanded="false" aria-controls="credits-shell">
+              <span class="drawer-chevron" aria-hidden="true">›</span>
+              <span>Credits and technical notes</span>
+            </button>
+          </div>
+          <div class="accordion-shell" id="credits-shell">
+            <div class="accordion-inner">
+              <div class="drawer-body">
+                <div class="block-label">Upstream Foundations</div>
+                <div class="credits-grid" id="upstream-grid"></div>
+
+                <div class="block-label">RDNA 2 &amp; PC Engineering</div>
+                <div class="arch-grid" id="arch-grid"></div>
+
+                <div class="block-label">Community 34-Mod Authors</div>
+                <div class="group-card table-card">
+                  <table class="data-table tabular" id="community-table">
+                    <thead>
+                      <tr><th>#</th><th>Mod</th><th>Author</th><th>Category</th><th>Loader</th><th></th></tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog class="modal-dialog" id="preset-dialog" aria-labelledby="preset-title">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="preset-title">Graphics presets</h2>
+        <button class="icon-btn" type="button" data-close aria-label="Close" title="Close"><span data-icon="close"></span></button>
+      </div>
+      <div class="presets-head">
+        <div class="preset-filter" role="group" aria-label="Presets to show">
+          <button class="mode-chip active" data-preset-scope="reference" aria-pressed="true" type="button">Reference</button>
+          <button class="mode-chip" data-preset-scope="all" aria-pressed="false" type="button">All <span id="preset-count">11</span></button>
+        </div>
+        <span id="preset-active-spec" class="muted-sm tabular"></span>
+      </div>
+      <div class="preset-strip" id="preset-grid" role="group" aria-label="Select a graphics preset"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn-link preset-custom" id="btn-customize"><span data-icon="tune"></span>Customize settings</button>
+        <button type="button" class="btn primary" id="btn-apply-preset">Apply preset</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog class="modal-dialog" id="vram-dialog" aria-labelledby="memory-title">
+    <div class="modal-box">
+      <div class="modal-head"><h2 id="memory-title">Estimated video memory</h2>
+        <button type="button" class="icon-btn" data-close aria-label="Close" title="Close"><span data-icon="close"></span></button>
+      </div>
+          <div class="vram-pools tabular" id="vram-pools"></div>
+          <div class="vram-ref-row">
+            <span class="muted-sm">Preview a preset in Settings</span>
+            <div class="vram-ref-btns" id="vram-ref-presets"></div>
+          </div>
+    </div>
+  </dialog>
+  <dialog class="modal-dialog" id="vehicle-dialog" aria-labelledby="vehicle-title">
+    <div class="modal-box">
+      <div class="modal-head"><h2 id="vehicle-title">Add a vehicle</h2>
+        <button type="button" class="icon-btn" data-close aria-label="Close" title="Close"><span data-icon="close"></span></button>
+      </div>            <form class="vicerpf-form" id="vicerpf-install-form" autocomplete="off">
+              <div>
+                <label class="field-lbl">Choose a donor for handling, animations and sound.</label>
+                <input type="hidden" id="vrpf-donor" value="banshee" />
+                <div class="donor-group donor-svg-grid" id="vrpf-donor-group" role="radiogroup" aria-label="Donor vehicle chassis">
+                  <button class="donor-btn active" type="button" data-donor="banshee" aria-checked="true" role="radio">
+                    <svg class="donor-svg" viewBox="0 0 88 30" fill="none" aria-hidden="true">
+                      <path d="M8 21h72l-3-6.5-15-2.5-13-6.5H30l-11 6.5L10 14.5 8 21Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                      <circle cx="22" cy="21" r="5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                      <circle cx="66" cy="21" r="5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                    </svg>
+                    <div class="donor-copy">
+                      <span class="donor-role">2-Door Sports</span>
+                      <span class="donor-id">banshee</span>
+                    </div>
+                  </button>
+
+                  <button class="donor-btn" type="button" data-donor="feroci" aria-checked="false" role="radio">
+                    <svg class="donor-svg" viewBox="0 0 88 30" fill="none" aria-hidden="true">
+                      <path d="M7 21h74l-2-7-13-2-11-7H27l-10 7-8 2-2 7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                      <path d="M41 5v9" stroke="currentColor" stroke-width="1.2" />
+                      <circle cx="21" cy="21" r="5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                      <circle cx="66" cy="21" r="5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                    </svg>
+                    <div class="donor-copy">
+                      <span class="donor-role">4-Door Sedan</span>
+                      <span class="donor-id">feroci</span>
+                    </div>
+                  </button>
+
+                  <button class="donor-btn" type="button" data-donor="boxville" aria-checked="false" role="radio">
+                    <svg class="donor-svg" viewBox="0 0 88 30" fill="none" aria-hidden="true">
+                      <path d="M9 21h70v-8l-8-8H13a4 4 0 0 0-4 4v12Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                      <path d="M56 5v16" stroke="currentColor" stroke-width="1.2" />
+                      <circle cx="23" cy="21" r="5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                      <circle cx="65" cy="21" r="5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                    </svg>
+                    <div class="donor-copy">
+                      <span class="donor-role">Heavy / Van</span>
+                      <span class="donor-id">boxville</span>
+                    </div>
+                  </button>
+
+                  <button class="donor-btn" type="button" data-donor="double" aria-checked="false" role="radio">
+                    <svg class="donor-svg" viewBox="0 0 88 30" fill="none" aria-hidden="true">
+                      <circle cx="22" cy="21" r="5.5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                      <circle cx="66" cy="21" r="5.5" fill="var(--surface)" stroke="currentColor" stroke-width="1.5" />
+                      <path d="M22 21l14-10h14l7 5 9 5M50 11l6-5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <div class="donor-copy">
+                      <span class="donor-role">Sport Bike</span>
+                      <span class="donor-id">double</span>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              
+              <div class="vrpf-drop-bar" id="vrpf-dropzone" tabindex="0" role="button">
+                <input type="file" id="vrpf-file-input" class="hidden" accept=".zip,.oiv" />
+                <span class="drop-icon" aria-hidden="true">+</span>
+                <span>Drop a vehicle .zip or .oiv to install</span>
+                <span class="drop-browse">Browse</span>
+              </div>
+
+              <details class="expandable"><summary>Use an unpacked folder</summary><div class="vicerpf-grid-folder">
+                <div>
+                  <label class="field-lbl" for="vrpf-source-dir">Vehicle folder</label>
+                  <div class="path-pick-row">
+                    <input class="input mono-input" id="vrpf-source-dir" placeholder="D:\GTA5-Cars\porsche911" required />
+                    <button class="btn subtle sm" id="btn-vrpf-pick" type="button">Pick Folder</button>
+                  </div>
+                </div>
+                <div>
+                  <label class="field-lbl" for="vrpf-name">Model ID</label>
+                  <input class="input mono-input" id="vrpf-name" maxlength="15" pattern="[a-z0-9_]*" placeholder="gt3rs" />
+                </div>
+                <div>
+                  <label class="field-lbl" for="vrpf-shown">Display Name</label>
+                  <input class="input" id="vrpf-shown" maxlength="60" placeholder="Porsche 911 GT3 RS" />
+                </div>
+                <div>
+                  <label class="field-lbl" for="vrpf-colour">Paint Hex</label>
+                  <div class="colour-input-wrap">
+                    <span class="colour-swatch" id="vrpf-colour-swatch" aria-hidden="true"></span>
+                    <input class="input mono-input" id="vrpf-colour" maxlength="7" placeholder="E0B05C" />
+                  </div>
+                </div>
+                <button class="btn primary" id="btn-vrpf-install" type="submit">Convert &amp; Install</button>
+              </div>
+            </details></form>
+
+    </div>
+  </dialog>
+  <dialog class="modal-dialog" id="file-dialog" aria-labelledby="file-title">
+    <div class="modal-box">
+      <div class="modal-head"><h2 id="file-title">Install local mods</h2>
+        <button type="button" class="icon-btn" data-close aria-label="Close" title="Close"><span data-icon="close"></span></button>
+      </div>          <div class="drop-bar" id="dropzone" tabindex="0" role="button">
+            <input type="file" id="file-input" class="hidden" multiple accept=".zip,.asi,.dll,.luau,.lua,.rpf,.json,.ini,.toml,.cfg,.xml,.meta" />
+            <span class="drop-icon" aria-hidden="true">+</span>
+            <span>Drop <code>.zip</code>, <code>.asi</code>, <code>.luau</code>, or <code>.rpf</code> files here</span>
+            <span class="drop-browse">Browse</span>
+          </div>
+
+    </div>
+  </dialog>
+  <dialog id="dry-run-shell" class="modal-dialog" aria-labelledby="dry-run-title">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="dry-run-title">Launch preview</h2>
+        <button class="icon-btn" data-close aria-label="Close" title="Close" type="button"><span data-icon="close"></span></button>
+      </div>
+      <p class="modal-desc">Dry run only. The game will stay closed.</p>
+      <div class="dry-run-panel" id="dry-run-panel"></div>
+    </div>
+  </dialog>
+  <dialog id="crash-dialog" class="modal-dialog" aria-labelledby="crash-doc-title">
+    <div class="modal-box">
+      <div class="modal-head"><span class="dialog-cap"><span data-icon="pulse"></span> Crash Doctor</span>
+        <button class="icon-btn" data-close aria-label="Close" title="Close" type="button"><span data-icon="close"></span></button>
+      </div>
+      <h2 id="crash-doc-title">Session interrupted</h2>
+      <p class="modal-desc" id="crash-doc-summary"></p>
+      <div class="modal-meta" id="crash-doc-rec"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn subtle" id="btn-crash-dismiss">Dismiss</button>
+        <button class="btn primary" id="btn-crash-heal" type="button">Apply fix and dismiss</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog class="modal-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="modal-box">
+      <div class="modal-head"><h2 id="confirm-title"></h2></div>
+      <p id="confirm-description" class="modal-desc"></p>
+      <form method="dialog" class="modal-foot">
+        <button class="btn subtle" value="cancel" autofocus>Cancel</button>
+        <button class="btn primary" id="confirm-yes" value="ok">Continue</button>
+      </form>
+    </div>
+  </dialog>
+
+  
+  <dialog class="cmd-palette" id="cmd-palette" aria-label="Command Palette">
+    <div class="cmd-box">
+      <div class="cmd-input-row">
+        <svg class="cmd-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5" />
+          <path d="M10.7 10.7L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        </svg>
+        <input type="text" id="cmd-input" role="combobox" aria-controls="cmd-results" aria-label="Search commands" aria-expanded="true" aria-autocomplete="list" class="cmd-input" placeholder="Find a setting, tool or mod…" autocomplete="off" spellcheck="false" />
+        <kbd>Esc</kbd>
+      </div>
+      <div class="cmd-results" id="cmd-results" role="listbox"></div>
+      <div class="cmd-foot">
+        <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+        <span><kbd>↵</kbd> Select</span>
+      </div>
+    </div>
+  </dialog>
+
+  
+  <dialog class="modal-dialog" id="keep-revert-dialog" aria-labelledby="keep-revert-title">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="keep-revert-title">Keep these settings?</h2>
+        <span class="tag gold tabular" id="keep-revert-timer">15s</span>
+      </div>
+      <div class="time-track" aria-hidden="true"><div></div></div>
+      <p class="modal-desc" id="keep-revert-desc">
+        Your updated configuration is now written to disk. Confirm within 15 seconds to keep these changes, or revert to the previous configuration.
+      </p>
+      <div class="modal-foot">
+        <button class="btn subtle" id="btn-revert-now" type="button">Revert Now</button>
+        <button class="btn primary" id="btn-keep-changes" type="button">Keep changes</button>
+      </div>
+    </div>
+  </dialog>
+
+  
+  <dialog class="modal-dialog" id="restore-save-dialog" aria-labelledby="restore-save-title">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="restore-save-title">Restore this backup?</h2>
+        
+      </div>
+      <p class="modal-desc" id="restore-save-desc">
+        Your current saves will be backed up before they are replaced.
+      </p>
+      <div class="modal-meta mono tabular" id="restore-save-meta"></div>
+      <div class="modal-foot">
+        <button class="btn subtle" id="btn-restore-cancel" type="button">Cancel</button>
+        <button class="btn primary" id="btn-restore-confirm" type="button">Back up and restore</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast-stack" popover="manual" id="toast-stack" aria-live="polite"></div>
+  <script src="/leonida_canvas.js"></script>
+  <script src="/icons.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

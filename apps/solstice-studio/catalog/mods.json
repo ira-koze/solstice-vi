@@ -1,0 +1,882 @@
+{
+  "schema_version": 1,
+  "project": "Solstice VI",
+  "generated_at": "2026-12-26",
+  "loader_routing": {
+    "mods_root": "mods/",
+    "disabled_root": "mods/_disabled/",
+    "rules": [
+      {
+        "loader": "Core",
+        "extensions": [
+          ".dll",
+          ".asi"
+        ],
+        "install_dir": "mods/",
+        "notes": "Core loaders (ViceHook.dll, ViceLuau.asi, ViceMenu.asi, VISE.dll) load from mods/; darner-pc/src/mods.rs leaves sibling .asi files to ViceHook when ViceHook.dll is present."
+      },
+      {
+        "loader": "ASI",
+        "extensions": [
+          ".asi",
+          ".dll"
+        ],
+        "install_dir": "mods/",
+        "notes": "Loaded directly via LoadLibraryW or ViceHook in mods/."
+      },
+      {
+        "loader": "ViceHook",
+        "extensions": [
+          ".asi",
+          ".dll"
+        ],
+        "install_dir": "mods/",
+        "notes": "ViceHook C++ ASI plugins go beside ViceHook.dll in mods/; Luau scripts go in mods/scripts/."
+      },
+      {
+        "loader": "ViceHook+Luau",
+        "extensions": [
+          ".luau"
+        ],
+        "install_dir": "mods/scripts/",
+        "notes": "Requires ViceHook.dll + ViceLuau.asi in mods/; helper libs go in mods/scripts/lib/."
+      },
+      {
+        "loader": "VISE",
+        "extensions": [
+          ".asi",
+          ".dll"
+        ],
+        "install_dir": "mods/plugins/",
+        "notes": "Requires VISE (letilav0/VISE) in mods/; VISE C++ plugins go in mods/plugins/ and Luau scripts in mods/scripts/."
+      },
+      {
+        "loader": "VISE+Luau",
+        "extensions": [
+          ".luau"
+        ],
+        "install_dir": "mods/scripts/",
+        "notes": "Requires VISE in mods/; drop .luau into mods/scripts/."
+      },
+      {
+        "loader": "RPF9",
+        "extensions": [
+          ".rpf",
+          ".o6tail",
+          ".zip"
+        ],
+        "install_dir": "mods/packs/",
+        "notes": "Asset/vehicle replacement packs use OpenSix / VISF / file-hook loaders; darner-pc mods/file_reads.rs auto-detects NtReadFile hooks."
+      },
+      {
+        "loader": "VISF",
+        "extensions": [
+          ".asi",
+          ".dll",
+          ".luau"
+        ],
+        "install_dir": "mods/",
+        "notes": "Requires VISF framework (or VISF-VISE-Port) in mods/."
+      },
+      {
+        "loader": "Companion",
+        "extensions": [
+          ".exe",
+          ".zip"
+        ],
+        "install_dir": "mods/companions/",
+        "notes": "External companion app or custom launcher integration."
+      }
+    ]
+  },
+  "core_loaders": [
+    {
+      "id": "vise",
+      "name": "VISE — VI Script Extender",
+      "github_repo": "letilav0/VISE",
+      "release_api": "https://api.github.com/repos/letilav0/VISE/releases/latest",
+      "latest_tag": "v1.0.1",
+      "recommended_asset": "VISE-Runner-Bundle-1.0.1-windows-x64.zip",
+      "checksum_asset": "SHA256SUMS.txt",
+      "install_dir": "mods/"
+    },
+    {
+      "id": "vicehook",
+      "name": "ViceHook — Script Hook & ASI Loader",
+      "github_repo": "0x000NULL/vicehook",
+      "release_api": "https://api.github.com/repos/0x000NULL/vicehook/releases/latest",
+      "latest_tag": "v0.35.0",
+      "recommended_asset": "ViceHook-0.35.0-windows-x64.zip",
+      "checksum_asset": "ViceHook-0.35.0-windows-x64.zip.sha256",
+      "install_dir": "mods/"
+    }
+  ],
+  "mods": [
+    {
+      "index": 1,
+      "id": "gta6-real-vehicles-pack",
+      "name": "GTA 6 Real Vehicles Pack (157 Cars)",
+      "author": "Politohh",
+      "category": "Vehicles & World",
+      "loader": "RPF9",
+      "loader_deps": [
+        "OpenSix Lite / RPF9 Pack"
+      ],
+      "install_dir": "mods/packs/",
+      "official_url": "https://github.com/Politohh/gta6-real-vehicles-pack",
+      "repo_host": "github",
+      "repo_slug": "Politohh/gta6-real-vehicles-pack",
+      "release_api": "https://api.github.com/repos/Politohh/gta6-real-vehicles-pack/releases/latest",
+      "latest_tag": "v1.0.0-wip",
+      "one_click_github": true,
+      "checksum_asset": "SHA256SUMS.txt",
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "WIP 157 real-world vehicle replacement pack for GTA VI with 1-click installer and SHA-256 verified archive parts."
+    },
+    {
+      "index": 2,
+      "id": "vi-copblips",
+      "name": "VI-CopBlips",
+      "author": "IkBrian",
+      "category": "HUD & Map",
+      "loader": "ASI",
+      "loader_deps": [
+        "Standalone DLL or ViceHook / VISE"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://github.com/IkBrian/VI-CopBlips/releases",
+      "repo_host": "github",
+      "repo_slug": "IkBrian/VI-CopBlips",
+      "release_api": "https://api.github.com/repos/IkBrian/VI-CopBlips/releases/latest",
+      "latest_tag": "v1.1.0",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": true,
+      "solstice_equivalent": "F4 -> World -> Cop Blips (built-in native equivalent)",
+      "description": "Brings classic flashing red-and-blue police blips back to the GTA VI minimap as a single drop-in DLL/ASI.",
+      "recommended_asset": "VI-CopBlips.asi"
+    },
+    {
+      "index": 3,
+      "id": "rewind-vi",
+      "name": "RewindVI",
+      "author": "thomasScratch",
+      "category": "Gameplay & Sandbox",
+      "loader": "ViceHook+Luau",
+      "loader_deps": [
+        "ViceHook",
+        "ViceLuau.asi"
+      ],
+      "install_dir": "mods/scripts/",
+      "official_url": "https://github.com/thomasScratch/RewindVI",
+      "repo_host": "github",
+      "repo_slug": "thomasScratch/RewindVI",
+      "release_api": "https://api.github.com/repos/thomasScratch/RewindVI/releases/latest",
+      "latest_tag": "v1.1.2",
+      "one_click_github": true,
+      "checksum_asset": "RewindVI-1.1.2.zip.sha256",
+      "built_in_solstice": true,
+      "solstice_equivalent": "F4 -> World -> Rewind Time & Bullet-Time Slow-Mo (built-in 12s ring buffer)",
+      "description": "Time stop, adjustable slow-mo, position bookmarks, and sandbox rewind for GTA VI story mode.",
+      "recommended_asset": "RewindVI-1.1.2.zip"
+    },
+    {
+      "index": 4,
+      "id": "visf-framework",
+      "name": "VISF Framework",
+      "author": "VISF-build / froudump",
+      "category": "Frameworks & Loaders",
+      "loader": "VISF",
+      "loader_deps": [
+        "VISE or ViceHook"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gtavi-mods.net/mods/gta-6-visf-framework-pc-mod/",
+      "repo_host": "github",
+      "repo_slug": "VISF-build/VISF",
+      "release_api": "https://api.github.com/repos/VISF-build/VISF/releases/latest",
+      "latest_tag": "VISF",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Native paired-animation and intimacy scripting framework (18+) with phone app integration and physics sliders."
+    },
+    {
+      "index": 5,
+      "id": "modmee-character-editor",
+      "name": "Modmee Character Editor",
+      "author": "Modmee Team",
+      "category": "Character & Wardrobe",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gtavi-mods.net/guides/gta-6-modmee-character-editor/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": "v0.43.1",
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": "Partial: F4 -> Player -> Ped & Outfit Quick-Swap",
+      "description": "In-game F5 character editor for body morphs, clothing, tattoos, faces, and saved appearance presets."
+    },
+    {
+      "index": 6,
+      "id": "kerosene-mod-menu",
+      "name": "Kerosene Mod Menu",
+      "author": "ACDevkit",
+      "category": "Trainers & Menus",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gtavi-mods.net/guides/gta-6-kerosene-mod-menu/",
+      "repo_host": "github",
+      "repo_slug": "ACDevkit/Kerosene",
+      "release_api": "https://api.github.com/repos/ACDevkit/Kerosene/releases/latest",
+      "latest_tag": "v0.15.0-alpha",
+      "one_click_github": true,
+      "checksum_asset": "Kerosene-0.15.0-alpha-SHA256SUMS.txt",
+      "built_in_solstice": true,
+      "solstice_equivalent": "F4 -> Solstice VI Native Trainer (zero external DLLs, built-in)",
+      "description": "Open-source GTA VI mod menu built on ViceHook with KERO Radio, Handling Tuner, custom plates, and addon API.",
+      "recommended_asset": "Kerosene-0.15.0-alpha-victory-darner.zip"
+    },
+    {
+      "index": 7,
+      "id": "spotify-radio",
+      "name": "Spotify Radio (VI-OpenWorld-Radio)",
+      "author": "rural",
+      "category": "Audio & Radio",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE",
+        "Companion"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gtavi-mods.net/mods/gta-6-spotify-radio-mod/",
+      "repo_host": "gtahub",
+      "repo_slug": "rural/VI-OpenWorld-Radio",
+      "release_api": "https://git.gtahub.st/api/v1/repos/rural/VI-OpenWorld-Radio/releases",
+      "latest_tag": "v0.3.4-rc.2",
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Integrates your own Spotify playlists directly into GTA VI's native in-vehicle radio wheel."
+    },
+    {
+      "index": 8,
+      "id": "anime-mods-goku-gojo",
+      "name": "GTA 6 Anime Mods (Goku, Gojo & NEXAVERSE)",
+      "author": "bilelky / NEXAVERSE Community",
+      "category": "Character & Wardrobe",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE",
+        "RPF9 / NEXAVERSE"
+      ],
+      "install_dir": "mods/packs/",
+      "official_url": "https://gtavi-mods.net/mods/gta-6-anime-mods-goku-gojo/",
+      "repo_host": "github",
+      "repo_slug": "bilelky/vicesouls",
+      "release_api": "https://api.github.com/repos/bilelky/vicesouls/releases/latest",
+      "latest_tag": "v1.8.0",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Anime character swaps and superpower combat packs (Goku, Gojo, ViceSouls) via VISE / NEXAVERSE."
+    },
+    {
+      "index": 9,
+      "id": "vi-emotes",
+      "name": "VI-Emotes",
+      "author": "skicarver522",
+      "category": "Character & Wardrobe",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gtavi-mods.net/guides/gta-6-vi-emotes-pc-mod/",
+      "repo_host": "github",
+      "repo_slug": "skicarver522/VI-Emotes",
+      "release_api": "https://api.github.com/repos/skicarver522/VI-Emotes/releases/latest",
+      "latest_tag": "v2.0.1",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": true,
+      "solstice_equivalent": "Partial: F4 -> Player -> Emotes & Scenarios",
+      "description": "Custom animations, poses, facial expressions, and weapon visibility toggles with input-gate safety watchdogs.",
+      "recommended_asset": "VI-Emotes-v2.0.1.zip"
+    },
+    {
+      "index": 10,
+      "id": "extended-shops",
+      "name": "ExtendedShops",
+      "author": "ExtendedShops Team",
+      "category": "Character & Wardrobe",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE 0.9.7+"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gtavi-mods.net/mods/gta-6-extendedshops-mod/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": "v1.3.0",
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Unlocks 27,800+ NPC clothing items and lets you play as 200+ story characters via a Ctrl+M wardrobe menu."
+    },
+    {
+      "index": 11,
+      "id": "fight-club-vi",
+      "name": "Fight Club VI",
+      "author": "Fight Club VI Authors",
+      "category": "Activities & Missions",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE or ViceHook"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gtavi-mods.net/mods/gta-6-fight-club-vi-mod/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": "v0.3.13-beta",
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Three underground fighting venues across Leonida with nightly fight cards, crowds, title belts, and seasons."
+    },
+    {
+      "index": 12,
+      "id": "quicksilver-vi",
+      "name": "QuicksilverVI",
+      "author": "ApolloVulpez",
+      "category": "Gameplay & Sandbox",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/quicksilvervi/",
+      "repo_host": "github",
+      "repo_slug": "ApolloVulpez/QuicksilverVI",
+      "release_api": "https://api.github.com/repos/ApolloVulpez/QuicksilverVI/releases/latest",
+      "latest_tag": "v0.3.0",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": "Partial: F4 -> Player -> Super Run + World -> Bullet-Time Slow-Mo",
+      "description": "Super-speed time-dilation power slowing the world to 0.05x while Jason/Lucia move in real time with ragdoll touch.",
+      "recommended_asset": "QuicksilverVI-0.3.0.zip"
+    },
+    {
+      "index": 13,
+      "id": "homestead",
+      "name": "Homestead — Buy & Customise Properties",
+      "author": "seven",
+      "category": "Properties & Economy",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE or ViceHook"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/homestead-buy-and-customise-properties/",
+      "repo_host": "gtahub",
+      "repo_slug": "seven/homestead",
+      "release_api": "https://git.gtahub.st/api/v1/repos/seven/homestead/releases",
+      "latest_tag": "v0.5.1",
+      "one_click_github": false,
+      "checksum_asset": "SHA256SUMS.txt",
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Purchase homes, safehouses, and garages in free roam with custom furniture placement and persistent ownership.",
+      "recommended_asset": "Homestead-0.5.1.zip"
+    },
+    {
+      "index": 14,
+      "id": "vise",
+      "name": "VISE — VI Script Extender",
+      "author": "letilav0",
+      "category": "Frameworks & Loaders",
+      "loader": "Core",
+      "loader_deps": [],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/vise-vi-script-extender/",
+      "repo_host": "github",
+      "repo_slug": "letilav0/VISE",
+      "release_api": "https://api.github.com/repos/letilav0/VISE/releases/latest",
+      "latest_tag": "v1.0.1",
+      "one_click_github": true,
+      "checksum_asset": "SHA256SUMS.txt",
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Core open-source C/C++ (.asi) and hot-reloadable Luau scripting framework for GTA VI story mode.",
+      "recommended_asset": "VISE-Runner-Bundle-1.0.1-windows-x64.zip"
+    },
+    {
+      "index": 15,
+      "id": "vicehook",
+      "name": "ViceHook — Script Hook, ASI Loader & Trainer",
+      "author": "0x000NULL",
+      "category": "Frameworks & Loaders",
+      "loader": "Core",
+      "loader_deps": [],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/vicehook-gta-vi-script-hook-asi-loader-and-trainer/",
+      "repo_host": "github",
+      "repo_slug": "0x000NULL/vicehook",
+      "release_api": "https://api.github.com/repos/0x000NULL/vicehook/releases/latest",
+      "latest_tag": "v0.35.0",
+      "one_click_github": true,
+      "checksum_asset": "ViceHook-0.35.0-windows-x64.zip.sha256",
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Script Hook V-style native runtime, .asi plugin loader, ViceLuau scripting bridge, and developer SDK.",
+      "recommended_asset": "ViceHook-0.35.0-windows-x64.zip"
+    },
+    {
+      "index": 16,
+      "id": "vicehustling",
+      "name": "VICEHUSTLING",
+      "author": "Sylvester404",
+      "category": "Activities & Missions",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/vicehustling/",
+      "repo_host": "github",
+      "repo_slug": "Sylvester404/VICEHUSTLING",
+      "release_api": "https://api.github.com/repos/Sylvester404/VICEHUSTLING/releases/latest",
+      "latest_tag": "1.7.1",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Full street-dealing and drug-empire simulation with TRAP phone app, cooking/growing, trap houses, turf wars, and crews.",
+      "recommended_asset": "VICEHUSTLING-1.7.1.zip"
+    },
+    {
+      "index": 17,
+      "id": "open-all-interiors",
+      "name": "Open All Interiors",
+      "author": "AvixWinner",
+      "category": "Vehicles & World",
+      "loader": "VISE+Luau",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/scripts/",
+      "official_url": "https://gta6-mods.fr/en/open-all-interiors/",
+      "repo_host": "github",
+      "repo_slug": "AvixWinner/open-all-interiors",
+      "release_api": "https://api.github.com/repos/AvixWinner/open-all-interiors/releases/latest",
+      "latest_tag": "v1",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Unlocks story-locked and inaccessible building interiors across Vice City and Leonida for free-roam exploration.",
+      "recommended_asset": "open-all-interiors-v1.zip"
+    },
+    {
+      "index": 18,
+      "id": "native-quit",
+      "name": "NativeQuit",
+      "author": "0xAuro",
+      "category": "HUD & Map",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/nativequit/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": null,
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": true,
+      "solstice_equivalent": "F4 -> World -> Clean Quit to Desktop (built-in)",
+      "description": "Adds a native-styled Quit Game option with confirmation modal directly into GTA VI's pause menu."
+    },
+    {
+      "index": 19,
+      "id": "brians-boat-works-marina",
+      "name": "Brian's Boat Works & Marina",
+      "author": "sjackp",
+      "category": "Properties & Economy",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook or VISE"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/brians-boat-works-marina-boat-ownership-customizations-repair-storage/",
+      "repo_host": "github",
+      "repo_slug": "sjackp/brians-boatworks-marina",
+      "release_api": "https://api.github.com/repos/sjackp/brians-boatworks-marina/releases/latest",
+      "latest_tag": "v2.0.1",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Boat ownership, registration, livery customization, repair, marina storage, and phone delivery at Key Lento.",
+      "recommended_asset": "Brians-Boatworks-and-Marina-v2.0.1.zip"
+    },
+    {
+      "index": 20,
+      "id": "no-honor",
+      "name": "No Honor (Remove Honor)",
+      "author": "Audacity6",
+      "category": "Gameplay & Sandbox",
+      "loader": "VISE+Luau",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/scripts/",
+      "official_url": "https://gta6-mods.fr/en/no-honor/",
+      "repo_host": "gtahub",
+      "repo_slug": "Audacity6/Remove-Honor",
+      "release_api": "https://git.gtahub.st/api/v1/repos/Audacity6/Remove-Honor/releases",
+      "latest_tag": "v0.2.0",
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": true,
+      "solstice_equivalent": "F4 -> Player -> Criminal Profile (Lock Professional / Cure Irredeemable built-in!)",
+      "description": "Disables Criminal Profile honor penalties, keeping Jason and Lucia permanently at Professional tier.",
+      "recommended_asset": "remove-honor-v0.2.0-win64.zip"
+    },
+    {
+      "index": 21,
+      "id": "the-contractor",
+      "name": "The Contractor — Hitman Contracts & Disguises",
+      "author": "ZazaTsar",
+      "category": "Activities & Missions",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/the-contractor-hitman-contracts-disguise-system-gta-6-mod/",
+      "repo_host": "github",
+      "repo_slug": "ZazaTsar/the-contractor",
+      "release_api": "https://api.github.com/repos/ZazaTsar/the-contractor/releases/latest",
+      "latest_tag": null,
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Phone-dispatched hitman contracts, stealth disguise mechanics, yacht-party hits, and payout progression."
+    },
+    {
+      "index": 22,
+      "id": "real-garages-vi",
+      "name": "Real Garages VI",
+      "author": "korpsicle",
+      "category": "Properties & Economy",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/real-garages-vi/",
+      "repo_host": "github",
+      "repo_slug": "korpsicle/real-garages-vi",
+      "release_api": "https://api.github.com/repos/korpsicle/real-garages-vi/releases/latest",
+      "latest_tag": "v0.17.2",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": true,
+      "solstice_equivalent": "F4 -> Vehicles -> Persistent Personal Garage (16 saved slots + summon/persist built-in!)",
+      "description": "Persistent multi-vehicle garage storage and saving system across Leonida.",
+      "recommended_asset": "real-garages-vi-0.17.2.zip"
+    },
+    {
+      "index": 23,
+      "id": "leonida-interactive-map",
+      "name": "Leonida Interactive Map",
+      "author": "Anarchy",
+      "category": "HUD & Map",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/leonida-interactive-map-fr-carte-interactive-francaise-vicehook-v1-0-0/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": "v2.2.1",
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "In-game interactive Leonida map overlay with POIs, collectible markers, and 100-language support for ViceHook."
+    },
+    {
+      "index": 24,
+      "id": "palmshift-car-marketplace",
+      "name": "PalmShift — Car Marketplace",
+      "author": "Piixell",
+      "category": "Properties & Economy",
+      "loader": "VISE+Luau",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/scripts/",
+      "official_url": "https://gta6-mods.fr/en/palmshift-car-marketplace/",
+      "repo_host": "github",
+      "repo_slug": "Piixell/Palmshift",
+      "release_api": "https://api.github.com/repos/Piixell/Palmshift/releases/latest",
+      "latest_tag": "v2.0.0",
+      "one_click_github": true,
+      "checksum_asset": "Palmshift-2.0.0-win64.zip.sha256",
+      "built_in_solstice": false,
+      "solstice_equivalent": "Partial: F4 -> Vehicles -> 300+ Searchable Spawner + Persistent Garage",
+      "description": "Phone-based vehicle marketplace and delivery manager letting you browse, buy, and summon 150+ cars.",
+      "recommended_asset": "Palmshift-2.0.0-win64.zip"
+    },
+    {
+      "index": 25,
+      "id": "outfit-body-manager",
+      "name": "Ped Creator / Outfit & Body Manager",
+      "author": "relevant3131",
+      "category": "Character & Wardrobe",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/outfit-body-manager/",
+      "repo_host": "github",
+      "repo_slug": "relevant3131/outfit-body-manager",
+      "release_api": "https://api.github.com/repos/relevant3131/outfit-body-manager/releases/latest",
+      "latest_tag": "v1.4.0",
+      "one_click_github": true,
+      "checksum_asset": "SHA256SUMS.txt",
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Create, customize, save, and share custom ped appearances, body proportions, and full outfits.",
+      "recommended_asset": "OutfitBodyManager-1.4.0-portable.zip"
+    },
+    {
+      "index": 26,
+      "id": "x3gps",
+      "name": "x3GPS — Better GPS & Minimap Zoom",
+      "author": "Alexr03",
+      "category": "HUD & Map",
+      "loader": "ASI",
+      "loader_deps": [
+        "Standalone DLL"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/x3gps-gps-routes-that-make-sense-minimap-zoom/",
+      "repo_host": "github",
+      "repo_slug": "Alexr03/x3GPS",
+      "release_api": "https://api.github.com/repos/Alexr03/x3GPS/releases/latest",
+      "latest_tag": "v0.3.3",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Improves GPS route pathfinding logic and adds dynamic customizable minimap zoom levels.",
+      "recommended_asset": "x3GPS-v0.3.3.zip"
+    },
+    {
+      "index": 27,
+      "id": "leonida-patrol",
+      "name": "Leonida Dispatch / Patrol (Police, SWAT & Military)",
+      "author": "Fritix8477",
+      "category": "Activities & Missions",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/leonida-patrol-fr/",
+      "repo_host": "github",
+      "repo_slug": "Fritix8477/leonida-dispatch",
+      "release_api": "https://api.github.com/repos/Fritix8477/leonida-dispatch/releases/latest",
+      "latest_tag": "v1.1.12-fr.3.41",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "LSPDFR-style law-enforcement career mod with police/SWAT/military dispatch callouts, traffic stops, and pursuits."
+    },
+    {
+      "index": 28,
+      "id": "better-atms",
+      "name": "Better ATMs",
+      "author": "Clockwork",
+      "category": "Properties & Economy",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/better-atms/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": null,
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Turns ATMs across Leonida into interactive banking terminals for deposits, withdrawals, and account management."
+    },
+    {
+      "index": 29,
+      "id": "leonida-exchange",
+      "name": "Leonida Exchange — Stock Market & Crypto",
+      "author": "Geovannisz",
+      "category": "Properties & Economy",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE or ViceHook"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/leonida-exchange-dynamic-stock-market-crypto/",
+      "repo_host": "github",
+      "repo_slug": "Geovannisz/leonida-exchange",
+      "release_api": "https://api.github.com/repos/Geovannisz/leonida-exchange/releases/latest",
+      "latest_tag": "v1.3.4",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Phone-integrated stock and cryptocurrency exchange with 100+ tradable assets, candlestick charts, and world-reactive prices.",
+      "recommended_asset": "Leonida-Exchange-1.3.4-win64.zip"
+    },
+    {
+      "index": 30,
+      "id": "underground-arms-dealer",
+      "name": "Underground Arms Dealer",
+      "author": "TUE-HOT",
+      "category": "Activities & Missions",
+      "loader": "VISE",
+      "loader_deps": [
+        "VISE"
+      ],
+      "install_dir": "mods/plugins/",
+      "official_url": "https://gta6-mods.fr/en/underground-arms-dealer/",
+      "repo_host": "github",
+      "repo_slug": "TUE-HOT/gta6-arms-dealer-mod",
+      "release_api": "https://api.github.com/repos/TUE-HOT/gta6-arms-dealer-mod/releases/latest",
+      "latest_tag": "2.35",
+      "one_click_github": true,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Black-market weapons trafficking business with dedicated phone app, gang supply contracts, and shipment heists.",
+      "recommended_asset": "vente_armes_2.35.zip"
+    },
+    {
+      "index": 31,
+      "id": "two-car-garages",
+      "name": "Two-Car Garages",
+      "author": "DarthPotato",
+      "category": "Properties & Economy",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/two-car-garages/",
+      "repo_host": "github",
+      "repo_slug": "DarthPotato/two-car-garages",
+      "release_api": "https://api.github.com/repos/DarthPotato/two-car-garages/releases/latest",
+      "latest_tag": "v1.1.9",
+      "one_click_github": true,
+      "checksum_asset": "TwoCarGarages-1.1.9.zip.sha256",
+      "built_in_solstice": true,
+      "solstice_equivalent": "F4 -> Vehicles -> Persistent Personal Garage (up to 16 saved vehicles built-in!)",
+      "description": "Upgrades standard single-car safehouse properties into functional two-car persistent garages.",
+      "recommended_asset": "TwoCarGarages-1.1.9.zip"
+    },
+    {
+      "index": 32,
+      "id": "kingys-phone-unlock",
+      "name": "Kingy's GTA 6 Phone Unlock (1000+ App Limit)",
+      "author": "Kingy420",
+      "category": "HUD & Map",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook or VISE"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/kingys-gta-6-phone-unlock-1000-app-limit-just-scroll/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": null,
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Removes the native phone app cap and makes the home screen scrollable for 1000+ modded third-party phone apps."
+    },
+    {
+      "index": 33,
+      "id": "the-y-hotel-safehouse",
+      "name": "The Y Hotel — Chapter 4 Safehouse",
+      "author": "sjackp",
+      "category": "Properties & Economy",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook or VISE"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/the-y-hotel-chapter-4-safehouse/",
+      "repo_host": null,
+      "repo_slug": null,
+      "release_api": null,
+      "latest_tag": null,
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": null,
+      "description": "Restores and unlocks The Y Hotel Ocean Beach luxury suite as a persistent free-roam safehouse."
+    },
+    {
+      "index": 34,
+      "id": "too-much-baggage",
+      "name": "Too Much Baggage — Stash Bag Customization",
+      "author": "sjackp",
+      "category": "Character & Wardrobe",
+      "loader": "ViceHook",
+      "loader_deps": [
+        "ViceHook or VISE"
+      ],
+      "install_dir": "mods/",
+      "official_url": "https://gta6-mods.fr/en/too-much-baggage-stash-bag-customization/",
+      "repo_host": "gtahub",
+      "repo_slug": "sjackp/Too-Much-Baggage",
+      "release_api": "https://git.gtahub.st/api/v1/repos/sjackp/Too-Much-Baggage/releases",
+      "latest_tag": null,
+      "one_click_github": false,
+      "checksum_asset": null,
+      "built_in_solstice": false,
+      "solstice_equivalent": "Zero-drop weapon giving built into F4 -> Weapons via Fit::SwapRemove",
+      "description": "Unlocks all 15–19 in-game stash bag appearances for Jason and Lucia directly inside the native wardrobe menu."
+    }
+  ]
+}
