@@ -71,6 +71,7 @@ const HELD: [(On, &str, &str, Colour); KINDS - 3] = [
     (On::Screen, "PRS", "PRESENT", [86, 156, 255]),
     (On::Memory, "WIN", "WINDOWS' MEMORY", [110, 200, 150]),
     (On::Report, "LOG", "LOG LINES", [160, 160, 120]),
+    (On::Freeing, "FRE", "FREEING VRAM", [110, 196, 178]),
 ];
 
 /// The PC's memory in bytes: what of the game's is in it, and all the game has; free, all of it, and what is left with the page file.

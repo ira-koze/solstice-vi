@@ -1417,8 +1417,10 @@ impl Textures {
                 }
             }
         }
-        // (Freed outside the lock.)
-        drop(done);
+        // (Freed outside the lock; offload to `pc-frees` unless VRAM is short.)
+        if !done.is_empty() {
+            super::slow::freed(done);
+        }
         if super::strayed::take_reclaim()
             && super::strayed::bytes() >= super::strayed::RECLAIM_OUTSIDE
             && super::card::memory().is_some_and(|[used, room, _]| used.saturating_add(super::strayed::RECLAIM_ROOM) <= room)

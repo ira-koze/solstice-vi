@@ -632,6 +632,26 @@ fn window_wait_enabled() -> bool {
 /// Whether a draw waits for what dispatches wrote although the engine does not say so. One dispatch writes which windows far away are to be seen,
 /// and how many, right before the draw whose arguments and shaders read both; the engine's own barriers do not cover that (windows stay white or
 /// flash at night). Found by BUZZARDGTA, the wait by Obuk0: VODKA 0.9.0 (`larp-gpu`, #4360), GPL-3.0-or-later.
+/// Programs that paint a ground/skin tile and pack it into BC1/BC3/BC5/BC7 blocks (`clancy-larp` v3.1.15 `923634fc`).
+/// The engine omits barriers between repeated pack steps through shared scratch textures, causing colored squares/blocks.
+const PAINTS_A_TILE: u64 = 0x7684_dd77_8f02_c82f;
+const MAKES_BLOCKS: [u64; 6] = [
+    0x829c_b781_768e_05c0,
+    0x542c_f11d_9113_c8ad,
+    0x4e29_6b18_85c3_7b29,
+    0x9598_8cc1_e16f_1d89,
+    0xa2fb_d6dd_5d79_1513,
+    0xba2e_a928_faff_d2b0,
+];
+
+fn waits_for_blocks([compute, _, pixel]: [Option<u64>; 3], dispatch: bool) -> bool {
+    if dispatch {
+        compute.is_some_and(|hash| MAKES_BLOCKS.contains(&hash))
+    } else {
+        pixel == Some(PAINTS_A_TILE)
+    }
+}
+
 fn waits_for_windows(pixel: Option<u64>, work: Work) -> bool {
     pixel == Some(FAR_WINDOWS) && matches!(work, Work::Indirect { .. })
 }
@@ -2072,7 +2092,9 @@ impl Recorder {
                 _ => None,
             };
             let is_direct_batch = direct_draw.is_some();
-            let is_indirect_batch = matches!(work, Work::Indirect { kind: 0 | 1 | 3, .. }) && !(window_wait_enabled() && waits_for_windows(self.hashes()[2], work));
+            let is_indirect_batch = matches!(work, Work::Indirect { kind: 0 | 1 | 3, .. })
+                && !(window_wait_enabled() && waits_for_windows(self.hashes()[2], work))
+                && !waits_for_blocks(self.hashes(), false);
             // Wave 15/17/20: batch compatible direct draws (Work::Groups, Work::Vertices, Work::Indices) with up to 2 captured
             // inline root-constant OR Unified 3-RS `WordsAt::View` CBV blocks (up to 1 varying) AND coalesce strided zero-copy
             // Work::Indirect { kind: 0 | 1 | 3 } runs — including under `DARNER_GPU_PROFILE=1` (`mark`/`mark_draw` flush on kind change)!
@@ -2107,6 +2129,8 @@ impl Recorder {
                     self.tracker.memory();
                 }
                 r.counts.windows.fetch_add(1, Relaxed);
+            } else if waits_for_blocks(self.hashes(), false) {
+                self.tracker.memory();
             }
             self.emit_tracker(list);
             if batch_eligible
@@ -2470,6 +2494,9 @@ impl Recorder {
             if self.hashes()[0] == Some(waits::EXPOSURE_SUMS) {
                 self.tracker.wait(waits::Wait::SUMS);
                 self.tally.sums_waits += 1;
+            }
+            if waits_for_blocks(self.hashes(), true) {
+                self.tracker.memory();
             }
             // Wave 13 + Wave 27.3: AMD far-structure V-buffer gather & `RTShadowTrace32*` sun-shadow pre+post full barriers
             // (`LMB bvh.rs`, isolates RDNA 2 RT sun-shadow waves from neighbouring dispatches & separates DRED breadcrumbs).

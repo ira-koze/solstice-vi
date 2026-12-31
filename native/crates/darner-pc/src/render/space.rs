@@ -1051,6 +1051,17 @@ impl Space {
         }
     }
 
+    /// Dirty-page-accelerated lasting frame data sync (`MEM_WRITE_WATCH` when available).
+    ///
+    /// # Safety
+    /// See [`Cached::written_back_lasting`].
+    pub(crate) unsafe fn written_back_lasting(&self, at: usize, bytes: usize) {
+        if let Some(c) = self.cached() {
+            // SAFETY: the caller's.
+            unsafe { c.written_back_lasting(at, bytes) };
+        }
+    }
+
     /// Bytes at a title address in the block of [`Self::arena`] were written in place, and are done with.
     pub(crate) fn in_place(&self, address: u64, len: u64) {
         if self.in_arena(address)
@@ -1587,6 +1598,9 @@ impl Space {
         let bytes: u64 = gone.iter().map(|h| h.bytes).sum();
         self.counts.heaps.fetch_sub(bytes, Relaxed);
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
+        if !gone.is_empty() {
+            super::slow::freed(gone);
+        }
     }
 
     /// The granules of a heap are there for whoever needs some. Returns its heap index.
@@ -1968,12 +1982,14 @@ impl Space {
         // (The tile both kinds share is of the second.)
         let card = (read / GRANULE).min(tiles);
         let own = tiles - card;
-        let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
+        let (heaps, on_card, write_watch) = self.in_a_row(card * GRANULE, own * GRANULE)?;
         let cpu = heaps[0].1.cpu;
-        let on_card = if heaps.len() == 2 || own == 0 { card * GRANULE } else { 0 };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
-        let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
+        let cached = copy.as_ref().map(|c| {
+            let c = unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) };
+            if write_watch { c.with_write_watch() } else { c }
+        });
         let first = b.heaps.len() as u32;
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
         let second = b.heaps.len() as u32;
@@ -2160,9 +2176,9 @@ impl Space {
         place(n)
     }
 
-    /// Memory of the card and ordinary memory behind it, in one piece for the processor. (Heaps made one after the other are mapped so unless
-    /// something else is mapped in between.) Else ordinary memory for all of it: slower for the card, and right.
-    fn in_a_row(&self, card: u64, own: u64) -> Result<Vec<(u64, Heap)>, String> {
+    /// Memory of the card and ordinary memory behind it, in one piece for the processor.
+    /// Tries contiguous `MEM_WRITE_WATCH` private memory first so lasting frame data copies only dirty 4 KiB pages.
+    fn in_a_row(&self, card: u64, own: u64) -> Result<(Vec<(u64, Heap)>, u64, bool), String> {
         let ordinary = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -2170,20 +2186,27 @@ impl Space {
             ..Default::default()
         };
         if own == 0 {
-            return Ok(vec![(card, self.heap(card)?)]);
+            return Ok((vec![(card, self.heap(card)?)], card, false));
         }
         if card != 0 {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
             let mut others = Vec::new();
             while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
-                let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
+                let a = self.heap(card)?;
+                let (ok, ww) = ordinary_at(a.cpu + card as usize, own as usize);
+                if ok {
+                    let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                    self.counts.heaps_most.fetch_max(now, Relaxed);
+                    return Ok((vec![(card, a)], card, ww));
+                }
+                let b = self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?;
                 if b.cpu == a.cpu + card as usize {
-                    return Ok(vec![(card, a), (own, b)]);
+                    return Ok((vec![(card, a), (own, b)], card, false));
                 }
                 others.push((a, b));
             }
         }
-        Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
+        Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0, false))
     }
 
     fn heap(&self, bytes: u64) -> Result<Heap, String> {
@@ -2438,6 +2461,34 @@ impl Space {
             })
             + "; "
             + &self.mapper.line()
+    }
+}
+
+/// Allocates `bytes` of private ordinary memory at exact address `at`, trying `MEM_WRITE_WATCH`
+/// first (unless disabled via `DARNER_WRITE_WATCH=0` / `SOLSTICE_WRITE_WATCH=0` or running under Wine)
+/// so `Cached` can query dirty 4 KiB pages without scanning clean memory. Returns `(allocated, write_watch)`.
+fn ordinary_at(at: usize, bytes: usize) -> (bool, bool) {
+    const MEM_WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = VIRTUAL_ALLOCATION_TYPE(0x0020_0000);
+    let disabled = ["DARNER_WRITE_WATCH", "SOLSTICE_WRITE_WATCH", "CLANCY_WRITE_WATCH"]
+        .into_iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")));
+    let want_ww = !crate::panels::on_wine() && !disabled;
+    // SAFETY: allocates private memory strictly at `at`; any other returned address is freed immediately.
+    unsafe {
+        if want_ww {
+            let got = VirtualAlloc(Some(at as *const _), bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+            if got as usize == at {
+                return (true, true);
+            }
+            if !got.is_null() {
+                let _ = VirtualFree(got, 0, MEM_RELEASE);
+            }
+        }
+        let got = VirtualAlloc(Some(at as *const _), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if !got.is_null() && got as usize != at {
+            let _ = VirtualFree(got, 0, MEM_RELEASE);
+        }
+        (got as usize == at, false)
     }
 }
 

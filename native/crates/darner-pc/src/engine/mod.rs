@@ -8,8 +8,10 @@ use std::sync::atomic::AtomicUsize;
 use darner_game::hooks::{Function, Hooks};
 
 mod aim;
+mod at_speed;
 pub mod budget;
 pub(crate) mod buffer_deadline;
+pub(crate) mod by_a_hair;
 pub mod car_detail;
 mod char_graph;
 mod child_guard;
@@ -29,6 +31,8 @@ pub(crate) mod job_room;
 mod job_share;
 pub(crate) mod jobs;
 mod join_wake;
+pub(crate) mod lamp_maps;
+pub(crate) mod listeners;
 mod maptypes_guard;
 mod masked_stores;
 mod memmove_guard;
@@ -212,6 +216,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("watchdog stack diagnostics", watchdog_diag::install(base)),
             ("world & named object pool room", object_room::install(base)),
             ("job descriptor & waited pool room", job_room::install(base)),
+            ("finer textures at speed (>100 km/h)", at_speed::install(base)),
+            ("listener-list UAF guard", listeners::install(base)),
+            ("stable local lamp shadow slots", lamp_maps::install(base)),
+            ("occlusion edge-margin anti-blink guard", by_a_hair::install(base)),
         ] {
             if let Err(why) = done {
                 tracing::warn!(why, "the engine: {what} is left as it is");

@@ -383,6 +383,11 @@ pub(super) fn make() -> Result<(), String> {
             continue;
         }
         hear(&device);
+        // Wave 34A: On native Windows AMD Radeon GPUs, pin private driver shader-spill scratch allocations
+        // at D3DDDI_ALLOCATIONPRIORITY_MAXIMUM before command queues allocate their per-queue scratch buffers.
+        if said.VendorId == 0x1002 {
+            super::drivers_own::stays();
+        }
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)

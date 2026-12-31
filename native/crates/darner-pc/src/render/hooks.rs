@@ -561,6 +561,11 @@ impl Card for State {
         unsafe { self.r.space.written_back_whole(at, bytes) };
     }
 
+    fn copy_lasting(&self, at: usize, bytes: usize) {
+        // SAFETY: lasting frame data region (uses `MEM_WRITE_WATCH` dirty-page copy when enabled).
+        unsafe { self.r.space.written_back_lasting(at, bytes) };
+    }
+
     /// The engine's processor is through with what the graphics queue waits for at the beginning of a frame: its count goes into a word.
     fn told(&self, count: u64) {
         // SAFETY: the engine's own variable: where the word is (0: nowhere yet).
@@ -1123,7 +1128,22 @@ impl State {
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
         }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), super::reflex::line(), super::warp::line(), super::streamline::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
+        for line in [
+            crate::system::line(),
+            crate::system::others(),
+            crate::engine::order::line(),
+            crate::engine::listeners::line(),
+            crate::engine::lamp_maps::line(),
+            crate::engine::by_a_hair::line(),
+            super::drivers_own::line(),
+            super::reflex::line(),
+            super::warp::line(),
+            super::streamline::line(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(crate::engine::jobs::lines())
+        {
             tracing::info!("{line}");
         }
         if let Some(clock) = clock::running() {

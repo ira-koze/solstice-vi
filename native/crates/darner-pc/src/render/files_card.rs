@@ -1559,8 +1559,10 @@ impl Worker {
                 Vec::new()
             }
         };
-        // (Outside the locks: it takes a while.)
-        drop((gone, chunks));
+        // (Outside the locks: it takes a while; offload to `pc-frees` unless VRAM is short.)
+        if !gone.is_empty() || !chunks.is_empty() {
+            slow::freed((gone, chunks));
+        }
     }
 
     /// Sleeps until there is something to do.

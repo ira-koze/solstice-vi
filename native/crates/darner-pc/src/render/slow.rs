@@ -5,7 +5,8 @@
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What can hold a frame up.
@@ -41,10 +42,12 @@ pub(crate) enum On {
     Stood,
     /// The renderer's many lines for the log are put together.
     Report,
+    /// Card heaps/resources released to Windows (`pc-frees` background thread or synchronous when VRAM is short).
+    Freeing,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 15;
+pub(crate) const KINDS: usize = 16;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -62,6 +65,7 @@ const NAMES: [&str; KINDS] = [
     "compiling programs",
     "programs from disk that stood still",
     "lines for the log",
+    "freeing card memory",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -79,9 +83,63 @@ const FELT: Duration = Duration::from_millis(50);
 /// A frame may have been held up for so long.
 pub(crate) fn spent(on: On, time: Duration) {
     LONGEST[on as usize].fetch_max(time.as_nanos() as u64, Relaxed);
+    beside(on, time);
+}
+
+/// Time spent on a background thread no frame waits for (counted in totals only, not frame `LONGEST`).
+fn beside(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
+}
+
+/// Maximum pending off-thread free batches before caller drops synchronously so VRAM cannot lag behind.
+const GOES_BACK: usize = 64;
+static GOING: AtomicUsize = AtomicUsize::new(0);
+
+/// Releases GPU heaps/resources off frame-critical threads (`pc-frees`) so multi-millisecond WDDM
+/// frees never hitch active frames. Falls back to immediate synchronous drop when VRAM is short
+/// (`card::short()`) or under unit tests.
+/// Ported from `Mandy/Mandy` PR #4319 (`4a09fed1`, `73c903dd`), GPL-3.0-or-later.
+pub(super) fn freed<T: Send + 'static>(it: T) {
+    if cfg!(test) || super::card::short() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began.elapsed());
+        return;
+    }
+    goes_beside(it);
+}
+
+fn goes_beside<T: Send + 'static>(it: T) {
+    static BACK: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+    let back = BACK.get_or_init(|| {
+        let (back, gone) = mpsc::channel::<Box<dyn Send>>();
+        let goes = move || {
+            for it in gone {
+                let began = Instant::now();
+                drop(it);
+                GOING.fetch_sub(1, Relaxed);
+                beside(On::Freeing, began.elapsed());
+            }
+        };
+        std::thread::Builder::new().name("pc-frees".into()).spawn(goes).ok().map(|_| back)
+    });
+    let mut it: Option<Box<dyn Send>> = Some(Box::new(it));
+    if let Some(back) = back
+        && GOING.load(Relaxed) < GOES_BACK
+    {
+        GOING.fetch_add(1, Relaxed);
+        if let Err(e) = back.send(it.take().expect("just put there")) {
+            GOING.fetch_sub(1, Relaxed);
+            it = Some(e.0);
+        }
+    }
+    if it.is_some() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began.elapsed());
+    }
 }
 
 /// How long since the start, of each kind (nanoseconds, all threads together).
@@ -266,6 +324,28 @@ mod tests {
         let told = slow.told();
         assert_eq!(told.len(), TOLD);
         assert!(told[0].starts_with("frame 18 ") && told[TOLD - 1].starts_with("frame 15 "));
+    }
+
+    #[test]
+    fn what_goes_back_goes_on_a_thread_of_its_own() {
+        struct Heap(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Heap {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (gone, by) = mpsc::channel();
+        let sum = || SPENT[On::Freeing as usize][1].load(Relaxed);
+        let before = sum();
+        goes_beside(vec![Heap(gone.clone()), Heap(gone)]);
+        let ids = [(); 2].map(|()| by.recv_timeout(Duration::from_secs(10)).expect("dropped on pc-frees"));
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], std::thread::current().id());
+        let since = Instant::now();
+        while sum() == before {
+            assert!(since.elapsed() < Duration::from_secs(10), "Freeing counter updated");
+            std::thread::yield_now();
+        }
     }
 
     #[test]

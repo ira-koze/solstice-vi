@@ -247,6 +247,9 @@ fn crashes(at: &Folders, base: usize) {
     // (A mission's script that lets go of what it never had, and a search that finds no model.)
     let on = darner_loader::guard_scripts(base);
     tracing::info!("a script's clean-up and a search without their data are {}", if on { "answered (DARNER_SCRIPT_NULL=0: not)" } else { "left to crash" });
+    // (Modded/streamed vehicles missing their items sub-object keep their look instead of crashing.)
+    let armed = darner_loader::guard_vehicle_items(base);
+    tracing::info!("vehicle missing-items recovery armed on {armed}/7 sites (DARNER_VEHICLE_LOOK=0 / DARNER_VEHICLE_DIRT=0 to disable)");
     // (A frame so long that its jobs find the ones before still at work.)
     if !darner_loader::wait_for_contexts(base) {
         tracing::warn!("jobs that find no context free are left to crash: another program");
