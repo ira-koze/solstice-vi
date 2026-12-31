@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
@@ -35,7 +35,7 @@ use super::ahead::{Wanted, in_order};
 use super::broken::{self, InHand};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
-use super::driver::Place;
+use super::driver::{Beside, Place};
 use super::finished::Finished;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
@@ -49,6 +49,8 @@ const COMPILES: &str = "DARNER_PC_RENDER_COMPILE";
 /// `0`: the start does not look whether something is missing. `later: <why>`: nor does it, for darner.exe did just before; the starts after it that
 /// the menu makes have that too, but for one that is to look ([`begins_again`]).
 const LOOKS: &str = "DARNER_PC_RENDER_PREPARE";
+/// For the process of [`opens`]: wakes AMD's driver so it creates its `.parc` cache file before compilation begins.
+const ONLY_OPENS: &str = "DARNER_ONLY_OPENS";
 /// For the process that compiles: handles of the sheet and of the game's process.
 const SHARED: &str = "HUSTLER_SHARED";
 
@@ -73,6 +75,49 @@ const BETTERED: Duration = Duration::from_secs(30);
 const CALM: Duration = Duration::from_secs(5);
 /// When so many could not be written, there is no room on the disk, and the rest would be compiled for nothing.
 const LOST: u64 = 64;
+/// `0`: skip the post-compile AMD `.parc` verification pass ([`have_all`]).
+const CHECKS: &str = "DARNER_PC_RENDER_CHECK";
+/// After so many fresh compiles, re-check once that AMD's driver actually persisted them (and once more if `MANY` were missing).
+/// Ported from Macko/hustler-amd Beta 5 (`e30f88b`, GPL-3.0-or-later).
+const MUCH: u32 = if cfg!(test) { 12 } else { 1000 };
+const MANY: u32 = 12;
+const CHECKED: usize = 2;
+/// A from-disk pipeline creation taking at least this long indicates the driver silently recompiled it.
+pub(super) const COMPILED: Duration = Duration::from_millis(40);
+/// At most so many consecutive starts may invalidate `ready-*.bin` / `finished-*.bin` via [`look_again`].
+const IN_A_ROW: u32 = 3;
+/// Sidecar recording consecutive [`look_again`] triggers for the active `(driver, pack)` hash.
+const AGAINS: &str = "looked-again.txt";
+/// Sidecar carrying freshly-compiled count out of [`compile_everything`] without changing the `Sheet` ABI (`31_784` bytes, shared with `apps/darner`).
+const FRESH_FILE: &str = "prepared-fresh.txt";
+/// Consecutive `look_again` count recorded at start, paired with the current `Ready::of` hash.
+static LOOKED: OnceLock<(u32, Name)> = OnceLock::new();
+/// Below this pipeline cache size, Windows' `D3DSCache` file ratio is too noisy to judge (`recompdev/tequila` `ea41988`).
+const MIN_CODE_FOR_CACHE_RATIO: u64 = 512 << 20;
+
+/// Whether Windows' `D3DSCache` folder is large enough relative to `pipelines.bin` to trust as healthy (`recompdev/tequila` `ea41988`).
+pub(super) fn windows_cache_healthy(place_bytes: u64, code_bytes: u64) -> bool {
+    code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / 4
+}
+
+fn live_d3dscache_bytes(folder_name: &str) -> Option<u64> {
+    if folder_name.is_empty() || !folder_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("D3DSCache").join(folder_name);
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut sum = 0u64;
+    let mut any = false;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            any = true;
+            sum = sum.saturating_add(meta.len());
+        }
+    }
+    any.then_some(sum)
+}
 
 // ---- Whether there is anything to do -----------------------------------------------------------------------------------------------------
 
@@ -85,13 +130,17 @@ struct Ready {
 }
 
 impl Ready {
-    /// (2 did not know which pipelines fade in a first start, 4 not all of them: [`super::ahead::in_order`]. 3 was also said where Windows kept nothing: [`super::finished`].)
-    const TAG: &[u8; 8] = b"HPCDONE5";
+    /// (2 did not know which pipelines fade in a first start, 4 not all of them: [`super::ahead::in_order`]. 3 was also said where Windows kept nothing:
+    /// [`super::finished`]. 6 also tracks AMD `AMD\DxcCache\*.parc` files behind a newline, Macko/hustler-amd Beta 5, GPL-3.0-or-later.
+    /// 7 invalidates legacy 420-RS caches when Wave 20B Unified 3-RS activates and folds `DARNER_UNIFIED_RS` policy into `of`.)
+    const TAG: &[u8; 8] = b"HPCDONE7";
 
     /// `head`: names the card and what belongs to it ([`compiled::card`]). `files`: a file that is another one has another length or time.
     fn new(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf]) -> Ready {
         let program = compiled::name(NAMELESS, program.to_string_lossy().to_lowercase().as_bytes());
-        let of = files.iter().fold(compiled::name(NAMELESS, head), |of, file| {
+        let policy_byte = [super::rootsig::unified_rs_policy() as u8];
+        let seed = compiled::name(compiled::name(NAMELESS, head), &policy_byte);
+        let of = files.iter().fold(seed, |of, file| {
             let is = std::fs::metadata(file).ok();
             let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
             compiled::name(compiled::name(of, &is.map_or(u64::MAX, |m| m.len()).to_le_bytes()), &time.to_le_bytes())
@@ -104,24 +153,60 @@ impl Ready {
         std::fs::metadata(self.folder.join(compiled::LIST)).map_or(0, |m| m.len())
     }
 
-    /// (Somebody may have deleted what is kept: then the list is shorter than it was, or Windows' file is another one.)
+    /// How many bytes `pipelines.bin` currently holds on disk.
+    fn code_bytes(&self) -> u64 {
+        std::fs::metadata(self.folder.join(compiled::CODE)).map_or(0, |m| m.len())
+    }
+
+    /// (Somebody may have deleted what is kept: then the list is shorter than it was, Windows' file is another one, or an AMD `.parc` file went.)
     fn is(&self) -> bool {
         let have = std::fs::read(&self.file).unwrap_or_default();
         let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()));
-        let Some(([len, made, bytes], name)) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, name)| {
+        let Some(([len, made, bytes], text)) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, text)| {
             let [len, made, bytes] = [0, 8, 16].map(|at| u64::from_le_bytes(numbers[at..at + 8].try_into().expect("eight bytes")));
-            ([len, made, bytes], String::from_utf8_lossy(name).into_owned())
+            ([len, made, bytes], String::from_utf8_lossy(text).into_owned())
         }) else {
             return false;
         };
-        len > 0 && self.kept() >= len && (name.is_empty() || Place { name, made, bytes }.is_there())
+        // (The name of Windows' folder, and behind an optional newline the AMD `.parc` files.)
+        let (name, files) = text.split_once('\n').unwrap_or((&text, ""));
+        let ok = len > 0
+            && self.kept() >= len
+            && if name.is_empty() {
+                true
+            } else {
+                let Some(beside) = Beside::of_lines(files) else { return false };
+                let there = Place { name: name.into(), made, bytes }.is_there_with(&beside);
+                // On non-AMD drivers where `Beside` is empty and Windows' `D3DSCache` holds finished native ISA,
+                // warn if `D3DSCache` was truncated relative to `pipelines.bin` (`recompdev/tequila` `ea41988`).
+                if there
+                    && beside.is_empty()
+                    && let Some(live_bytes) = live_d3dscache_bytes(name)
+                    && !windows_cache_healthy(live_bytes, self.code_bytes())
+                {
+                    tracing::warn!(
+                        "PC renderer: Windows D3DSCache is only {} MiB for a {} MiB pipeline cache; keeping the driver's own shader cache active",
+                        live_bytes >> 20,
+                        self.code_bytes() >> 20
+                    );
+                }
+                there
+            };
+        ok
     }
 
     /// `place`: where Windows keeps its half, if that is known.
+    #[cfg(test)]
     fn say(&self, place: Option<&Place>) -> std::io::Result<()> {
+        self.say_with(place, &Beside::default())
+    }
+
+    /// `place`: where Windows keeps its half; `beside`: AMD `.parc` files tracked beside it.
+    fn say_with(&self, place: Option<&Place>, beside: &Beside) -> std::io::Result<()> {
         let (name, made, bytes) = place.map_or(("", 0, 0), |p| (&*p.name, p.made, p.bytes));
         let numbers = [self.kept(), made, bytes].map(u64::to_le_bytes).concat();
-        std::fs::write(&self.file, [&Self::TAG[..], &self.of.to_le_bytes(), &numbers, name.as_bytes()].concat())
+        let files = if place.is_some() && !beside.is_empty() { format!("\n{}", beside.lines()) } else { String::new() };
+        std::fs::write(&self.file, [&Self::TAG[..], &self.of.to_le_bytes(), &numbers, name.as_bytes(), files.as_bytes()].concat())
     }
 
     fn no_longer(&self) {
@@ -166,7 +251,9 @@ fn not_now(asked: &str) -> Option<&str> {
 fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
     let ours = |name: &str| {
         let numbered = |of: &str| name.starts_with(of) && name.ends_with(".bin");
-        numbered("ready-") || all && (numbered("finished-") || [compiled::CODE, compiled::LIST, broken::FILE].contains(&name))
+        let driver_files = name.starts_with("driver-files-") && name.ends_with(".txt");
+        numbered("ready-")
+            || all && (numbered("finished-") || driver_files || [compiled::CODE, compiled::LIST, broken::FILE, AGAINS, FRESH_FILE].contains(&name))
     };
     let mut n = 0;
     for file in std::fs::read_dir(folder)?.flatten().filter(|file| file.file_name().to_str().is_some_and(ours)) {
@@ -333,6 +420,12 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     let Ok(program) = std::env::current_exe() else { return };
     let ready = Ready::new(&folder, &program, &head, &depends(places));
     if ready.is() {
+        let before = looked_again(&folder, ready.of);
+        let _ = LOOKED.set((before, ready.of));
+        if before < IN_A_ROW {
+            // (The last run was content.)
+            let _ = std::fs::remove_file(folder.join(AGAINS));
+        }
         return;
     }
     if !roomy(&folder) {
@@ -340,6 +433,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     ready.no_longer();
+    let _ = LOOKED.set((looked_again(&folder, ready.of), ready.of));
     let (began, mut speed) = (Instant::now(), Speed::default());
     let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
     let mut look = |far: Far| {
@@ -366,20 +460,32 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         }
         wish == Wish::Wait
     };
-    let mut other = Command::new(&program);
     // (`1` is what the other process calls all but two.)
     let threads = match THREADS.load(Relaxed) {
         0 => "1".to_owned(),
         1 => "one".to_owned(),
         n => n.to_string(),
     };
-    other.env(COMPILES, threads).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
-    let came = by_another(other, &mut look);
+    let other = || {
+        let mut other = Command::new(&program);
+        other.env(COMPILES, &threads).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
+        other
+    };
+    // On AMD with a fresh/empty `AMD\DxcCache\*.parc`, the first compiling process can silently write 0 MiB; a quick wake-only
+    // child creates the `.parc` files first so compilation persists. (Macko/hustler-amd Beta 5, GPL-3.0-or-later.)
+    if super::rays::maker(device) == super::rays::AMD && driver::are_new(&driver::files_of_amds()) {
+        opens(other());
+    }
+    let forget = |names: &[String]| {
+        let beside = Beside::among(names);
+        !beside.is_empty() && Place::among(names).is_some_and(|place| Finished::forget(&folder, &place))
+    };
+    let came = have_all(&other, &folder, &mut look, &forget);
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match came {
         Ok((true, names)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
-            if let Err(why) = ready.say(Place::among(&names).as_ref()) {
+            if let Err(why) = ready.say_with(Place::among(&names).as_ref(), &Beside::among(&names)) {
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
         }
@@ -401,6 +507,108 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
+}
+
+/// Spawns a short wake-only child so AMD's driver creates its `.parc` cache files before compilation begins.
+/// (Ported from Macko/hustler-amd Beta 5, GPL-3.0-or-later.)
+fn opens(mut other: Command) {
+    let began = Instant::now();
+    let ended = other.env(ONLY_OPENS, "1").spawn().and_then(|mut other| {
+        loop {
+            if let Some(ended) = other.try_wait()? {
+                return Ok(ended);
+            }
+            if began.elapsed() >= SILENT {
+                other.kill()?;
+            }
+            std::thread::sleep(LOOK);
+        }
+    });
+    match ended {
+        Ok(ended) => tracing::info!("PC renderer: the driver had no files for finished code yet: a process of their own made them in {:.1} s ({ended})", began.elapsed().as_secs_f64()),
+        Err(why) => tracing::warn!(%why, "PC renderer: the driver has no files for finished code yet, and no process could make them"),
+    }
+}
+
+/// Runs [`by_another`] and, on drivers with external `.parc` caches (AMD), performs a verification pass after large fresh compiles to
+/// catch pipelines the driver failed to persist. (Ported from Macko/hustler-amd Beta 5, GPL-3.0-or-later.)
+fn have_all(
+    other: &dyn Fn() -> Command,
+    folder: &Path,
+    look: &mut dyn FnMut(Far) -> bool,
+    forget: &dyn Fn(&[String]) -> bool,
+) -> Result<(bool, Vec<String>), String> {
+    have_all_with(&|look| {
+        let _ = std::fs::remove_file(folder.join(FRESH_FILE));
+        let came = by_another(other(), look)?;
+        let fresh = take_fresh(folder);
+        Ok((came, fresh))
+    }, look, forget)
+}
+
+fn have_all_with(
+    run: &dyn Fn(&mut dyn FnMut(Far) -> bool) -> Result<((bool, Vec<String>), u32), String>,
+    look: &mut dyn FnMut(Far) -> bool,
+    forget: &dyn Fn(&[String]) -> bool,
+) -> Result<(bool, Vec<String>), String> {
+    let off = std::env::var(CHECKS).is_ok_and(|v| v.trim() == "0");
+    for time in 0.. {
+        let (came, fresh) = run(look)?;
+        if time > 0 {
+            tracing::info!("PC renderer: looked at once more: the driver had not kept {fresh} of the pipelines it had compiled");
+        }
+        let enough = fresh < if time == 0 { MUCH } else { MANY };
+        if !came.0 || off || enough || time == CHECKED || !forget(&came.1) {
+            return Ok(came);
+        }
+    }
+    unreachable!("it ends after some times")
+}
+
+fn add_fresh(folder: &Path, fresh: u32) {
+    if fresh == 0 {
+        return;
+    }
+    let path = folder.join(FRESH_FILE);
+    let before = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+    let _ = std::fs::write(&path, before.saturating_add(fresh).to_string());
+}
+
+fn take_fresh(folder: &Path) -> u32 {
+    let path = folder.join(FRESH_FILE);
+    let n = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+    let _ = std::fs::remove_file(&path);
+    n
+}
+
+fn looked_again(folder: &Path, of: Name) -> u32 {
+    let said = std::fs::read_to_string(folder.join(AGAINS)).unwrap_or_default();
+    said.split_once(' ').filter(|(_, whose)| *whose == format!("{of:032x}")).and_then(|(n, _)| n.parse().ok()).unwrap_or(0)
+}
+
+/// The game had the driver compile many a pipeline again that was written down as finished: the next start looks at all of them.
+/// (Ported from Macko/hustler-amd Beta 5 / pyrodonkey `3f038a6`, GPL-3.0-or-later.)
+pub(super) fn look_again(places: &Places) {
+    let (Some(folder), Some(&(before, of))) = (folder(places), LOOKED.get()) else { return };
+    match forget_all(&folder, before, of) {
+        true => tracing::warn!("PC renderer: the driver compiles much again that it had finished: the next start has it look at everything before play"),
+        false => tracing::warn!("PC renderer: the driver compiles much again that it had finished, start after start: it does not keep it, and nothing is done about that"),
+    }
+}
+
+/// `before`: so many starts in a row did it already. Returns whether anything was cleared for the next start.
+fn forget_all(folder: &Path, before: u32, of: Name) -> bool {
+    if before >= IN_A_ROW {
+        return false;
+    }
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".bin") && (name.starts_with("ready-") || name.starts_with("finished-")) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+    let _ = std::fs::write(folder.join(AGAINS), format!("{} {of:032x}", before + 1));
+    true
 }
 
 /// What the names of kept pipelines come from: the programs, and the lists that do not grow while the game runs. (This PC's own is looked at beside
@@ -539,8 +747,11 @@ impl Speed {
 
 // ---- The other process -------------------------------------------------------------------------------------------------------------------
 
-/// Whether this process only compiles, and on how many threads.
+/// Whether this process only compiles (or wakes AMD's `.parc` cache via [`ONLY_OPENS`]), and on how many threads.
 pub fn only_compiles() -> Option<usize> {
+    if std::env::var_os(ONLY_OPENS).is_some() {
+        return Some(1);
+    }
     let threads = std::env::var(COMPILES).ok()?;
     if threads.trim() == "one" {
         return Some(1);
@@ -582,18 +793,25 @@ impl ByGame {
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
+    if std::env::var_os(ONLY_OPENS).is_some() {
+        driver::wake(device)?;
+        let files = driver::files_of_amds();
+        tracing::info!("PC renderer: this process only has the driver make its files: {}", driver::said(&files));
+        return Ok(());
+    }
+    let folder = folder(places);
+    let (compiled, _, drawn) = kept(device, graphics, folder.as_deref());
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
-    let finished = finished(device, folder(places).as_deref());
+    let finished = finished(device, folder.as_deref());
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("DARNER_PC_RENDER_SWAP").map(Into::into));
     pack.read_ahead();
     let pack = Arc::new(pack);
-    let broken = known_broken(device, folder(places).as_deref());
+    let broken = known_broken(device, folder.as_deref());
     let pipelines = Pipelines::with(device, pack.clone(), 0, Some(compiled))?.finishing(finished).without(broken);
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
         return over;
     }
-    work(pipelines, &pack, &known(places), drawn, threads, ByGame::handed())
+    work_in(pipelines, &pack, &known(places), drawn, threads, ByGame::handed(), folder.as_deref())
 }
 
 /// What Windows has finished of what is kept in `folder`, for this program.
@@ -601,27 +819,46 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
     let folder = folder?;
     // (It is opened when something is compiled.)
     driver::wake(device).inspect_err(|why| tracing::warn!(why, "PC renderer: the driver's compiler")).ok()?;
-    let Some(place) = Place::among(&driver::files()) else {
+    let files = if super::rays::maker(device) == super::rays::AMD { driver::files_of_amds() } else { driver::files() };
+    let Some(place) = Place::among(&files) else {
         tracing::info!("PC renderer: Windows keeps nothing for this driver");
         return None;
     };
-    let opened = compiled::card(device).and_then(|head| Finished::open(folder, &head, &place).map_err(|e| e.to_string()));
+    let beside = Beside::among(&files);
+    let opened = compiled::card(device).and_then(|head| Finished::open_with(folder, &head, &place, &beside).map_err(|e| e.to_string()));
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 
+#[cfg(test)]
 fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>) -> Result<(), String> {
+    work_in(pipelines, pack, lists, drawn, threads, game, None)
+}
+
+fn work_in(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>, folder: Option<&Path>) -> Result<(), String> {
+    let first = Beside::among(&driver::files());
     let hand = game.as_ref().map(|g| &g.sheet.hand);
     let suspects = game.as_ref().map_or_else(HashMap::new, |g| after_a_crash(&pipelines, &g.sheet));
-    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, hand, &suspects, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+    let (said, whole, fresh) = all_counted(&pipelines, pack, lists, drawn, threads, hand, &suspects, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
     // (While they are open.)
     let files = driver::files();
+    let gone = first.gone();
+    if !gone.is_empty() {
+        tracing::warn!("PC renderer: the driver let go of files while it compiled, and of what was finished in them: {}", gone.join("; "));
+    }
+    if let Some(folder) = folder {
+        add_fresh(folder, fresh);
+        if let Some(place) = Place::among(&files) {
+            let _ = Finished::note(folder, &place, &Beside::among(&files))
+                .inspect_err(|why| tracing::warn!(%why, "PC renderer: the driver's files are not written down"));
+        }
+    }
     // Behind this all of it is on disk.
     drop(pipelines);
     if let Some(game) = &game {
         game.sheet.write(&files);
         game.sheet.whole.store(whole.into(), Release);
     }
-    tracing::info!("PC renderer: the driver and Windows have something of it in: {}", files.join("; "));
+    tracing::info!("PC renderer: the driver and Windows have something of it in: {}", driver::said(&files));
     let end = if whole { "every pipeline is compiled and there is nothing else to do" } else { "not every pipeline is compiled" };
     tracing::info!("PC renderer: {end}: {said}");
     Ok(())
@@ -647,6 +884,7 @@ fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> HashMap<Name, usize> {
 /// It can be broken off at any time: what is written stays. `look` gets how far it is, again and again, and says whether to go on. What came of it, in
 /// words, and whether nothing is missing now. (Without a list nobody knows that: [`alone`].) `hand`: where it says what each thread compiles; `suspects`: what
 /// goes first, one at a time, with its places there ([`after_a_crash`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn all(
     pipelines: &Pipelines,
@@ -658,6 +896,21 @@ fn all(
     suspects: &HashMap<Name, usize>,
     look: &dyn Fn(Far) -> bool,
 ) -> Result<(String, bool), String> {
+    let (said, whole, _) = all_counted(pipelines, pack, lists, drawn, threads, hand, suspects, look)?;
+    Ok((said, whole))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn all_counted(
+    pipelines: &Pipelines,
+    pack: &Pack,
+    lists: &[PathBuf],
+    drawn: Vec<Wanted>,
+    threads: usize,
+    hand: Option<&InHand>,
+    suspects: &HashMap<Name, usize>,
+    look: &dyn Fn(Far) -> bool,
+) -> Result<(String, bool, u32), String> {
     let mut listed = Vec::new();
     for list in lists.iter().filter(|l| l.exists()) {
         match created::pipelines(list) {
@@ -698,7 +951,8 @@ fn all(
         suspects.values().filter(|at| !first.values().any(|a| a == *at)).for_each(|&at| hand.ends(at));
     }
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
-    let (done, took, began) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now());
+    let (done, took, fresh, began) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), Instant::now());
+    let rest: HashSet<usize> = missing.iter().filter(|(_, what)| *what == Missing::Rest).map(|(i, _)| *i).collect();
     let said = |made: usize| {
         let (done, took, minutes, failed) = (done.load(Relaxed), took.load(Relaxed), began.elapsed().as_secs_f64() / 60.0, lock(&failed));
         format!(
@@ -740,6 +994,9 @@ fn all(
             lock(&failed).push(why);
         }
         took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
+        if !rest.contains(&i) || began.elapsed() >= COMPILED {
+            fresh.fetch_add(1, Relaxed);
+        }
         if suspect.is_some() {
             // (The driver's own threads may be the ones that crash on it.)
             let since = Instant::now();
@@ -762,7 +1019,7 @@ fn all(
     if pipelines.not_kept() >= LOST {
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
     }
-    Ok((said(at), whole && has_list))
+    Ok((said(at), whole && has_list, fresh.load(Relaxed)))
 }
 
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The
@@ -824,3 +1081,70 @@ fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(d
 #[cfg(test)]
 #[path = "prepare_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod amd_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::render::compiled::tests::folder as test_folder;
+
+    #[test]
+    fn forget_all_clears_ready_and_finished_up_to_in_a_row_limit() {
+        let dir = test_folder("look-again");
+        std::fs::create_dir_all(&dir).unwrap();
+        let of: Name = 0x1234_5678_9abc_def0;
+        for step in 0..IN_A_ROW {
+            std::fs::write(dir.join("ready-aaaa.bin"), b"r").unwrap();
+            std::fs::write(dir.join("finished-bbbb.bin"), b"f").unwrap();
+            std::fs::write(dir.join("keep.txt"), b"k").unwrap();
+            assert_eq!(looked_again(&dir, of), step);
+            assert!(forget_all(&dir, step, of));
+            assert!(!dir.join("ready-aaaa.bin").exists());
+            assert!(!dir.join("finished-bbbb.bin").exists());
+            assert!(dir.join("keep.txt").exists());
+        }
+        assert_eq!(looked_again(&dir, of), IN_A_ROW);
+        // Different driver/pack hash resets the streak.
+        assert_eq!(looked_again(&dir, of ^ 1), 0);
+        // At cap: refuses to clear again to prevent an infinite re-prepare loop.
+        std::fs::write(dir.join("ready-aaaa.bin"), b"r").unwrap();
+        assert!(!forget_all(&dir, IN_A_ROW, of));
+        assert!(dir.join("ready-aaaa.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn have_all_rechecks_after_large_amd_fresh_compile_and_stops_when_settled() {
+        let runs = Cell::new(0usize);
+        let forgets = Cell::new(0usize);
+        let fresh_per_run = [MUCH, MANY, 0];
+        let came = have_all_with(
+            &|_| {
+                let i = runs.get();
+                runs.set(i + 1);
+                Ok(((true, vec![r"AMD\DxcCache\a.0.parc".to_owned()]), fresh_per_run[i]))
+            },
+            &mut |_| true,
+            &|_| {
+                forgets.set(forgets.get() + 1);
+                true
+            },
+        )
+        .unwrap();
+        assert!(came.0);
+        assert_eq!((runs.get(), forgets.get()), (3, 2));
+    }
+
+    #[test]
+    fn ready_rejects_missing_amd_parc_beside_entry() {
+        let dir = test_folder("ready-beside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(compiled::LIST), vec![1u8; 128]).unwrap();
+        let ready = Ready::new(&dir, Path::new(r"D:\Games\VI\darner.exe"), b"amd", &[]);
+        let gone = Beside::of_lines("5 AMD\\DxcCache\\missing.0.parc\n").unwrap();
+        ready.say_with(Some(&Place { name: "5b2c".into(), made: 100, bytes: 10 }), &gone).unwrap();
+        assert!(!ready.is());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

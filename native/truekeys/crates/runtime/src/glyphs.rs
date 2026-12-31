@@ -87,9 +87,6 @@ const ARROWS_LR_ICON: u32 = 2003;
 /// The Up and Down arrow keycaps side by side (EXTRA 2009).
 const ARROWS_UD_ICON: u32 = 2009;
 const LEFT_RIGHT_GROUP: &str = "INPUTHC_0x7f725989";
-/// Both mouse buttons on one mouse (EXTRA 2004): a prompt asking for two actions that are the
-/// left and the right button (the gym's lift: LT + RT).
-const BOTH_BUTTONS_ICON: u32 = 2004;
 /// One mouse with the button to hold lit and arrows for the way to move it (EXTRA 2005-2008): a
 /// trigger whose level the split pressure meter sets.
 const RIGHT_UP_DOWN_ICON: u32 = 2005;
@@ -500,24 +497,39 @@ fn stash_axis_icons(st: &State, action: &str) -> Option<[u32; 2]> {
     Some([icon(left)?, icon(right)?])
 }
 
-/// A picture for a token naming several actions (`INPUTHC_0x..,INPUTHC_0x..`) pressed together,
-/// when their keys have one: the left + right mouse buttons -> both buttons lit.
-fn combined_icon(st: &mut State, token: &str) -> Option<u32> {
+/// Resolves a comma-separated two-action chord token (`INPUTHC_0x..,INPUTHC_0x..`) into two
+/// distinct keycap icon IDs in token order (e.g. `CONTEXT_LT,CONTEXT_RT` -> `[RMB, LMB]`),
+/// avoiding ambiguous single-mouse chord icons.
+fn resolve_combined_icons(cfg: &Config, state: &str, keycaps: &[u16], token: &str) -> Option<[u32; 2]> {
     let body = token.trim_start_matches('~');
     let body = &body[..body.find(['~', '|']).unwrap_or(body.len())];
     if !body.contains(',') {
         return None;
     }
-    let mut keys: Vec<u16> = body.split(',').filter_map(token_action).filter_map(|a| key_now(st, &a)).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let (left, right) = (crate::config::key_code("Mouse1")?, crate::config::key_code("Mouse2")?);
-    let icon = (keys.len() == 2 && keys.contains(&left) && keys.contains(&right)).then_some(BOTH_BUTTONS_ICON)?;
+    let mut keys: Vec<u16> = Vec::new();
+    for part in body.split(',') {
+        let action = token_action(part)?;
+        let key = icons::key_for_action(cfg, state, &action)
+            .or_else(|| icons::key_for_action_anywhere(cfg, &action))?;
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    if keys.len() != 2 {
+        return None;
+    }
+    let icon = |key: u16| keycaps.iter().position(|&code| code == key).map(|i| icons::KEYCAP_BASE + i as u32);
+    Some([icon(keys[0])?, icon(keys[1])?])
+}
+
+/// Two distinct side-by-side icons for a multi-action chord token (`INPUTHC_0x..,INPUTHC_0x..`).
+fn combined_icons(st: &mut State, token: &str) -> Option<[u32; 2]> {
+    let pair = resolve_combined_icons(&st.cfg, st.state, &st.keycaps, token)?;
     if st.logged_tokens.len() < 300 && !st.logged_tokens.iter().any(|t| t == token) {
         st.logged_tokens.push(String::from(token));
-        log::line(format_args!("keycaps: token {token} in {} -> both mouse buttons, icon {icon}", st.state));
+        log::line(format_args!("keycaps: token {token} in {} -> chord icons [{}, {}]", st.state, pair[0], pair[1]));
     }
-    Some(icon)
+    Some(pair)
 }
 
 /// `host_pad = auto` with a controller in use: the hooks below leave the game's own button icons.
@@ -577,6 +589,9 @@ fn pad_icon(icon: u32) -> u32 {
 
 /// The keycap icon for `action` in the current state (None: no key, or no keycap for it).
 fn keycap_for(st: &mut State, action: &str, token: &str) -> Option<u32> {
+    if st.state == "foot" && !token.contains(',') {
+        truekeys_controls::runtime::note_door_hint(action);
+    }
     if icons::fishing_reel_hint(token) {
         log_once("fishing reel hint", format_args!("keycaps: fishing reel {token} -> scroll icon {SCROLL_ICON}"));
         return Some(SCROLL_ICON);
@@ -616,9 +631,6 @@ fn keycap_for(st: &mut State, action: &str, token: &str) -> Option<u32> {
         } else {
             st.keycaps.iter().position(|&c| c == key).map(|i| icons::KEYCAP_BASE + i as u32)
         };
-    }
-    if let Some(icon) = combined_icon(st, token) {
-        return Some(icon);
     }
     let (tabs, _) = truekeys_controls::runtime::shop_hints();
     if let Some(key) = icons::shop_hint_key(action, tabs, icons::shop_tab_keys(&st.cfg)) {
@@ -690,7 +702,7 @@ unsafe fn icon_resolve_keys(this: usize, token: *const u8, list: *mut u32) -> u8
             return r;
         }
         refresh(st);
-        if let Some([left, right]) = stash_axis_icons(st, &action) {
+        if let Some([left, right]) = stash_axis_icons(st, &action).or_else(|| combined_icons(st, &text)) {
             list.write(left);
             list.add(1).write(right);
             count_at.write(2);
@@ -954,7 +966,7 @@ unsafe fn icon_source_keys(this: usize, name: *const u8, len: usize, list: *mut 
             return n;
         }
         refresh(st);
-        if let Some([left, right]) = stash_axis_icons(st, &action) {
+        if let Some([left, right]) = stash_axis_icons(st, &action).or_else(|| combined_icons(st, &text)) {
             list.write(left);
             list.add(1).write(right);
             list.cast::<u8>().add(0x18).cast::<u32>().write(2);
@@ -1044,6 +1056,34 @@ fn refresh_confirmation_hint(widget: usize, token: &str, fingerprint: u64, now: 
     true
 }
 
+/// Copies up to 96 bytes of a widget's token C string page-by-page (avoiding `VirtualQuery` on
+/// every iconless widget update, e.g. hundreds of phone messages), returning `None` early for
+/// unreadable addresses or non-`INPUT` tokens when confirmation hints are not being watched.
+fn read_hint_token_with(
+    tok_p: usize,
+    check_confirm: bool,
+    mut read_mem: impl FnMut(usize, &mut [u8]) -> bool,
+) -> Option<String> {
+    if tok_p < 0x10000 {
+        return None;
+    }
+    let mut buf = [0u8; 96];
+    let first = buf.len().min(0x1000 - (tok_p & 0xFFF));
+    if !read_mem(tok_p, &mut buf[..first]) {
+        return None;
+    }
+    if first < buf.len() && !buf[..first].contains(&0) && !read_mem(tok_p + first, &mut buf[first..]) {
+        return None;
+    }
+    let bytes = &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())];
+    // Only `INPUT...` tokens are ever nudged, unless a confirmation hint is being watched.
+    let tildes = bytes.iter().take_while(|&&c| c == b'~').count();
+    if !check_confirm && !bytes[tildes..].starts_with(b"INPUT") {
+        return None;
+    }
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
 unsafe extern "system" fn hint_pre_update(w: usize, b: usize) -> u64 {
     let base = game_base();
     let orig: unsafe extern "system" fn(usize, usize) -> u64 = core::mem::transmute(base + HINT_PRE_UPDATE as usize);
@@ -1065,10 +1105,12 @@ unsafe extern "system" fn hint_pre_update(w: usize, b: usize) -> u64 {
         return r;
     }
     let tok_p = (w as *const u8).add(0x160).cast::<usize>().read_unaligned();
-    if tok_p < 0x10000 || !truekeys_host::sys::readable(tok_p) {
+    // No `sys::readable` here: this runs for every widget without icons on every update (hundreds in the phone's
+    // messages), and VirtualQuery walks to the end of the region, milliseconds in a large one. The token is copied
+    // instead, page by page.
+    let Some(tok) = read_hint_token_with(tok_p, check_confirm, truekeys_host::os::read_memory) else {
         return r;
-    }
-    let tok = c_text(tok_p as *const u8, 96);
+    };
     let th = tok.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3));
     let confirm_refresh = check_confirm && refresh_confirmation_hint(w, &tok, th, now);
     let nudge = confirm_refresh || count == 0 && flags & 2 == 0 && tok.trim_start_matches('~').starts_with("INPUT") && {
@@ -1155,5 +1197,135 @@ mod tests {
         assert_eq!(action_hash(0x2C3), Some(0x2b31_4a1e));
         assert_eq!(action_by_hash(action_hash(0x2C4).unwrap()).as_deref(), Some("SCRIPT_RT"));
         assert_eq!(action_hash(0x9999), None);
+    }
+
+    #[test]
+    fn combined_chord_emits_two_distinct_icons_for_fix_steps_pull_and_arbitrary_chords() {
+        let (cfg, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let keycaps = keycap_codes();
+        let icon_of = |name: &str| {
+            let vk = crate::config::key_code(name).unwrap();
+            keycaps.iter().position(|&c| c == vk).map(|i| icons::KEYCAP_BASE + i as u32).unwrap()
+        };
+        let lmb = icon_of("Mouse1");
+        let rmb = icon_of("Mouse2");
+        assert_ne!(lmb, rmb);
+
+        // Fix Steps PULL prompt: INPUT_CONTEXT_LT (Mouse2) + INPUT_CONTEXT_RT (Mouse1).
+        // Emits two distinct side-by-side icons in token order (never single ambiguous 2004).
+        let pull = resolve_combined_icons(&cfg, "foot", &keycaps, "INPUTHC_0xc13a6564,INPUTHC_0x07b8beaf|PromptStyle=1");
+        assert_eq!(pull, Some([rmb, lmb]));
+        assert!(pull.unwrap().iter().all(|&id| id != 2004));
+
+        // Tilde-wrapped and reversed token order preserve exact left-to-right order.
+        assert_eq!(
+            resolve_combined_icons(&cfg, "foot", &keycaps, "~INPUTHC_0x07b8beaf,INPUTHC_0xc13a6564~"),
+            Some([lmb, rmb]),
+        );
+
+        // Scripted dual-trigger chord (SCRIPT_LT + SCRIPT_RT).
+        assert_eq!(
+            resolve_combined_icons(&cfg, "foot", &keycaps, "INPUTHC_0x2b314a1e,INPUTHC_0x26e9cd17"),
+            Some([rmb, lmb]),
+        );
+
+        // Any 2-key keyboard chord (e.g. COVER=Q, RELOAD=R) also resolves to 2 distinct keycaps.
+        assert_eq!(
+            resolve_combined_icons(&cfg, "foot", &keycaps, "INPUT_COVER,INPUT_RELOAD"),
+            Some([icon_of("Q"), icon_of("R")]),
+        );
+
+        // Single action or duplicate-key pair returns None.
+        assert_eq!(resolve_combined_icons(&cfg, "foot", &keycaps, "INPUTHC_0x07b8beaf"), None);
+        assert_eq!(resolve_combined_icons(&cfg, "foot", &keycaps, "INPUT_ATTACK,INPUT_CONTEXT_RT"), None);
+    }
+
+    #[test]
+    fn hint_token_reader_skips_phone_messages_and_splits_reads_on_page_boundaries() {
+        fn copy_from(base: usize, data: &[u8]) -> impl Fn(usize, &mut [u8]) -> bool + '_ {
+            move |addr: usize, out: &mut [u8]| {
+                if addr < base || addr + out.len() > base + data.len() {
+                    return false;
+                }
+                let off = addr - base;
+                out.copy_from_slice(&data[off..off + out.len()]);
+                true
+            }
+        }
+
+        // Low/null pointers never invoke memory reads.
+        let mut calls = 0usize;
+        assert_eq!(read_hint_token_with(0x0FFF, false, |_, _| { calls += 1; true }), None);
+        assert_eq!(calls, 0);
+
+        // Phone message body (non-INPUT) exits early without confirmation watch, but passes when watching confirm.
+        let msg = b"Hey, meet me outside the club!\0";
+        let mut page = [0u8; 256];
+        page[..msg.len()].copy_from_slice(msg);
+        let msg_reader = copy_from(0x20000, &page);
+        assert_eq!(read_hint_token_with(0x20000, false, &msg_reader), None);
+        assert_eq!(
+            read_hint_token_with(0x20000, true, &msg_reader).as_deref(),
+            Some("Hey, meet me outside the club!"),
+        );
+
+        // INPUT / ~INPUT~ tokens pass immediately when not watching confirm.
+        let mut tok_buf = [0u8; 128];
+        let tok_bytes = b"~INPUT_CONTEXT~\0";
+        tok_buf[..tok_bytes.len()].copy_from_slice(tok_bytes);
+        assert_eq!(
+            read_hint_token_with(0x20000, false, copy_from(0x20000, &tok_buf)).as_deref(),
+            Some("~INPUT_CONTEXT~"),
+        );
+
+        // Cross-page boundary: NUL on page 1 stops after 1 read and NEVER touches page 2.
+        let base_cross = 0x20FF0usize; // 16 bytes left on page 0x20000..0x21000
+        let short_cross = b"~INPUT_MAP~\0"; // 12 bytes, fits inside first 16 bytes
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let res = read_hint_token_with(base_cross, false, |a, o| {
+            ranges.push((a, o.len()));
+            assert!(a < 0x21000, "second page must not be touched when NUL is in first page");
+            o.fill(0);
+            o[..short_cross.len()].copy_from_slice(short_cross);
+            true
+        });
+        assert_eq!(res.as_deref(), Some("~INPUT_MAP~"));
+        assert_eq!(ranges, alloc::vec![(base_cross, 16)]);
+
+        // Cross-page boundary: token longer than 16 bytes performs 2 page-bounded reads (16 + 80 = 96).
+        let long_tok = b"~INPUTHC_0xc13a6564,INPUTHC_0x07b8beaf~\0";
+        let mut long_mem = [0u8; 128];
+        long_mem[..long_tok.len()].copy_from_slice(long_tok);
+        let mut split_ranges: Vec<(usize, usize)> = Vec::new();
+        let inner = copy_from(base_cross, &long_mem);
+        let res = read_hint_token_with(base_cross, false, |a, o| {
+            split_ranges.push((a, o.len()));
+            inner(a, o)
+        });
+        assert_eq!(res.as_deref(), Some("~INPUTHC_0xc13a6564,INPUTHC_0x07b8beaf~"));
+        assert_eq!(split_ranges, alloc::vec![(base_cross, 16), (0x21000, 80)]);
+
+        // Unreadable second page returns None cleanly.
+        let mut fail_calls = 0usize;
+        let res = read_hint_token_with(base_cross, false, |a, o| {
+            fail_calls += 1;
+            if a == base_cross {
+                o.fill(b'A'); // no NUL on page 1
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(res, None);
+        assert_eq!(fail_calls, 2);
+    }
+
+    #[test]
+    fn trunk_menu_uses_dedicated_u_key_not_r() {
+        let (cfg, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        let on = |a: &str| -> Vec<u16> { cfg.keybind.iter().filter(|(n, _)| n == a).map(|&(_, k)| k).collect() };
+        assert_eq!(on("ID_2A7"), alloc::vec![crate::config::key_code("U").unwrap()]);
+        assert_eq!(on("ID_2AB"), alloc::vec![crate::config::key_code("R").unwrap()]);
     }
 }

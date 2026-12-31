@@ -303,6 +303,10 @@ pub(crate) struct Module {
     /// `DARNER_FAST_FP` ([`fastfp`]): LLVM `fast` on the f32 binary operations outside
     /// [`Self::strict_fp_insts`] when written.
     fast_fp: bool,
+    /// AMD-safe hardware fast-FP mode ([`fastfp`]): enables NaN-safe hardware FP folds
+    /// and non-strict `FMad` contraction without emitting LLVM `0x1f` fast-math flags
+    /// or dropping unbounded `v_mul_legacy_f32` zero guards.
+    safe_fast_fp: bool,
     /// Output signature ids whose backward cone stays strict ([`fastfp`]).
     strict_outputs: Vec<u32>,
     /// The guarded legacy products ([`Self::note_product`]) and what the program's float class
@@ -811,6 +815,73 @@ impl Module {
         live
     }
 
+    /// `DARNER_JOIN_EDGES` (`super::join_edges_enabled`, default ON on AMD): a block with no phi
+    /// and no instruction that only jumps on (the lowering gives every forward edge into a join a
+    /// block of its own, for what it computes on that edge, and most stay empty) is left out: the
+    /// block before it goes straight on and the target's phis name that block. A loop whose exits
+    /// all lead to one join then has one exit block, as DXC's code has, not one empty block per
+    /// exit, which the AMD compiler joined behind per-lane flags (`8cb27ccf2d50c606`: 144 VGPRs ->
+    /// 72 VGPRs). Not where the block before already reaches the target, nor for the entry. Exact:
+    /// no instruction moves. Ported from cool_fox `1e316adbe` / RYUKI V2.0.0 / hustler-amd (GPL-3.0-or-later).
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let reached = {
+            let mut seen = vec![false; n];
+            let mut stack = Vec::new();
+            if n > 0 {
+                seen[0] = true;
+                stack.push(0usize);
+            }
+            while let Some(b) = stack.pop() {
+                for &s in successors(self.blocks[b].term).iter() {
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        for t in 1..n {
+            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[t].term else {
+                continue;
+            };
+            let [p] = preds[t][..] else { continue };
+            if target == t || p == t || successors(self.blocks[p].term).contains(&target) {
+                continue;
+            }
+            let to = |x: usize| if x == t { target } else { x };
+            self.blocks[p].term = match self.blocks[p].term {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == t {
+                            *from = p;
+                        }
+                    }
+                }
+            }
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            self.blocks[t].term = Some(Term::Ret);
+        }
+    }
+
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -993,6 +1064,225 @@ impl Module {
             }
         }
         (rpo, preds, idom)
+    }
+
+    /// Reroutes compute loop emergency stops (`stop`, originally a `ret` block) to a normal exit
+    /// of the enclosing loop when the shader contains wave/quad/group-barrier convergence ops.
+    ///
+    /// Ported from Macko/hustler-amd Beta 4 (`emit/bitcode/loops/stops.rs`, GPL-3.0-or-later):
+    /// a branch straight to `ret` out of a loop lets the GPU driver defer lane reconvergence
+    /// until shader exit, dropping lanes from post-loop `WaveActive*`/quad/barrier calls
+    /// (e.g. `CS_DepthProcessingHBO` black 8x8 sun-shadow squares).
+    ///
+    /// Returns `(rerouted, remaining)`.
+    pub(crate) fn stops_leave_loops(&mut self, stop: usize) -> (usize, usize) {
+        let meets = |name: &str| {
+            let Some(op) = name.strip_prefix("dx.op.") else {
+                return false;
+            };
+            op.starts_with("barrier")
+                || op.starts_with("quad")
+                || (op.starts_with("wave") && !op.starts_with("waveGetLane"))
+        };
+        let has_meet = self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+            matches!(&self.insts[i as usize].op, Op::Call(f, _) if meets(&self.funcs[*f as usize].name))
+        });
+        if !has_meet || self.blocks.is_empty() {
+            return (0, 0);
+        }
+        let n = self.blocks.len();
+        let (order, preds, idom) = self.analyze();
+        let mut number = vec![usize::MAX; n];
+        for (k, &b) in order.iter().enumerate() {
+            number[b] = k;
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            if number[a] == usize::MAX || number[b] == usize::MAX {
+                return false;
+            }
+            loop {
+                if a == b {
+                    return true;
+                }
+                if b == 0 {
+                    return false;
+                }
+                b = idom[b];
+            }
+        };
+        let succ: Vec<Vec<usize>> = (0..n)
+            .map(|b| {
+                let mut s = Vec::new();
+                for &t in successors(self.blocks[b].term).iter() {
+                    if !s.contains(&t) {
+                        s.push(t);
+                    }
+                }
+                s
+            })
+            .collect();
+        let from: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&u| succ[u].contains(&stop))
+            .collect();
+        if from.is_empty() {
+            return (0, 0);
+        }
+        // Discover natural loops (one per header), then reverse so outermost loops are tried first.
+        let mut latches: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &order {
+            for &s in &succ[b] {
+                if dominates(s, b) {
+                    latches[s].push(b);
+                }
+            }
+        }
+        let mut around: Vec<(usize, usize, Vec<bool>)> = Vec::new();
+        for &h in &order {
+            if latches[h].is_empty() {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut size = 1usize;
+            let mut stack = latches[h].clone();
+            while let Some(b) = stack.pop() {
+                if body[b] {
+                    continue;
+                }
+                body[b] = true;
+                size += 1;
+                stack.extend(preds[b].iter().copied());
+            }
+            around.push((size, number[h], body));
+        }
+        around.sort_by_key(|&(size, h_ord, _)| (size, h_ord));
+        around.reverse();
+
+        let mut done = 0usize;
+        let unmade = self.unmade_reads();
+        for &u in &from {
+            let mut ways = Vec::new();
+            for (_, _, body) in around.iter().filter(|(_, _, body)| body[u]) {
+                let first = ways.len();
+                for &b in order.iter().filter(|&&b| body[b]) {
+                    for &t in succ[b].iter().filter(|&&t| !body[t] && t != stop) {
+                        if !ways[first..].iter().any(|&(w, _)| w == t) {
+                            ways.push((t, b));
+                        }
+                    }
+                }
+            }
+            done += usize::from(
+                ways.into_iter()
+                    .any(|(way, beside)| self.stop_goes_to(u, stop, way, beside, unmade)),
+            );
+        }
+        (done, from.len() - done)
+    }
+
+    fn stop_goes_to(
+        &mut self,
+        u: usize,
+        stop: usize,
+        way: usize,
+        beside: usize,
+        unmade: usize,
+    ) -> bool {
+        if successors(self.blocks[u].term).contains(&way) {
+            return false;
+        }
+        let Some(old) = self.blocks[u].term else {
+            return false;
+        };
+        let to = |t: usize| if t == stop { way } else { t };
+        self.blocks[u].term = Some(match old {
+            Term::CondBr(c, a, b) => Term::CondBr(c, to(a), to(b)),
+            Term::Br(t) => Term::Br(to(t)),
+            Term::Ret => return false,
+        });
+        let phis = self.blocks[way].phis.clone();
+        for &p in &phis {
+            if let Op::Phi(from) = &mut self.insts[p as usize].op
+                && let Some(&(v, _)) = from.iter().find(|(_, b)| *b == beside)
+            {
+                from.push((v, u));
+            }
+        }
+        if self.unmade_reads() <= unmade {
+            return true;
+        }
+        self.blocks[u].term = Some(old);
+        for &p in &phis {
+            if let Op::Phi(from) = &mut self.insts[p as usize].op {
+                from.retain(|(_, b)| *b != u);
+            }
+        }
+        false
+    }
+
+    /// Counts operand reads whose defining instruction does not dominate the use site.
+    fn unmade_reads(&self) -> usize {
+        let n = self.blocks.len();
+        let (order, _, idom) = self.analyze();
+        let mut reached = vec![false; n];
+        for &b in &order {
+            reached[b] = true;
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            if !reached[a] || !reached[b] {
+                return false;
+            }
+            loop {
+                if a == b {
+                    return true;
+                }
+                if b == 0 {
+                    return false;
+                }
+                b = idom[b];
+            }
+        };
+        let mut at = vec![(usize::MAX, 0usize); self.insts.len()];
+        for &b in &order {
+            for (pos, &i) in self.blocks[b]
+                .phis
+                .iter()
+                .chain(&self.blocks[b].body)
+                .enumerate()
+            {
+                at[i as usize] = (b, pos);
+            }
+        }
+        let there = |v: V, b: usize, pos: usize| match v {
+            V::Inst(i) => {
+                let (d, k) = at[i as usize];
+                d != usize::MAX && if d == b { k < pos } else { dominates(d, b) }
+            }
+            _ => true,
+        };
+        let mut unmade = 0usize;
+        for &b in &order {
+            let phis = self.blocks[b].phis.len();
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(from) = &self.insts[p as usize].op {
+                    unmade += from
+                        .iter()
+                        .filter(|&&(v, q)| reached[q] && !there(v, q, usize::MAX))
+                        .count();
+                }
+            }
+            for (pos, &i) in self.blocks[b].body.iter().enumerate() {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    unmade += usize::from(!there(v, b, phis + pos));
+                });
+            }
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                unmade += usize::from(!there(c, b, usize::MAX));
+            }
+        }
+        unmade
     }
 
     pub fn write(&self) -> Vec<u8> {

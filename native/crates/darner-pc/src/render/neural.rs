@@ -62,6 +62,12 @@ pub(crate) fn ask(on: bool) {
     }
 }
 
+/// Whether the player asked for neural rendering.
+#[inline]
+pub(super) fn asked() -> bool {
+    ASKED.load(Relaxed)
+}
+
 pub(crate) fn ask_part(part: f32) {
     PART.store(part.clamp(0.25, 1.0).to_bits(), Relaxed);
 }
@@ -128,7 +134,7 @@ pub(super) fn core_is(ngx: &Ngx, able: GetParams) {
 // ---- What a frame gives --------------------------------------------------------------------------------------------------------------------
 
 pub(super) struct Inputs {
-    copies: Arc<Copies>,
+    pub(super) copies: Arc<Copies>,
     said: Said,
 }
 

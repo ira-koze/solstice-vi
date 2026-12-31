@@ -7,17 +7,21 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use super::clock;
 use super::fsr;
+use super::overlap;
 use super::passes::{Is, turn};
 use super::recorder::Recorder;
 use super::rr;
 use super::sharpen;
+use super::textures::Tex;
 use super::upscaler::{self, Who};
 
 pub(super) type Params = c_void;
@@ -238,6 +242,7 @@ const HDR: u32 = 1;
 const VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const DEPTH_INFINITE: u32 = 1 << 4;
 const AUTO_EXPOSURE: u32 = 1 << 5;
 
 struct Feature {
@@ -259,11 +264,19 @@ struct Asked {
     steady: u32,
     /// The camera of the picture right before this one, if that was one with the rays.
     before: Option<rr::View>,
-    /// AMD's, if that is who does it ([`super::fsr`]).
+    /// AMD's, if that is who does it ([`super::fsr`]), and how many consecutive non-reset pictures it made.
     fsr: Option<fsr::Context>,
+    fsr_steady: u32,
+    fsr_dispatches: u64,
     refused: Option<([u32; 2], [u32; 2], u32)>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+    /// Last valid vertical camera FOV (radians) seen on this context, for abrupt camera-cut reset detection.
+    last_fov: Option<f32>,
+    /// Last validated camera view on this context, for teleport / look-behind flip reset detection.
+    last_view: Option<super::generate::View>,
+    /// Wall-clock time of the last successful upscaler dispatch (detects >250 ms pause/map/Alt+Tab stalls).
+    last_dispatch: Option<Instant>,
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
@@ -344,6 +357,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
     let name = unsafe { context.replace(0) };
     match held(&CONTEXTS).get_or_insert_default().remove(&name) {
         Some(asked) => {
+            overlap::lives(false);
             leave(asked.feature);
             leave(asked.rays);
             held(&LEFT_FSR).extend(asked.fsr.map(|context| (Instant::now(), context)));
@@ -364,9 +378,12 @@ fn halton(mut index: i32, base: i32) -> f32 {
     sum
 }
 
-/// How many such places there are for a width drawn and a width shown.
+/// How many jitter phases there are for a render width and output width, matching AMD FidelityFX
+/// `ffxFsr2GetJitterPhaseCount` (`floor(8 * (output / render)^2)`, at least `1`).
 fn phases(render: u32, output: u32) -> i32 {
-    (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32
+    let render = u128::from(render.max(1));
+    let output = u128::from(output);
+    ((8 * output * output) / (render * render)).clamp(1, i32::MAX as u128) as i32
 }
 
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
@@ -381,6 +398,11 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
         // SAFETY: a description of the engine's.
         let said = all.as_mut().and_then(|all| unsafe { all.get_mut(&name)?.fsr.as_mut()?.query(desc) });
         if let Some(DONE) = said {
+            return DONE;
+        }
+    } else if fsr::there() && !upscaler::is_dlss() && !upscaler::is_own() {
+        // SAFETY: context-free `0x1_0004`/`0x1_0005` queries forward straight to AMD's loaded FSR library.
+        if let Some(DONE) = unsafe { fsr::query_null(desc) } {
             return DONE;
         }
     }
@@ -526,6 +548,14 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     match done {
         Ok(()) => DONE,
         Err(why) => {
+            // Any skipped/failed dispatch leaves a 1-frame gap in temporal motion vectors; force reset on the next frame.
+            if let Some(asked) = held(&CONTEXTS).as_mut().and_then(|all| all.get_mut(&name)) {
+                asked.fsr_steady = 0;
+                asked.last_view = None;
+                if let Some(context) = &mut asked.fsr {
+                    context.missed();
+                }
+            }
             once(&why);
             FAILED
         }
@@ -547,9 +577,32 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let exposure = renderer.textures.get(at(0xA8));
     let (render, output) = (pair(0x178), pair(0x180));
     // SAFETY: as above.
-    let reset = unsafe { field::<u8>(desc, 0x198) } != 0;
+    let engine_reset = unsafe { field::<u8>(desc, 0x198) } != 0;
+    let raw_fov = number(0x1A4);
+    let raw_planes = [number(0x19C), number(0x1A0)];
+    let raw_frame_ms = number(0x190);
+    let fov_valid = raw_fov.is_finite() && raw_fov > 0.0 && raw_fov < std::f32::consts::PI;
+    let fov = fsr::sanitize_fov(raw_fov);
+    let now = Instant::now();
     let mut all = held(&CONTEXTS);
     let asked = all.as_mut().and_then(|all| all.get_mut(&name)).ok_or("the engine did not begin with it")?;
+    let (hdr, vectors_at_output, depth_inverted, depth_infinite) = (
+        asked.flags & HDR != 0,
+        asked.flags & VECTORS_AT_OUTPUT != 0,
+        asked.flags & DEPTH_INVERTED != 0,
+        asked.flags & DEPTH_INFINITE != 0,
+    );
+    let current_view = super::generate::current_view(raw_planes, fov, depth_inverted, depth_infinite);
+    let fov_jump = fov_valid && fsr::should_reset_for_fov_jump(asked.last_fov, fov);
+    let view_cut = asked
+        .last_view
+        .as_ref()
+        .zip(current_view.as_ref())
+        .is_some_and(|(prev, curr)| super::generate::hard_camera_cut(prev, curr));
+    let wall_ms = asked.last_dispatch.map(|prev| now.saturating_duration_since(prev).as_secs_f32() * 1000.0);
+    let stalled = (raw_frame_ms.is_finite() && raw_frame_ms > fsr::STALL_RESET_MS) || wall_ms.is_some_and(|ms| ms > fsr::STALL_RESET_MS);
+    let first_fsr = asked.fsr.is_some() && asked.fsr_dispatches == 0;
+    let reset = engine_reset || fov_jump || view_cut || stalled || first_fsr;
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
     let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
@@ -565,43 +618,515 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     if asked.feature.is_none() && asked.refused == Some((render, output, MODEL.load(Relaxed))) {
         return Err("it was refused for this size and model".into());
     }
-    let jitter = [number(0x168), number(0x16C)];
-    let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
+    let jitter = fsr::sanitize_jitter([number(0x168), number(0x16C)]);
     let found = if rr::on() && asked.fsr.is_none() {
         rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output })
     } else {
         None
     };
-    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
+    let fsr_consumes_reactive = asked.fsr.as_ref().is_some_and(fsr::Context::consumes_reactive);
+    let reactive_inputs = if fsr_consumes_reactive && hdr && masks[0].is_none() {
+        Some(fsr::find_reactive_inputs(render, renderer.space.frames()))
+    } else {
+        None
+    };
+    let used: Vec<_> = [&color, &depth, &vectors, &out]
+        .into_iter()
+        .chain(&exposure)
+        .chain(masks.iter().flatten())
+        .chain(found.iter().flat_map(|f| f.textures()))
+        .chain(reactive_inputs.iter().flat_map(fsr::ReactiveInputs::textures))
+        .cloned()
+        .collect();
     let mut done = Err("no list to be had".to_owned());
     let mut neural = None;
     let mut inputs = None;
     let said = super::generate::Said {
         render,
         vectors_size: if asked.flags & VECTORS_AT_OUTPUT != 0 { output } else { render },
-        vectors_scale: [number(0x170), number(0x174)],
-        jitter: [number(0x168), number(0x16C)],
+        vectors_scale: fsr::sanitize_mv_scale([number(0x170), number(0x174)]),
+        jitter,
         reset,
-        planes: [number(0x19C), number(0x1A0)],
-        fov: number(0x1A4),
-        inverted: asked.flags & DEPTH_INVERTED != 0,
+        planes: raw_planes,
+        fov,
+        inverted: depth_inverted,
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
-    let record = |list: &ID3D12GraphicsCommandList7| {
+    let extra = super::generate::Extra {
+        frame_ms: raw_frame_ms,
+        infinite: depth_infinite,
+        max_render: [asked.most[0].max(render[0]), asked.most[1].max(render[1])],
+    };
+    let pre_exposure = number(0x194);
+    /// Consecutive non-reset frames required before overlapping the upscaler + post-FX + HUD + Present beside Frame `N+1`.
+    const STEADY: u32 = 8;
+
+    // -----------------------------------------------------------------------
+    // AMD FSR overlap path (`LAST` high-priority Direct queue on RDNA 2)
+    // -----------------------------------------------------------------------
+    if asked.fsr.is_some() {
+        let fsr_goes_on = asked.fsr_steady >= STEADY && !reset;
+        let fsr_beside = fsr_goes_on && r.may_end_beside();
+        overlap::lives(fsr_beside);
+        if fsr_beside {
+            let known = overlap::known();
+            let twins = known.all();
+            let mut prep_used: Vec<Arc<Tex>> = [&color, &depth, &vectors]
+                .into_iter()
+                .chain(reactive_inputs.iter().flat_map(fsr::ReactiveInputs::textures))
+                .chain(twins.iter().map(|t| &t.0))
+                .cloned()
+                .collect();
+            prep_used.sort_by_key(|t| t.id);
+            prep_used.dedup_by_key(|t| t.id);
+            let mut cleaned = None;
+            let mut depth_copy = None;
+            // Phase 1 on `queue[0]`: HDR clean + fused reactive mask, FG/neural copies, and auto-learned overlap twins.
+            // `aside_timed` marks `touch.ours = true`, guaranteeing Frame `N-1`'s `LAST` finishes before we overwrite
+            // `CleanState` or `Twin` textures.
+            // SAFETY: the caller's.
+            let prepped = unsafe {
+                r.aside_timed(&prep_used, |list, mark| {
+                    if hdr {
+                        let mut clean_read: Vec<&Arc<Tex>> = if fsr_consumes_reactive {
+                            [&color, &depth]
+                                .into_iter()
+                                .chain(reactive_inputs.iter().flat_map(fsr::ReactiveInputs::textures))
+                                .collect()
+                        } else {
+                            vec![&color]
+                        };
+                        clean_read.sort_by_key(|t| t.id);
+                        clean_read.dedup_by_key(|t| t.id);
+                        clean_read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
+                        mark(clock::FSR_CLEAN, if fsr_consumes_reactive { "FSR clean + reactive" } else { "FSR clean" });
+                        let depth_srv = fsr_consumes_reactive
+                            .then(|| depth.view_format(0, false, 0).map(|f| (&depth.resource, DXGI_FORMAT(f as i32))))
+                            .flatten();
+                        let (water_surface, water_depth, water_rough_bias) = match reactive_inputs.as_ref().and_then(|r| r.water.as_ref()) {
+                            Some((s, d, bias)) => (Some(&s.resource), Some(&d.resource), *bias),
+                            None => (None, None, 0.0),
+                        };
+                        let glass_layer = reactive_inputs.as_ref().and_then(|r| r.glass.as_ref()).map(|g| &g.resource);
+                        cleaned = fsr::clean_and_reactive(
+                            &renderer.device,
+                            list,
+                            &color.resource,
+                            render,
+                            &fsr::ReactiveParams {
+                                depth: depth_srv,
+                                water_surface,
+                                water_depth,
+                                water_rough_bias,
+                                glass_layer,
+                                depth_inverted,
+                                engine_has_mask: masks[0].is_some() || !fsr_consumes_reactive,
+                            },
+                        );
+                        // Leave private `cleaned` textures at `COMMON` (`Is::Home`) for cross-queue consumption on `LAST`.
+                        if let Some(clean_out) = &cleaned {
+                            if let Some(reactive_tex) = &clean_out.reactive {
+                                turn(list, reactive_tex, Is::Read, Is::Home);
+                            }
+                            turn(list, &clean_out.color, Is::Read, Is::Home);
+                        }
+                        clean_read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
+                    }
+                    inputs = super::generate::copied_with(list, &depth, &vectors, said, extra);
+                    neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
+                    depth_copy = inputs
+                        .as_ref()
+                        .map(|i| &i.copies)
+                        .or(neural.as_ref().map(|i| &i.copies))
+                        .filter(|_| known.is_for_rays(depth.id))
+                        .map(|c| c.depth.clone());
+                    let needed = twins.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
+                    needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
+                })
+            };
+            if let Some(inputs) = inputs.take() {
+                super::generate::recorded_with(r.last(), inputs, extra);
+            }
+            if let Some(inputs) = neural.take() {
+                super::neural::recorded(r.last(), inputs);
+            }
+            if prepped {
+                let context = asked.fsr.as_mut().expect("checked above");
+                let mut reads: Vec<u32> = Vec::new();
+                let mut bridge_home: Vec<Arc<Tex>> = vec![out.clone()];
+                let mut resolve = |t: &Arc<Tex>, ours: Option<&ID3D12Resource>| -> ID3D12Resource {
+                    if let Some(copy) = ours.or_else(|| known.twin(t.id, overlap::RAYS).filter(|tw| !tw.late).map(|tw| &tw.twin)) {
+                        copy.clone()
+                    } else {
+                        reads.push(t.id);
+                        bridge_home.push(t.clone());
+                        t.resource.clone()
+                    }
+                };
+                let color_res = resolve(&color, cleaned.as_ref().map(|o| &o.color));
+                let depth_res = resolve(&depth, depth_copy.as_ref());
+                let vectors_res = resolve(&vectors, None);
+                let exposure_res = exposure.as_ref().map(|t| resolve(t, None));
+                let mask0_res = masks[0]
+                    .as_ref()
+                    .map(|t| resolve(t, None))
+                    .or_else(|| cleaned.as_ref().and_then(|o| o.reactive.clone()));
+                let mask1_res = masks[1].as_ref().map(|t| resolve(t, None));
+                bridge_home.sort_by_key(|t| t.id);
+                bridge_home.dedup_by_key(|t| t.id);
+                let mut read_res: Vec<&ID3D12Resource> = [
+                    Some(&color_res),
+                    Some(&depth_res),
+                    Some(&vectors_res),
+                    exposure_res.as_ref(),
+                    mask0_res.as_ref(),
+                    mask1_res.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                read_res.sort_by_key(|res| res.as_raw() as usize);
+                read_res.dedup_by_key(|res| res.as_raw() as usize);
+                let copied_twins: Vec<Arc<overlap::Twin>> = twins.into_iter().map(|t| t.1).collect();
+                // Phase 2 on `LAST`: FSR upscale runs directly on the high-priority Direct end-of-frame queue
+                // alongside post-FX + HUD + Present while Frame `N+1` starts immediately on `queue[0]`.
+                // SAFETY: the caller's.
+                unsafe {
+                    r.alone_direct(&reads, &[out.id], copied_twins, &bridge_home, |list, mark| {
+                        turn(list, &out.resource, Is::Home, Is::Written);
+                        let (fsr_sharpness, between) = sharpen::between_for_fsr(&renderer.device, &out, output, true);
+                        if let Some(between) = &between {
+                            turn(list, between, Is::Home, Is::Written);
+                        }
+                        read_res.iter().for_each(|res| turn(list, res, Is::Home, Is::Read));
+                        mark(clock::FSR_UPSCALE, "FSR upscale");
+                        // SAFETY: engine's description, open Direct list on `LAST`, textures bridged to `Is::Read`/`Is::Written`.
+                        done = context.record_with_reset(
+                            list,
+                            desc,
+                            [
+                                Some(&color_res),
+                                Some(&depth_res),
+                                Some(&vectors_res),
+                                exposure_res.as_ref(),
+                                mask0_res.as_ref(),
+                                mask1_res.as_ref(),
+                                Some(between.as_ref().unwrap_or(&out.resource)),
+                            ],
+                            fsr_sharpness,
+                            reset,
+                        );
+                        mark(clock::ASIDE, "lists of our own");
+                        match &between {
+                            Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
+                            Some(between) => turn(list, between, Is::Written, Is::Home),
+                            None => {}
+                        }
+                        read_res.iter().for_each(|res| turn(list, res, Is::Read, Is::Home));
+                        turn(list, &out.resource, Is::Written, Is::Home);
+                    });
+                }
+            }
+            if done.is_ok() {
+                asked.fsr_steady = asked.fsr_steady.saturating_add(1);
+                asked.fsr_dispatches = asked.fsr_dispatches.saturating_add(1);
+                asked.last_fov = fov_valid.then_some(fov);
+                asked.last_view = current_view;
+                asked.last_dispatch = Some(now);
+            } else {
+                asked.fsr_steady = 0;
+                asked.last_view = None;
+                if let Some(context) = &mut asked.fsr {
+                    context.missed();
+                }
+            }
+            return done;
+        }
+    } else {
+        // -------------------------------------------------------------------
+        // NVIDIA Ray Reconstruction overlap path (`ALONE` compute or `LAST` Direct)
+        // -------------------------------------------------------------------
+        let rr_goes_on = asked.last == Some(true) && asked.steady >= STEADY && !reset;
+        let rr_beside = found.as_ref().filter(|_| rr_goes_on && r.may_end_beside()).zip(asked.rays.as_ref()).zip(NGX.get());
+        overlap::lives(rr_beside.is_some());
+        if let Some(((found, f), ngx)) = rr_beside {
+            let known = overlap::known();
+            let twins = known.all();
+            let mut rr_used = used.clone();
+            rr_used.extend(twins.iter().map(|t| t.0.clone()));
+            rr_used.sort_by_key(|t| t.id);
+            rr_used.dedup_by_key(|t| t.id);
+            let mut made: Result<([ID3D12Resource; 4], Option<ID3D12Resource>, Option<[ID3D12Resource; 2]>), String> = Err("no list to be had".to_owned());
+            let mut depth_copy = None;
+            // SAFETY: the caller's.
+            unsafe {
+                r.aside(&rr_used, |list| {
+                    let _one = held(&ONE);
+                    sweep(ngx);
+                    let scale = [0x170, 0x174].map(|at| if number(at) == 0.0 { 1.0 } else { number(at) });
+                    let before = asked.before.take();
+                    made = rr::guides(&renderer.device, list, found, render, &rr::Before { view: before.as_ref(), scale }).map(|(guides, motion)| {
+                        let clean = if hdr && rr::raw() { rr::light(&renderer.device, list, &color, masks[0].as_deref(), render) } else { None };
+                        (guides, motion, clean)
+                    });
+                    inputs = super::generate::copied_with(list, &depth, &vectors, said, extra);
+                    neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
+                    depth_copy = inputs
+                        .as_ref()
+                        .map(|i| &i.copies)
+                        .or(neural.as_ref().map(|i| &i.copies))
+                        .filter(|_| known.is_for_rays(depth.id))
+                        .map(|c| c.depth.clone());
+                    let needed = twins.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
+                    needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
+                });
+            }
+            if let Some(inputs) = inputs.take() {
+                super::generate::recorded_with(r.last(), inputs, extra);
+            }
+            if let Some(inputs) = neural.take() {
+                super::neural::recorded(r.last(), inputs);
+            }
+            let rr_done = made.and_then(|(guides, motion, clean)| {
+                let mut reads = Vec::new();
+                let mut bridge_home: Vec<Arc<Tex>> = vec![out.clone()];
+                let mut seen = |tex: &Arc<Tex>, ours: Option<&ID3D12Resource>| -> ID3D12Resource {
+                    if let Some(copy) = ours.or_else(|| known.twin(tex.id, overlap::RAYS).filter(|t| !t.late).map(|t| &t.twin)) {
+                        copy.clone()
+                    } else {
+                        reads.push(tex.id);
+                        bridge_home.push(tex.clone());
+                        tex.resource.clone()
+                    }
+                };
+                let (color_res, depth_res, vectors_res) = (
+                    seen(&color, clean.as_ref().map(|c| &c[0])),
+                    seen(&depth, depth_copy.as_ref()),
+                    seen(&vectors, None),
+                );
+                let exposure_res = exposure.as_ref().map(|t| seen(t, None));
+                bridge_home.sort_by_key(|t| t.id);
+                bridge_home.dedup_by_key(|t| t.id);
+                let copied_twins: Vec<Arc<overlap::Twin>> = twins.into_iter().map(|t| t.1).collect();
+                let mut eval_done = Err("no list to be had".to_owned());
+                let mut record_rr = |list: &ID3D12GraphicsCommandList7| {
+                    let _one = held(&ONE);
+                    let between = sharpen::between(&renderer.device, &out, output);
+                    turn(list, &out.resource, Is::Home, Is::Written);
+                    if let Some(between) = &between {
+                        turn(list, between, Is::Home, Is::Written);
+                    }
+                    let map = Map(f.params as *mut Params);
+                    map.resource(c"Color", color_res.as_raw());
+                    map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
+                    map.resource(c"Depth", depth_res.as_raw());
+                    map.resource(c"MotionVectors", vectors_res.as_raw());
+                    map.resource(c"ExposureTexture", exposure_res.as_ref().map_or(std::ptr::null_mut(), |t| t.as_raw()));
+                    let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
+                    for (name, value) in [
+                        (c"Jitter.Offset.X", jitter[0]),
+                        (c"Jitter.Offset.Y", jitter[1]),
+                        (c"MV.Scale.X", or_one(number(0x170))),
+                        (c"MV.Scale.Y", or_one(number(0x174))),
+                        (c"Sharpness", 0.0),
+                        (c"DLSS.Pre.Exposure", or_one(pre_exposure)),
+                        (c"DLSS.Exposure.Scale", 1.0),
+                        (c"FrameTimeDeltaInMsec", number(0x190)),
+                    ] {
+                        map.f32(name, value);
+                    }
+                    map.i32(c"Reset", 0);
+                    map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                    map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+                    let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
+                    names.iter().zip(&guides).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
+                    map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
+                    map.resource(c"GBuffer.SpecularMvec", motion.as_ref().map_or(std::ptr::null_mut(), |m| m.as_raw()));
+                    if motion.is_some() {
+                        map.resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+                    }
+                    let skin = rr::skin(render, renderer.space.frames());
+                    map.resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", skin.as_ref().map_or(std::ptr::null_mut(), |s| s.as_raw()));
+                    let (of_world, projection) = (found.view.of_world(), found.view.projection);
+                    map.pointer(c"WorldToViewMatrix", of_world.as_ptr().cast());
+                    map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
+                    map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
+                    // SAFETY: open list, live feature and textures.
+                    let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
+                    eval_done = if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) };
+                    match &between {
+                        Some(between) if eval_done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
+                        Some(between) => turn(list, between, Is::Written, Is::Home),
+                        None => {}
+                    }
+                    turn(list, &out.resource, Is::Written, Is::Home);
+                };
+                // SAFETY: the caller's.
+                if super::layouts::direct_home() {
+                    unsafe { r.alone_direct(&reads, &[out.id], copied_twins, &bridge_home, |list, _| record_rr(list)) };
+                } else {
+                    unsafe { r.alone(&reads, &[out.id], copied_twins, record_rr) };
+                }
+                eval_done
+            });
+            match rr_done {
+                Ok(()) => {
+                    rr::made();
+                    asked.before = found.exact.then_some(found.view);
+                    asked.steady = asked.steady.saturating_add(1);
+                    if asked.steady == 300 {
+                        leave(asked.feature.take());
+                    }
+                    return Ok(());
+                }
+                Err(why) => {
+                    rr::refused(&why);
+                    asked.steady = 0;
+                    asked.last = None;
+                    return Err(why);
+                }
+            }
+        }
+    }
+
+    let record = |list: &ID3D12GraphicsCommandList7, mark: &mut dyn FnMut(u64, &'static str)| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
-            let mut read: Vec<_> = textures.into_iter().flatten().collect();
+            let mut read: Vec<_> = textures
+                .into_iter()
+                .flatten()
+                .chain(reactive_inputs.iter().flat_map(fsr::ReactiveInputs::textures))
+                .collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
             read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
+            mark(clock::FSR_CLEAN, if fsr_consumes_reactive { "FSR clean + reactive" } else { "FSR clean" });
+            let cleaned = if hdr {
+                let depth_srv = fsr_consumes_reactive
+                    .then(|| depth.view_format(0, false, 0).map(|f| (&depth.resource, DXGI_FORMAT(f as i32))))
+                    .flatten();
+                let (water_surface, water_depth, water_rough_bias) = match reactive_inputs.as_ref().and_then(|r| r.water.as_ref()) {
+                    Some((s, d, bias)) => (Some(&s.resource), Some(&d.resource), *bias),
+                    None => (None, None, 0.0),
+                };
+                let glass_layer = reactive_inputs.as_ref().and_then(|r| r.glass.as_ref()).map(|g| &g.resource);
+                fsr::clean_and_reactive(
+                    &renderer.device,
+                    list,
+                    &color.resource,
+                    render,
+                    &fsr::ReactiveParams {
+                        depth: depth_srv,
+                        water_surface,
+                        water_depth,
+                        water_rough_bias,
+                        glass_layer,
+                        depth_inverted,
+                        engine_has_mask: masks[0].is_some() || !fsr_consumes_reactive,
+                    },
+                )
+            } else {
+                None
+            };
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
+            let color_in = cleaned.as_ref().map(|o| &o.color).or(a);
+            let reactive_in = e.or_else(|| cleaned.as_ref().and_then(|o| o.reactive.as_ref()));
+            let sharpness = sharpen::strength();
+            let (fsr_sharpness, between) = sharpen::between_for_fsr(&renderer.device, &out, output, true);
+            if let Some(between) = &between {
+                turn(list, between, Is::Home, Is::Written);
+            }
+            mark(clock::FSR_UPSCALE, "FSR upscale");
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
-            done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
+            done = unsafe {
+                context.record_with_reset(
+                    list,
+                    desc,
+                    [color_in, b, c, d, reactive_in, f, Some(between.as_ref().unwrap_or(&out.resource))],
+                    fsr_sharpness,
+                    reset,
+                )
+            };
+            mark(clock::ASIDE, "lists of our own");
+            match &between {
+                Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
+                Some(between) => turn(list, between, Is::Written, Is::Home),
+                None => {}
+            }
+            if let Some(clean_out) = &cleaned {
+                if let Some(reactive_tex) = &clean_out.reactive {
+                    turn(list, reactive_tex, Is::Read, Is::Home);
+                }
+                turn(list, &clean_out.color, Is::Read, Is::Home);
+            }
             read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);
+            static FIRST_FSR: std::sync::Once = std::sync::Once::new();
+            static STEADY_FSR: std::sync::Once = std::sync::Once::new();
+            static SEEN_MASK: std::sync::Once = std::sync::Once::new();
             if done.is_ok() {
-                inputs = super::generate::copied(list, &depth, &vectors, said);
+                let sharpen_mode = if between.is_some() {
+                    sharpen::active_kind_name()
+                } else if fsr_sharpness > 0.0 {
+                    "internal-RCAS"
+                } else {
+                    "off"
+                };
+                let fused_tag = if !fsr_consumes_reactive {
+                    "auto-bypass"
+                } else {
+                    cleaned.as_ref().map_or("off", fsr::CleanOutput::reactive_tag)
+                };
+                let log_dispatch = |tag: &str| {
+                    let fmt_tex = |t: Option<&super::textures::Tex>| {
+                        t.map_or_else(
+                            || "none".to_owned(),
+                            |t| {
+                                // SAFETY: plain descriptor query on a live D3D12 resource.
+                                let dxgi = unsafe { t.resource.GetDesc() }.Format.0;
+                                if dxgi as u32 == t.format {
+                                    format!("{}x{} f{}", t.title.width, t.title.height, t.format)
+                                } else {
+                                    format!("{}x{} f{}(dxgi:{dxgi})", t.title.width, t.title.height, t.format)
+                                }
+                            },
+                        )
+                    };
+                    tracing::info!(
+                        "FSR: {tag} {:?} -> {:?}, flags {:#x}, jitter {:?}, mv_scale {:?}, frame_ms {:.2} (sanitized {:.2}), pre_exp {:.3} (sanitized {:.3}), planes {:?}, fov {:.4}, sharpen {:.2} ({sharpen_mode}), reset {}, clean={}, fused_reactive={}; color={}, depth={}, mv={}, exposure={}, reactive[0xD8]={}, transparency[0x108]={}, out={}",
+                        render,
+                        output,
+                        asked.flags,
+                        said.jitter,
+                        said.vectors_scale,
+                        extra.frame_ms,
+                        fsr::sanitize_frame_ms(extra.frame_ms),
+                        pre_exposure,
+                        fsr::sanitize_pre_exposure(pre_exposure),
+                        said.planes,
+                        said.fov,
+                        sharpness,
+                        said.reset,
+                        cleaned.is_some(),
+                        fused_tag,
+                        fmt_tex(Some(&color)),
+                        fmt_tex(Some(&depth)),
+                        fmt_tex(Some(&vectors)),
+                        fmt_tex(exposure.as_deref()),
+                        fmt_tex(masks[0].as_deref()),
+                        fmt_tex(masks[1].as_deref()),
+                        fmt_tex(Some(&out)),
+                    );
+                };
+                FIRST_FSR.call_once(|| log_dispatch("first dispatch"));
+                if !said.reset && asked.fsr_dispatches >= 2 && (said.jitter[0] != 0.0 || said.jitter[1] != 0.0 || asked.fsr_dispatches >= 16) {
+                    STEADY_FSR.call_once(|| log_dispatch("steady-state dispatch"));
+                }
+                if masks[0].is_some() || masks[1].is_some() {
+                    SEEN_MASK.call_once(|| log_dispatch("non-null mask dispatch"));
+                }
+                inputs = super::generate::copied_with(list, &depth, &vectors, said, extra);
             }
             neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
             return;
@@ -712,14 +1237,34 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         turn(list, &out.resource, Is::Written, Is::Home);
         if done.is_ok() {
-            inputs = super::generate::copied(list, &depth, &vectors, said);
+            inputs = super::generate::copied_with(list, &depth, &vectors, said, extra);
         }
         neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
     };
     // SAFETY: the caller's.
-    unsafe { r.aside(&used, record) };
+    unsafe { r.aside_timed(&used, record) };
+    if done.is_ok() {
+        asked.last_fov = fov_valid.then_some(fov);
+        asked.last_view = current_view;
+        asked.last_dispatch = Some(now);
+    } else {
+        asked.last_view = None;
+    }
+    if let Some(context) = &mut asked.fsr {
+        if done.is_ok() {
+            asked.fsr_dispatches = asked.fsr_dispatches.saturating_add(1);
+        }
+        if done.is_ok() && !reset {
+            asked.fsr_steady = asked.fsr_steady.saturating_add(1);
+        } else {
+            asked.fsr_steady = 0;
+            if done.is_err() {
+                context.missed();
+            }
+        }
+    }
     if let Some(inputs) = inputs {
-        super::generate::recorded(r.last(), inputs);
+        super::generate::recorded_with(r.last(), inputs, extra);
     }
     if let Some(inputs) = neural {
         super::neural::recorded(r.last(), inputs);
@@ -743,7 +1288,10 @@ mod tests {
 
     #[test]
     fn places_within_a_pixel_are_as_many_as_the_guide_says() {
-        assert_eq!([phases(2560, 2560), phases(1280, 2560), phases(1707, 2560)], [8, 32, 18]);
+        assert_eq!(
+            [phases(2560, 2560), phases(1280, 2560), phases(1707, 2560), phases(1704, 2560), phases(1128, 1920)],
+            [8, 32, 17, 18, 23]
+        );
         let all: Vec<[f32; 2]> = (1..=8).map(|i| [halton(i, 2) - 0.5, halton(i, 3) - 0.5]).collect();
         assert!(all.iter().flatten().all(|v| (-0.5..0.5).contains(v)));
         assert_eq!(all[0][0], 0.0);

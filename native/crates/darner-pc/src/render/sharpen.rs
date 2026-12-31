@@ -1,6 +1,7 @@
-//! The picture DLSS made, sharpened: with AMD's RCAS or CAS or NVIDIA's Image Scaling (NIS), small programs of public sources (`shaders/rcas.hlsl`,
-//! `cas.hlsl`, `nis.hlsl`). DLSS has no
-//! sharpening any more. It writes into a texture of ours then, and the program from that into the engine's. From Darner (GPL-3.0-or-later).
+//! The picture DLSS (or FSR when `CAS`/`NIS` is chosen) made, sharpened: with AMD's RCAS or CAS or NVIDIA's Image Scaling (NIS), small programs of
+//! public sources (`shaders/rcas.hlsl`, `cas.hlsl`, `nis.hlsl`). DLSS has no sharpening any more, whereas FSR 3.1.6 and FSR 4.1.2 INT8 run internal
+//! RCAS when `RCAS` is chosen and route through this pass (with internal FSR sharpening set to `0.0`, preventing double-sharpening) when `CAS` or `NIS`
+//! is chosen. It writes into a texture of ours then, and the program from that into the engine's. From Darner (GPL-3.0-or-later).
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::{Duration, Instant};
@@ -45,6 +46,54 @@ pub(crate) fn ask_kind(kind: u32) {
 
 pub(super) fn strength() -> f32 {
     f32::from_bits(STRENGTH.load(Relaxed))
+}
+
+/// Decides how FSR sharpening is split between FidelityFX's internal RCAS (`ffxDispatch` `picture.sharpness`)
+/// and our standalone post-upscale pass ([`between_for_fsr`] + [`record`]):
+/// - `strength <= 0.0` or non-finite -> `(0.0, false)` (sharpening off).
+/// - `Kind::Rcas` (and `fsr_has_internal_rcas`) -> `(strength, false)` (uses FSR 3.1.6 / FSR 4.1.2 fused internal RCAS; zero extra pass/VRAM).
+/// - `Kind::Cas` | `Kind::Nis` (or `!fsr_has_internal_rcas`) -> `(0.0, true)` (disables internal RCAS to prevent double-sharpening and runs standalone HDR-safe `CAS`/`NIS`).
+pub(super) fn fsr_routing_for(strength: f32, kind: u32, fsr_has_internal_rcas: bool) -> (f32, bool) {
+    let clean = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+    if clean <= 0.0 {
+        return (0.0, false);
+    }
+    let chosen = match kind {
+        1 => Kind::Cas,
+        2 => Kind::Nis,
+        _ => Kind::Rcas,
+    };
+    if chosen == Kind::Rcas && fsr_has_internal_rcas {
+        (clean, false)
+    } else {
+        (0.0, true)
+    }
+}
+
+/// Human-readable name of the currently selected sharpener (`"RCAS"`, `"CAS"`, `"NIS"`).
+pub(super) fn active_kind_name() -> &'static str {
+    match Kind::now() {
+        Kind::Rcas => "RCAS",
+        Kind::Cas => "CAS",
+        Kind::Nis => "NIS",
+    }
+}
+
+/// Checks whether `device` supports 4-component typed UAV stores (`RWTexture2D<float4>`) on `format`
+/// (true on RX 6950 XT for `R16G16B16A16_FLOAT`, `R11G11B10_FLOAT`, `R8G8B8A8_UNORM`, and `R9G9B9E5_SHAREDEXP`).
+fn supports_uav_typed_store(device: &ID3D12Device, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: plain feature query on a live D3D12 device.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut data).cast(),
+            size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    }
+    .is_ok();
+    ok && (data.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+        && (data.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0)
 }
 
 /// RCAS, CAS, NIS; each for a picture of numbers from 0 to 1 and for one of light.
@@ -129,6 +178,9 @@ pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Optio
     all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     let wanted = strength() > 0.0 && !all.broken;
     let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
+    if wanted && !supports_uav_typed_store(device, format) {
+        return None;
+    }
     if all.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {
         all.left.extend(all.between.take().map(|b| (Instant::now(), b.texture)));
     }
@@ -139,6 +191,27 @@ pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Optio
         }
     }
     all.between.as_ref().map(|b| b.texture.clone())
+}
+
+/// Intermediate target for standalone post-FSR sharpening when `CAS` or `NIS` is selected (or when an FSR provider lacks internal RCAS).
+/// Returns `(fsr_internal_sharpness, Some(intermediate_tex))` when standalone sharpening will run, or `(fallback_internal_sharpness, None)`
+/// when FSR's fused internal RCAS (or `0.0` off) should write straight to `out`.
+pub(super) fn between_for_fsr(
+    device: &ID3D12Device,
+    out: &Tex,
+    size: [u32; 2],
+    fsr_has_internal_rcas: bool,
+) -> (f32, Option<ID3D12Resource>) {
+    let s = strength();
+    let (internal, want_external) = fsr_routing_for(s, KIND.load(Relaxed), fsr_has_internal_rcas);
+    if !want_external {
+        return (internal, None);
+    }
+    match between(device, out, size) {
+        Some(tex) => (0.0, Some(tex)),
+        // Lossless fallback: if `out.format` cannot take a typed UAV store on this GPU, let FSR's internal RCAS sharpen directly.
+        None => (if fsr_has_internal_rcas { s.clamp(0.0, 1.0) } else { 0.0 }, None),
+    }
 }
 
 impl All {

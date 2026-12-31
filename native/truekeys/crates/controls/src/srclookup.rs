@@ -25,10 +25,15 @@ const CALLS: [u32; 12] = [
 ];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// The sources whose mappings are caught: LB (the wheel), L3 and R3 (focus mode's combo), the
-/// D-pad's left (the vehicle / radio menu), up, down and right (that menu's rail, the keypads'
-/// buttons).
-const WATCH: [u32; 7] = [0x3008, 0x300A, 0x300D, 0x3003, 0x3000, 0x3002, 0x3001];
+/// All 14 gameplay pad buttons whose hidden context mappings (outside the player's action table)
+/// are caught: D-pad (0x3000..=0x3003), face buttons Y/B/A/X (0x3004..=0x3007), shoulders &
+/// triggers LB/LT/RB/RT (0x3008, 0x3009, 0x300B, 0x300C), and stick clicks L3/R3 (0x300A, 0x300D).
+const WATCH: [u32; 14] = [
+    0x3000, 0x3001, 0x3002, 0x3003,
+    0x3004, 0x3005, 0x3006, 0x3007,
+    0x3008, 0x3009, 0x300A, 0x300B,
+    0x300C, 0x300D,
+];
 
 type Lookup = unsafe extern "system" fn(*mut u8, *mut u8, *const u32) -> u64;
 
@@ -43,9 +48,9 @@ unsafe extern "system" fn stub(_: *mut u8, _: *mut u8, _: *const u32) -> u64 {
 /// The caller's r12 at the last lookup.
 static CALLER_R12: AtomicUsize = AtomicUsize::new(0);
 /// Mappings seen holding a watched source at site 0x1401D688A (the mapping pointers, distinct).
-/// One walk passes well over 32 of them once the D-pad's left is watched: a smaller list dropped the
-/// later ones (the radio menu's among them).
-const MAPS_MAX: usize = 256;
+/// Sized for all 14 watched pad buttons across startup and mission context transitions without
+/// dropping late-walked mappings.
+const MAPS_MAX: usize = 1024;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZU: AtomicUsize = AtomicUsize::new(0);
 static LB_MAPPINGS: [AtomicUsize; MAPS_MAX] = [ZU; MAPS_MAX];

@@ -45,7 +45,8 @@ pub(super) struct Step {
 
 /// The files the native program cannot do without, in the order they are made.
 pub(super) const STEPS: [Step; 1] = [
-    // (3: shorter programs, and on NVIDIA's cards views bound by the root signature in the programs that opened the heap for each.)
+    // (3: shorter programs, and on NVIDIA's cards views bound by the root signature in the programs that opened the heap for each.
+    // The programs for AMD's cards changed with the word for the kind of card, which got a second half: with another word everything is made again.)
     Step { file: "render.pack", tag: b"HUSTLER2", version: 3, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];
 
@@ -293,6 +294,11 @@ mod tests {
         assert!(missing(&folder, OTHER, &steps).is_empty());
         std::fs::write(folder.join("render.pack"), b"something else").unwrap();
         assert_eq!(missing(&folder, OTHER, &steps).len(), 1);
+        // One of AMD's from before there were two kinds of them (`amd-64` -> `amd-64-rdna2`) is made again.
+        let old_amd = format!("{GAME} amd-64");
+        let rdna2 = format!("{GAME} amd-64-rdna2");
+        all(&game, &folder, &old_amd, &steps).unwrap();
+        assert!(missing(&folder, &old_amd, &steps).is_empty() && missing(&folder, &rdna2, &steps).len() == 1);
     }
 
     #[test]

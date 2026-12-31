@@ -41,6 +41,11 @@ pub(super) const LITTLE: u64 = 512 << 10;
 const ROOM: u64 = 7 << 30;
 /// Ended normally, and something is still missing.
 const NOT_ALL: i32 = 3;
+/// Missing PSO count at or below which we suppress the preload popup and hand off cleanly to
+/// in-process `pc-ahead` + post-session `native-later` compilation.
+pub(super) const SMALL_DELTA_PSOS: u32 = 32;
+/// Exit code returned by `native-prepare` when missing PSOs were `1..=SMALL_DELTA_PSOS`.
+pub(super) const SMALL_DELTA_EXIT: i32 = 4;
 /// How long the compiler has to end what it has begun; and until the first number comes, how long nothing may be heard (`native/`'s `prepare.rs`).
 const PATIENCE: Duration = Duration::from_secs(12);
 const SILENT: Duration = Duration::from_secs(120);
@@ -56,7 +61,17 @@ fn name(card: &str, folder: &Path) -> String {
         let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
         format!("{} {time}", is.map_or(0, |m| m.len()))
     };
-    let of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll")].join("\n");
+    let unified = std::env::var("DARNER_UNIFIED_RS").unwrap_or_default();
+    let of = [
+        card,
+        &folder.to_string_lossy(),
+        &file("render.pack"),
+        &file("render.pipelines"),
+        &file("D3D12/D3D12Core.dll"),
+        "unified-rs-v2",
+        unified.trim(),
+    ]
+    .join("\n");
     blake3::hash(of.as_bytes()).to_hex().to_string()
 }
 
@@ -120,15 +135,26 @@ impl Job {
     }
 
     /// `darner native-prepare`. Without a list of pipelines it has done its work when what needs none is made (`native/`'s `prepare.rs`); that is not
-    /// everything, so nothing is written down of it.
+    /// everything, so nothing is written down of it. When a list already exists and only `1..=SMALL_DELTA_PSOS`
+    /// delta pipelines are missing, stops immediately and returns [`SMALL_DELTA_EXIT`] so the popup never opens
+    /// and in-process `pc-ahead` handles them silently.
     pub(super) fn before_play(&self) -> Result<i32> {
-        let (first, last) = (!self.has_list(), std::cell::Cell::new(Far::default()));
+        let has_list = self.has_list();
+        let (first, last, small_delta) = (!has_list, std::cell::Cell::new(Far::default()), std::cell::Cell::new(false));
         let whole = self.compile(0, &|far| {
             last.set(far);
+            if is_small_delta(has_list, far) {
+                small_delta.set(true);
+                return false;
+            }
             let Far { missing, made, work, done, .. } = far;
             println!("{}", step_line(1, 1, "preload.step.build", (done.into(), work.into()), (missing > 0).then_some((made.into(), missing.into()))));
             true
         })?;
+        if small_delta.get() {
+            println!("{STEPS_DONE}");
+            return Ok(SMALL_DELTA_EXIT);
+        }
         let over = whole || first && last.get().all_made();
         if over {
             println!("{STEPS_DONE}");
@@ -238,6 +264,10 @@ impl Far {
     fn all_made(self) -> bool {
         self.looked > 0 && self.made == self.missing
     }
+}
+
+fn is_small_delta(has_list: bool, far: Far) -> bool {
+    has_list && far.looked > 0 && far.missing > 0 && far.missing <= SMALL_DELTA_PSOS
 }
 
 /// The page as `native/`'s `render/prepare.rs` has it: both have to be the same.
@@ -494,6 +524,13 @@ mod tests {
         assert!(far(9, 9, 9).all_made() && far(9, 0, 0).all_made());
         // Broken off, or ended before it had looked.
         assert!(!far(9, 9, 8).all_made() && !far(0, 0, 0).all_made());
+        // Small delta triggers only when a pipeline list exists and missing is in 1..=SMALL_DELTA_PSOS.
+        assert!(is_small_delta(true, far(1000, 1, 0)));
+        assert!(is_small_delta(true, far(1000, SMALL_DELTA_PSOS, 0)));
+        assert!(!is_small_delta(true, far(1000, SMALL_DELTA_PSOS + 1, 0)));
+        assert!(!is_small_delta(true, far(1000, 0, 0)));
+        assert!(!is_small_delta(true, far(0, 5, 0)));
+        assert!(!is_small_delta(false, far(1000, 5, 0)));
     }
 
     #[test]

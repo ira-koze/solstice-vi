@@ -118,11 +118,11 @@ pub(super) fn render(p: &Preset) -> String {
     let author = header_text(&p.author);
     let darner = header_text(&p.darner);
     let mut out = String::new();
-    out.push_str("; Darner keybind preset (mouse & keyboard)\n");
+    out.push_str("; Solstice VI keybind preset (mouse & keyboard)\n");
     out.push_str(&format!("; name: {name}\n"));
     out.push_str(&format!("; author: {}\n", if author.is_empty() { "-" } else { &author }));
-    out.push_str(&format!("; darner: {darner}\n"));
-    out.push_str("; To use it: put this file into the keybinds folder in your Darner folder, then\n");
+    out.push_str(&format!("; build: {darner}\n"));
+    out.push_str("; To use it: put this file into the keybinds folder in your Solstice folder, then\n");
     out.push_str("; F1 > Controls > Key bindings > Keybind presets, pick it and load it.\n\n");
     out.push_str(&format!("[{PRESET_SECTION}]\nformat = {FORMAT}\nversion = {VERSION}\nname = {name}\nauthor = {author}\ndarner = {darner}\n\n"));
     out.push_str(&format!("[{BINDINGS_SECTION}]\nprofile = {}\n", p.profile.as_str()));
@@ -358,6 +358,41 @@ pub(super) fn view(page: &Page) -> ListView {
             about_title: name.clone(),
             about: t("look.keybinds.one_about").to_owned(),
         },
+    }
+}
+
+/// Current selected display row index inside the keybind presets list.
+pub(super) fn picked(page: &Page) -> usize {
+    match page {
+        Page::All { names, at } => {
+            if names.is_empty() && *at > 0 { 2 } else { *at }
+        }
+        Page::One { at, .. } => *at,
+    }
+}
+
+/// Moves the keybind presets list focus directly to displayed `row`; true if focus changed.
+pub(super) fn select(page: &mut Page, row: usize) -> bool {
+    match page {
+        Page::All { names, at } => {
+            let n = 2 + names.len().max(1);
+            if row >= n || (names.is_empty() && row == 1) {
+                return false;
+            }
+            if *at == row {
+                return false;
+            }
+            *at = row;
+            true
+        }
+        Page::One { at, armed, .. } => {
+            if row > ONE_BACK || *at == row {
+                return false;
+            }
+            *at = row;
+            *armed = false;
+            true
+        }
     }
 }
 

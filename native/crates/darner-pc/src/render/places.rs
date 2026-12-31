@@ -66,12 +66,36 @@ impl Places {
         lock(&self.lent[lender as usize % SHARDS])
     }
 
+    /// Lock-free fast check before acquiring [`Self::making`]: returns `true` only when `place`
+    /// already borrows `lender`'s slot, `lender` still holds `sum`, and `lender` is not restless.
+    #[inline]
+    pub(crate) fn already_borrows(&self, place: u32, lender: u32, sum: u64) -> bool {
+        if place == lender || sum == 0 {
+            return false;
+        }
+        let Some(of) = self.of.get(place as usize) else { return false };
+        if of.load(Acquire) != lender + 1 {
+            return false;
+        }
+        let Some(from) = self.from.get(lender as usize) else { return false };
+        if from.load(Acquire) != sum {
+            return false;
+        }
+        let changed = self.changed[lender as usize].load(Relaxed);
+        if changed != 0 && self.frame.load(Relaxed).wrapping_sub(changed) < RESTLESS {
+            return false;
+        }
+        // Re-verify `of` after checking `from` so a concurrent `written(lender)` -> `own(place)`
+        // between our loads cannot observe a stale borrow.
+        of.load(Acquire) == lender + 1
+    }
+
     /// `place` holds words with this sum, a copy of what was once written to `lender`: it borrows that one's slot, if the view there is made
     /// from the same. `None`: it needs a view of its own. `Some(true)`: it borrows anew.
     pub(crate) fn borrow(&self, place: u32, lender: u32, sum: u64) -> Option<bool> {
         let (from, of) = (self.from.get(lender as usize)?, &self.of[place as usize]);
         let changed = self.changed[lender as usize].load(Relaxed);
-        if place == lender || sum == 0 || from.load(Acquire) != sum || changed != 0 && self.frame.load(Relaxed) - changed < RESTLESS {
+        if place == lender || sum == 0 || from.load(Acquire) != sum || changed != 0 && self.frame.load(Relaxed).wrapping_sub(changed) < RESTLESS {
             return None;
         }
         if of.load(Relaxed) == lender + 1 {
@@ -127,9 +151,16 @@ impl Places {
             return Vec::new();
         }
         let mut lent = self.lent(place);
-        if from.swap(sum, Release) != 0 {
+        let old = from.load(Relaxed);
+        if old == sum {
+            return Vec::new();
+        }
+        // Store `changed` BEFORE publishing `from` (Release) so lock-free `already_borrows`
+        // Acquire-loading `from == sum` is guaranteed to see the updated `changed` timestamp.
+        if old != 0 {
             self.changed[place as usize].store(self.frame.load(Relaxed), Relaxed);
         }
+        from.store(sum, Release);
         lent.remove(&place).unwrap_or_default()
     }
 
@@ -213,6 +244,88 @@ mod tests {
             }
             s.spawn(|| (0..200_000).for_each(|_| p.frame()));
         });
+        for place in 0..4096u32 {
+            assert_eq!(shows[p.of(place) as usize].load(Relaxed), holds[place as usize].load(Relaxed), "place {place}");
+        }
+        let lent: usize = p.lent.iter().map(|l| lock(l).values().map(Vec::len).sum::<usize>()).sum();
+        assert_eq!(lent, (0..4096).filter(|&place| p.of(place) != place).count());
+    }
+
+    #[test]
+    fn already_borrows_fast_path_matches_borrow_and_stays_race_free() {
+        let p = Places::new(16);
+        assert!(!p.already_borrows(5, 0, 11));
+        assert!(!p.already_borrows(5, 5, 11));
+        assert!(!p.already_borrows(5, 0, 0));
+        assert!(!p.already_borrows(99, 0, 11));
+        assert!(!p.already_borrows(5, 99, 11));
+        assert!(p.written(0, 11).is_empty());
+        assert!(!p.already_borrows(5, 0, 11), "not borrowing yet");
+        assert_eq!(p.borrow(5, 0, 11), Some(true));
+        assert!(p.already_borrows(5, 0, 11));
+        assert!(!p.already_borrows(5, 0, 12), "mismatched sum");
+        assert!(!p.already_borrows(5, 1, 11), "different lender");
+        let evicted = p.written(0, 12);
+        assert_eq!(evicted, [5]);
+        // Even before `own(5)` runs, `already_borrows` rejects both old and new sum (restless!).
+        assert!(!p.already_borrows(5, 0, 11));
+        assert!(!p.already_borrows(5, 0, 12));
+        p.own(5);
+        (0..RESTLESS).for_each(|_| p.frame());
+        assert_eq!(p.borrow(5, 0, 12), Some(true));
+        assert!(p.already_borrows(5, 0, 12));
+
+        // Multi-threaded stress exercising `already_borrows` BEFORE `making(place)` (exact `views.rs::entry` pattern).
+        let p = Places::new(4096);
+        let numbers = || (0..4096).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        let (shows, holds) = (numbers(), numbers());
+        let own = |place: u32| {
+            p.own(place);
+            shows[place as usize].store(holds[place as usize].load(Relaxed), Relaxed);
+        };
+        let fast_hits = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..2u32 {
+                let (p, own, shows, holds) = (&p, &own, &shows, &holds);
+                s.spawn(move || {
+                    for n in 1..30_000u64 {
+                        let (place, sum) = (t * 100 + (n % 20) as u32, u64::from(t + 1) << 32 | (n / 300).max(1));
+                        for copy in p.written(place, sum) {
+                            let _making = p.making(copy);
+                            own(copy);
+                        }
+                        holds[place as usize].store(sum, Relaxed);
+                        shows[place as usize].store(sum, Release);
+                    }
+                });
+            }
+            for t in 0..2u32 {
+                let (p, own, holds, fast_hits) = (&p, &own, &holds, &fast_hits);
+                s.spawn(move || {
+                    for n in 0..60_000u32 {
+                        let place = 1000 + t * 500 + n % 90;
+                        // Mix steady-state same-lender re-checks (matching RAGE ready tables) with lender switches.
+                        let lender = if place % 2 == 0 {
+                            (place / 2 % 2) * 100 + (place % 20)
+                        } else {
+                            n / 7 % 2 * 100 + n % 20
+                        };
+                        let sum = p.from[lender as usize].load(Acquire);
+                        if p.already_borrows(place, lender, sum) {
+                            fast_hits.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                        let _making = p.making(place);
+                        holds[place as usize].store(sum, Relaxed);
+                        if p.borrow(place, lender, sum).is_none() {
+                            own(place);
+                        }
+                    }
+                });
+            }
+            s.spawn(|| (0..400_000).for_each(|_| p.frame()));
+        });
+        assert!(fast_hits.load(Relaxed) > 0, "stress test must exercise lock-free already_borrows fast path");
         for place in 0..4096u32 {
             assert_eq!(shows[p.of(place) as usize].load(Relaxed), holds[place as usize].load(Relaxed), "place {place}");
         }

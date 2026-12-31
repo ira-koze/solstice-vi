@@ -34,6 +34,21 @@ impl Module {
         self.fast_fp = on;
     }
 
+    /// AMD-safe hardware fast-FP mode: keeps hardware FP conversions/clamps, non-strict
+    /// `FMad` contraction, and strictly sound bounded float folds in `opt::lean` without
+    /// emitting LLVM `0x1f` fast-math flags in bitcode or dropping unbounded legacy
+    /// multiply zero guards.
+    pub fn set_safe_fast_fp(&mut self, on: bool) {
+        self.safe_fast_fp = on;
+    }
+
+    /// Whether hardware-FP algebraic folds (`FMad`, `FMax`/`FMin`, `Saturate`, `FAbs`,
+    /// commutative float CSE, and NaN-preserving identities) are enabled.
+    #[inline]
+    pub(crate) fn fp_hw(&self) -> bool {
+        self.fast_fp || self.safe_fast_fp
+    }
+
     /// The output signature ids whose backward cone stays strict ([`strict_kind`]).
     pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
         self.strict_outputs = ids;

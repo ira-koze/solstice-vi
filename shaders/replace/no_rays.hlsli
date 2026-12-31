@@ -11,11 +11,21 @@ struct NoRays
 {
     // The ray's TMax, which DXR gives as the committed distance of a miss.
     float farthest;
+    float3 ray_origin;
+    float3 ray_direction;
 
-    void TraceRayInline(ByteAddressBuffer scene, uint flags, uint mask, RayDesc ray) { farthest = ray.TMax; }
+    void TraceRayInline(ByteAddressBuffer scene, uint flags, uint mask, RayDesc ray)
+    {
+        farthest = ray.TMax;
+        ray_origin = ray.Origin;
+        ray_direction = ray.Direction;
+    }
     bool Proceed() { return false; }
     void Abort() {}
     void CommitNonOpaqueTriangleHit() {}
+
+    float3 WorldRayOrigin() { return ray_origin; }
+    float3 WorldRayDirection() { return ray_direction; }
 
     uint CandidateType() { return CANDIDATE_NON_OPAQUE_TRIANGLE; }
     float CandidateTriangleRayT() { return 0.0; }

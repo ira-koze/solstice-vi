@@ -40,7 +40,8 @@ pub(crate) struct Code {
     /// rule.)
     pub len: usize,
     pub fnv: u64,
-    /// The bytes replaced, `from..to`: `words`, then `s_nop` up to `to`.
+    /// The bytes replaced, `from..to`: `words`, then `s_nop` up to `to`; more words than fit
+    /// there go after the program's end, with a branch to them and one back to `to`.
     pub from: usize,
     pub to: usize,
     pub words: &'static [u32],
@@ -56,26 +57,180 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+/// The opaque ray-traced reflections' resolve does not take a mean of few rays for certain;
+/// see the file. Off with `DARNER_RT_REFLECTION_HISTORY=title`.
+/// Ported from Tempo 0.6.2 / Macko/hustler-amd Beta 6 (GPL-3.0-or-later).
+const FEW_RAYS: &[Code] = include!("by_hash/few_rays.rs");
+
+/// What the reflections and the light around take for a pixel that came into view a few frames
+/// ago. Off with `DARNER_RT_YOUNG_LIGHT=title`.
+/// Ported from Tempo 0.6.2 / Macko/hustler-amd Beta 6 (GPL-3.0-or-later).
+mod young_light;
+
+#[cfg(test)]
+thread_local! {
+    /// Overrides `DARNER_RT_REFLECTION_HISTORY` on this thread (`true` = Tempo patch enabled).
+    pub(crate) static TEST_RT_REFLECTION_HISTORY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_RT_YOUNG_LIGHT` on this thread (`true` = Tempo patch enabled).
+    pub(crate) static TEST_RT_YOUNG_LIGHT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn titles_code(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("title"))
+}
+
+/// Whether Tempo's opaque reflection low-sample variance patch (`FEW_RAYS`, `71883e40620a567a`)
+/// is active (default ON; `DARNER_RT_REFLECTION_HISTORY=title` keeps the title's own code).
+pub fn rt_reflection_history_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_REFLECTION_HISTORY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !titles_code(std::env::var("DARNER_RT_REFLECTION_HISTORY").ok().as_deref()))
+}
+
+/// Whether Tempo's newly-disoccluded spatial filter patches (`young_light`, `34fb51b8a0312e82`,
+/// `71883e40620a567a`, `4031c6c05fa7ec48`) are active (default ON; `DARNER_RT_YOUNG_LIGHT=title`
+/// keeps the title's own code).
+pub fn rt_young_light_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_YOUNG_LIGHT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !titles_code(std::env::var("DARNER_RT_YOUNG_LIGHT").ok().as_deref()))
+}
+
+fn steady_light_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let few: &'static [Code] = if rt_reflection_history_enabled() { FEW_RAYS } else { &[] };
+    let young: &'static [Code] = if rt_young_light_enabled() { young_light::entries() } else { &[] };
+    few.iter().chain(young).filter(move |r| r.len == len && r.fnv == fnv)
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// `s_branch` at byte `at` of the code to byte `to`, both whole words.
+/// Adapted from Macko/hustler-amd Beta 4 (Tempo 0.6.2, GPL-3.0-or-later).
+fn s_branch(at: usize, to: usize) -> u32 {
+    let words = (to as isize - at as isize) / 4 - 1;
+    0xBF82_0000 | u32::from(words as i16 as u16)
+}
+
+/// A light-sample mega-loop split into two loops: once a pass finds no samples left for a lane,
+/// the remaining passes only clear entries. Splitting the clearing tail into its own loop behind
+/// the program's end stops the clearing's live values from overlapping the full shading loop,
+/// preventing VGPR spills to scratch memory on AMD.
+///
+/// Ported from Macko/hustler-amd Beta 4/5 (`emit/by_hash/loop_in_two.rs`; originally RYUKI's
+/// `make_split2.py`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TwoLoops {
+    pub len: usize,
+    pub fnv: u64,
+    /// Byte offset of the far-jump `s_add_u32` literal that leads to the clearing.
+    pub way: usize,
+    /// Byte range of the clearing through the last-pass comparison.
+    pub pass: (usize, usize),
+    /// Byte range at the top of the loop that computes per-pass state before checking samples.
+    pub top: (usize, usize),
+    /// Byte offset after the last pass when that comparison holds.
+    pub after: usize,
+}
+
+const TWO_LOOPS: &[TwoLoops] = &[TwoLoops {
+    // CS 39f0e9aeb156a61c (light-sample shading mega-loop; Wave 28 live RX 6950 XT telemetry
+    // proved 13.24 ms / 29.1% of the entire outdoor GPU frame with TWO_LOOPS disabled due to VGPR
+    // scratch spilling — now default ON on AMD, opt-out via `DARNER_TWO_LOOPS=0`).
+    len: 333_760,
+    fnv: 0x8631_d364_a1b0_2e46,
+    way: 0x1000,
+    pass: (0x50ce8, 0x50d6c),
+    top: (0xfec, 0xff4),
+    after: 0x50d84,
+}];
+
+#[cfg(test)]
+thread_local! {
+    /// Overrides `DARNER_TWO_LOOPS` on this thread for unit tests.
+    pub(crate) static TEST_TWO_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn two_loops_requested(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// `DARNER_TWO_LOOPS` (default ON on AMD RDNA 2 & RDNA 3; `0`/`off` opts out; part of
+/// [`crate::SWITCHES`]): splits CS `39f0e9aeb156a61c`'s empty-sample clearing tail into a
+/// separate loop to eliminate VGPR spills to VRAM scratch.
+fn two_loops_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TWO_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| two_loops_requested(std::env::var("DARNER_TWO_LOOPS").ok().as_deref()))
+}
+
+pub(crate) fn two_loops_of(len: usize, fnv: u64) -> Option<&'static TwoLoops> {
+    (super::host_amd() && two_loops_enabled())
+        .then(|| TWO_LOOPS.iter().find(|l| l.len == len && l.fnv == fnv))
+        .flatten()
+}
+
+impl TwoLoops {
+    pub(crate) fn split(&self, code: &mut Vec<u8>) {
+        let own = code.len();
+        code.extend_from_within(self.pass.0..self.pass.1);
+        // s_cbranch_scc1
+        let left = 0xBF85_0000 | s_branch(code.len(), self.after) & 0xFFFF;
+        code.extend(left.to_le_bytes());
+        code.extend_from_within(self.top.0..self.top.1);
+        code.extend(s_branch(code.len(), own).to_le_bytes());
+        let far = (own + 4 - self.way) as u32;
+        code[self.way..self.way + 4].copy_from_slice(&far.to_le_bytes());
+    }
+}
+
+/// The rules of [`CODE`] and Tempo [`steady_light_rules`] for a program's GFX10 code as stored,
+/// on this host, in table order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_for(code.len(), code_key(code))
+}
+
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .chain(steady_light_rules(len, fnv))
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+fn apply_code_rules(code: &mut Vec<u8>, rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+        let aside = [s_branch(rule.from, code.len())];
+        let fits = 4 * rule.words.len() <= rule.to - rule.from;
+        let words = if fits { rule.words } else { &aside };
+        let words = words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
+        if !fits {
+            code.extend(rule.words.iter().flat_map(|w| w.to_le_bytes()));
+            code.extend(s_branch(code.len(), rule.to).to_le_bytes());
+        }
+    }
+}
+
+/// `code` (a program's GFX10 code as stored) with what [`CODE`], Tempo [`steady_light_rules`],
+/// and AMD [`TWO_LOOPS`] replace in that program on this host.
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
+    let two = two_loops_of(code.len(), code_key(code));
+    let rules: Vec<&Code> = code_rules(code).collect();
+    apply_code_rules(code, rules);
+    if let Some(two) = two {
+        two.split(code);
     }
 }
 
@@ -273,7 +428,7 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
 }
 
-fn idle_lds_reads_of(h: u64) -> bool {
+pub(crate) fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
@@ -365,6 +520,130 @@ const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 /// (`lower`, `point_rounds`). Why: with the entries.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// The local shadows' atlas in the layer's layout, `value << 2 | class` for the title's
+/// `class << 6 | value`: seven of the nine programs that write or read it (`lower`, `atlas`).
+/// The other two (`e6ac855a4cddb16d`, `eb9a057a81d18c42`) are in [`CODE`].
+/// Ported from Macko/hustler-amd Beta 4 (GPL-3.0-or-later).
+const SHADOW_ATLAS_LAYOUT: &[u64] = &[
+    0x002e_93a6_cc2a_a355,
+    0x07c9_3bfb_77fe_cebb,
+    0x0e64_f14f_ae06_0d04,
+    0x96cc_b14e_f981_fd85,
+    0xb1eb_5db3_61c1_0621,
+    0xc078_2359_1d4c_66c0,
+    0xdbdb_f362_9872_7135,
+];
+
+/// Submerged water light volume (`CS_TransmissionVolumetricsSubmerged`): writes every volume
+/// column overlapping the group's 8 x 8 pixel footprint so non-console resolutions never leave
+/// stale unwritten columns (`lower`, `columns`).
+/// Ported from Macko/hustler-amd Beta 4 (GPL-3.0-or-later).
+const WATER_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
+
+/// Lighting, reflection, GI, and water temporal resolves / denoisers whose arithmetic must stay
+/// exact (`emit::fast_fp` disabled): what gathers light from frame to frame keeps for good any
+/// NaN or RTZ rounding bias. Ported from Macko/hustler-amd Beta 5/6 (GPL-3.0-or-later).
+const FINITE_PRODUCTS: &[u64] = include!("by_hash/finite_products.rs");
+
+/// Water reflection temporal resolve (`9a33a94e28209a2f`). Adapted from TibixDev,
+/// `iceboerg00/larp-amd` #720 (`d13781ef`): its two five-tap fallback searches omit the
+/// depth-guided taps' ray-ID bit-29 check, letting missed rays sample unwritten aliased memory.
+/// These are exact console code byte offsets in this program.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+/// `(root table slot, dword in the table)`, as returned by `Lower::table_place`.
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+/// The center and all 85 guided neighbors mask bit 29 before accepting radiance
+/// (first `v_and_b32` at `0x5f8`); the no-ray sentinel sets it too.
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+
+pub(super) fn water_ray_load(hash: u64, place: Option<(u8, u32)>) -> bool {
+    hash == WATER_RESOLVE && place == Some(WATER_RAY_ID)
+}
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Reuse the ray ID only if the same table already supplies its texture SRV.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID)
+}
+
+fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
+    if hash != WATER_RESOLVE {
+        return false;
+    }
+    f.u64(19);
+    f.u32(WATER_REJECT_BIT);
+    for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+        f.u8(slot);
+        f.u32(dword);
+    }
+    f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+    true
+}
+
+/// Shadow-tile normal-cones classifier (`2620618869072a85`, adapted from Fidelity PR #10):
+/// tiles with >15 shadowed lights overflow the 16 packed f16 energy slots (`v23..v30`), so the
+/// title's `16 > v38` test at `0x255c` skipped lights 16+ and left flickering dark 16x16 boxes
+/// on dense night city streets. Keep lights 16+ active at `0x255c` and substitute safe coarsest
+/// rate / non-cull outcomes at the 6 energy-derived comparisons (`0x2714..0x2764`).
+const SHADOW_TILE_OVERFLOW: u64 = 0x2620_6188_6907_2a85;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Uncounted {
+    /// Byte offset of `v_cmp_gt_i32 s[2:3], 16, v38` (`true` while `v38 < 16`).
+    pub count: usize,
+    /// `(byte offset, forced result when v38 >= 16)` for energy-dependent comparisons.
+    pub past: &'static [(usize, bool)],
+}
+
+const SHADOW_TILE_UNCOUNTED: Uncounted = Uncounted {
+    count: 0x255c,
+    past: &[
+        (0x2714, true),
+        (0x2720, true),
+        (0x2734, true),
+        (0x2754, false),
+        (0x275c, false),
+        (0x2764, false),
+    ],
+};
+
+pub(super) fn uncounted(hash: u64) -> Option<Uncounted> {
+    (hash == SHADOW_TILE_OVERFLOW).then_some(SHADOW_TILE_UNCOUNTED)
+}
+
+fn feed_uncounted(f: &mut Feed, hash: u64) -> bool {
+    let Some(u) = uncounted(hash) else {
+        return false;
+    };
+    f.u64(20);
+    f.usize(u.count);
+    f.list(u.past, |f, &(offset, value)| {
+        f.usize(offset);
+        f.bool(value);
+    });
+    true
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -392,6 +671,12 @@ pub(super) struct Lowering {
     pub cube_array_sample: Option<usize>,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`SHADOW_ATLAS_LAYOUT`].
+    pub shadow_atlas: bool,
+    /// [`WATER_COLUMNS`].
+    pub water_columns: bool,
+    /// [`FINITE_PRODUCTS`]: disables `fast_fp()` lowering shortcuts and non-strict `FMad`.
+    pub finite_products: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -415,6 +700,9 @@ fn lowering_of(h: u64) -> Lowering {
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
+        water_columns: h == WATER_COLUMNS,
+        finite_products: FINITE_PRODUCTS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -437,6 +725,9 @@ thread_local! {
             bounded_scalar_reads: false,
             cube_array_sample: None,
             rounded_points: false,
+            shadow_atlas: false,
+            water_columns: false,
+            finite_products: false,
             uint_buffer: None,
         }) };
 }
@@ -669,6 +960,20 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`TWO_LOOPS`] (AMD light-sample mega-loop split)
+    if let Some(two) = program.and_then(|p| two_loops_of(p.code.len(), code_key(&p.code))) {
+        let TwoLoops { len, fnv, way, pass, top, after } = two;
+        push_tag!(18);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*way);
+        f.usize(pass.0);
+        f.usize(pass.1);
+        f.usize(top.0);
+        f.usize(top.1);
+        f.usize(*after);
+        any = true;
+    }
     // [`LDS_BYTES`], by the same code
     if let Some(bytes) = program.and_then(|p| lds_rule(p.code.len(), code_key(&p.code))) {
         push_tag!(10);
@@ -705,7 +1010,8 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part,
+            bounded_scalar_reads, cube_array_sample, rounded_points, shadow_atlas, water_columns,
+            finite_products, uint_buffer, own_part,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -738,6 +1044,15 @@ fn rules_digest_with_scoped(
         }
         if own_part {
             f.u64(15);
+        }
+        if shadow_atlas {
+            f.u64(16);
+        }
+        if water_columns {
+            f.u64(17);
+        }
+        if finite_products {
+            f.u64(18);
         }
         any = true;
     }
@@ -795,6 +1110,20 @@ fn rules_digest_with_scoped(
     if features.backward_branch || has_site {
         push_tag!(17);
         f.bytes(scoped_counted);
+        any = true;
+    }
+    if feed_water_fallback(&mut f, h) {
+        #[cfg(test)]
+        if let Some(log) = tags.as_deref_mut() {
+            log.push(19);
+        }
+        any = true;
+    }
+    if feed_uncounted(&mut f, h) {
+        #[cfg(test)]
+        if let Some(log) = tags.as_deref_mut() {
+            log.push(20);
+        }
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -863,7 +1192,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 16] = [
+        let tables: [(&str, Vec<u64>); 17] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -875,6 +1204,7 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("SHADOW_ATLAS_LAYOUT", SHADOW_ATLAS_LAYOUT.to_vec()),
             ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
@@ -1216,13 +1546,38 @@ mod tests {
         }
     }
 
-    /// The local exposure grid has [`Lowering::own_part`] on and no other detail, and its cache
-    /// key takes it: with nothing else by hash, its digest would be an unlisted program's.
+    /// The light grid's program (`Darner-upstream 7ff8c26`) takes the view's true width and height
+    /// while it still has the buffer that size is in, and computes each 32x32 tile's four edges of it.
+    #[test]
+    fn a_tile_of_the_light_grid_has_its_edges_by_the_views_size() {
+        let rule = CODE.iter().find(|r| r.len == 47232 && r.fnv == 0xe7e7_54db_dba2_9163).unwrap();
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let code: Vec<u8> = rule.words.iter().chain([&S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect();
+        let at = |what: &str| text.iter().position(|t| t == what).unwrap_or_else(|| panic!("no {what} in {text:#?}"));
+        assert!(at("s_buffer_load_dwordx2 s[44:45], s[16:19], 0x000044") < at("s_buffer_load_dwordx4 s[16:19], s[16:19], 0x00001c"));
+        let loaded = text.iter().rposition(|t| t == "s_waitcnt lgkmcnt(0)").unwrap();
+        for (size, over, edges) in [
+            ("v_rcp_iflag_f32 v7, s44", "v_mul_legacy_f32 v7, lit(0x42000000), v7", ["v_mul_legacy_f32 v44, v6, v7", "v_mul_legacy_f32 v42, v5, v7 clamp"]),
+            ("v_rcp_iflag_f32 v2, s45", "v_mul_legacy_f32 v2, lit(0x42000000), v2", ["v_mul_legacy_f32 v43, v4, v2", "v_mul_legacy_f32 v41, v11, v2 clamp"]),
+        ] {
+            assert!(loaded < at(size) && at(size) < at(over));
+            assert!(edges.iter().all(|edge| at(over) < at(edge)));
+        }
+        assert_eq!(rule.words.len() * 4, rule.to - rule.from);
+        assert_eq!(text.last().unwrap(), "s_endpgm");
+    }
+
+    /// The local exposure grid has [`Lowering::own_part`] and [`Lowering::finite_products`]
+    /// (`amd-choice.txt` `exact`) on, and its cache key takes them.
     #[test]
     fn the_exposure_grid_is_lowered_with_its_own_part_of_lds() {
         const GRID: u64 = 0xfd46_5200_3220_8bed;
         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0001;
-        assert_eq!(lowering_of(GRID), Lowering { own_part: true, ..Lowering::default() });
+        assert_eq!(
+            lowering_of(GRID),
+            Lowering { own_part: true, finite_products: true, ..Lowering::default() }
+        );
         assert_eq!(lowering_of(UNLISTED), Lowering::default());
         for host_wave32 in [false, true] {
             let digest = |h| rules_digest(h, None, Rules::default(), host_wave32, None);
@@ -1244,6 +1599,9 @@ mod tests {
             .chain(BOUNDED_SCALAR_READS.iter().copied())
             .chain(CUBE_ARRAYS.iter().map(|e| e.0))
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
+            .chain(SHADOW_ATLAS_LAYOUT.iter().copied())
+            .chain([WATER_COLUMNS])
+            .chain(FINITE_PRODUCTS.iter().copied())
             .chain(COUNTED_VIEWS.iter().copied())
             .chain(CHOSEN_SAMPLERS.iter().copied())
             .chain(ORDERED_VIEWS.iter().copied())
@@ -1271,7 +1629,9 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
-                    && site_digest(h1) == site_digest(h2);
+                    && site_digest(h1) == site_digest(h2)
+                    && (h1 == WATER_RESOLVE) == (h2 == WATER_RESOLVE)
+                    && (h1 == SHADOW_TILE_OVERFLOW) == (h2 == SHADOW_TILE_OVERFLOW);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
         }
@@ -1305,5 +1665,243 @@ mod tiled_shadow_tests {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod steady_light_tests {
+    use super::{
+        Code, S_NOP, TEST_RT_REFLECTION_HISTORY, TEST_RT_YOUNG_LIGHT, apply_code_rules,
+        code_rules_for, rt_reflection_history_enabled, rt_young_light_enabled,
+    };
+
+    const REFLECTIONS: (usize, u64) = (8512, 0x425f_4f8e_ab8c_7578); // 71883e40620a567a
+    const REFLECTIONS_FULL: (usize, u64) = (8768, 0xe827_beb1_db4e_c962); // 4031c6c05fa7ec48
+    const PROBES: (usize, u64) = (7808, 0xe36f_ad00_adf6_e332); // 34fb51b8a0312e82
+
+    fn rules((len, fnv): (usize, u64)) -> Vec<&'static Code> {
+        code_rules_for(len, fnv).collect()
+    }
+
+    fn texts(words: &[u32]) -> Vec<String> {
+        let code: Vec<u8> = words
+            .iter()
+            .copied()
+            .chain([0xBF81_0000])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let insts = crate::gfx10::decode(&code).unwrap();
+        assert!(insts.iter().all(|i| i.name().is_some()));
+        assert_eq!(4 * insts.iter().map(|i| i.words.len()).sum::<usize>(), code.len());
+        insts[..insts.len() - 1].iter().map(|i| i.text(true)).collect()
+    }
+
+    #[test]
+    fn tempo_few_rays_and_young_light_decode_and_do_not_overlap() {
+        let prev_h = TEST_RT_REFLECTION_HISTORY.replace(Some(true));
+        let prev_y = TEST_RT_YOUNG_LIGHT.replace(Some(true));
+        assert!(rt_reflection_history_enabled() && rt_young_light_enabled());
+
+        // FEW_RAYS (71883e40620a567a at 0xCD4): 3-word trampolined patch preserving |v34| before sqrt
+        let few = rules(REFLECTIONS)
+            .into_iter()
+            .find(|r| r.from == 0xCD4)
+            .expect("FEW_RAYS entry");
+        assert_eq!(few.words.len(), 3);
+        let text = texts(few.words);
+        assert!(
+            text[0].contains("v_fmac_f32 v34, v39, v36") && text[1].contains("v_sqrt_f32 v17, abs(v34)"),
+            "{text:?}"
+        );
+
+        // young_light entries for all 3 temporal resolves
+        for (program, places) in [
+            (REFLECTIONS, &[0x1800, 0x1B4C, 0x1C6C][..]),
+            (REFLECTIONS_FULL, &[0x105C, 0x1C64, 0x1EAC, 0x1EBC]),
+            (PROBES, &[0x1138, 0x11D8, 0x14D4]),
+        ] {
+            let rs = rules(program);
+            for &at in places {
+                let rule = rs
+                    .iter()
+                    .find(|r| r.from == at)
+                    .unwrap_or_else(|| panic!("no young_light entry at {at:#x}"));
+                assert!(rule.every_host);
+                texts(rule.words);
+            }
+            let mut spans: Vec<_> = rs.iter().map(|r| (r.from, r.to)).collect();
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "{spans:x?}");
+        }
+
+        // Turning switches off removes only the Tempo entries while preserving `CODE` entries.
+        let tempo_offsets: [usize; 4] = [0x0CD4, 0x1800, 0x1B4C, 0x1C6C];
+        TEST_RT_REFLECTION_HISTORY.set(Some(false));
+        assert!(rules(REFLECTIONS).iter().all(|r| r.from != 0x0CD4));
+        assert!(
+            super::steady_light_rules(REFLECTIONS.0, REFLECTIONS.1).count() == 3,
+            "young_light still active on REFLECTIONS"
+        );
+        TEST_RT_YOUNG_LIGHT.set(Some(false));
+        assert_eq!(super::steady_light_rules(REFLECTIONS.0, REFLECTIONS.1).count(), 0);
+        assert!(
+            rules(REFLECTIONS).iter().all(|r| !tempo_offsets.contains(&r.from)),
+            "all Tempo entries removed from REFLECTIONS"
+        );
+        assert!(rules(REFLECTIONS_FULL).is_empty());
+        assert!(rules(PROBES).is_empty());
+
+        TEST_RT_REFLECTION_HISTORY.set(prev_h);
+        TEST_RT_YOUNG_LIGHT.set(prev_y);
+    }
+
+    #[test]
+    fn apply_code_rules_trampolines_oversized_patch_and_branches_back() {
+        static PATCH: [u32; 3] = [S_NOP, S_NOP, S_NOP];
+        static RULE: Code = Code {
+            len: 16,
+            fnv: 0,
+            from: 4,
+            to: 8,
+            words: &PATCH,
+            every_host: true,
+        };
+        let mut code: Vec<u8> = [S_NOP, S_NOP, S_NOP, 0xBF81_0000u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        apply_code_rules(&mut code, [&RULE]);
+        // Original 4 words + 3 patch words + 1 return s_branch = 8 words (32 bytes).
+        assert_eq!(code.len(), 32);
+        let words: Vec<u32> = code
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // Word 1 (offset 4) branches forward to offset 16: rel = (16 - 4)/4 - 1 = 2.
+        assert_eq!(words[1], 0xBF82_0002);
+        // Word 7 (offset 28) branches backward to rule.to (offset 8): rel = (8 - 28)/4 - 1 = -6.
+        assert_eq!(words[7], 0xBF82_0000 | ((-6i16) as u16 as u32));
+    }
+
+    #[test]
+    fn finite_products_disables_fast_fp_for_denoisers_and_keeps_others_fast() {
+        let prev_fast = crate::emit::TEST_FAST_FP.replace(Some(true));
+        let unlisted = {
+            let _in = super::enter_lowering(super::lowering_of(0x1));
+            crate::emit::fast_fp()
+        };
+        assert!(unlisted, "unlisted shader keeps fast_fp");
+        for hash in [
+            0x7188_3e40_620a_567a,
+            0x4031_c6c0_5fa7_ec48,
+            0x34fb_51b8_a031_2e82,
+            0x488b_12f5_81b3_7bfc,
+            0x9a33_a94e_2820_9a2f,
+            // Wave 12 shadow mask / HBO / shadow rasterizer / amd-choice exact CS coverage:
+            0x888a_f37a_584a_cf98,
+            0xbc76_c37f_9fa3_672b,
+            0x12b0_005a_30bc_18a9,
+            0x2f03_a2df_1050_3cef,
+            0x2620_6188_6907_2a85,
+            0xf133_e35e_fed2_a48a,
+            0xab54_55fc_6abb_804f,
+            0xf0c9_1b4d_2578_f5bf,
+            0x3e28_ebd6_128b_d351,
+        ] {
+            let l = super::lowering_of(hash);
+            assert!(l.finite_products, "{hash:016x} must be in FINITE_PRODUCTS");
+            let _in = super::enter_lowering(l);
+            assert!(!crate::emit::fast_fp(), "{hash:016x} must force exact FP");
+        }
+        let mut sorted = super::FINITE_PRODUCTS.to_vec();
+        sorted.sort_unstable();
+        let before = sorted.len();
+        sorted.dedup();
+        assert_eq!(before, sorted.len(), "FINITE_PRODUCTS must not contain duplicate hashes");
+        crate::emit::TEST_FAST_FP.set(prev_fast);
+    }
+}
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::*;
+    use crate::{ResourceType, RootType, UsedResource};
+
+    #[test]
+    fn water_fallback_loads_and_cache_key_match_water_resolve_only() {
+        for &offset in WATER_FALLBACK_LOADS {
+            assert!(water_fallback_load(0x9a33_a94e_2820_9a2f, offset));
+            assert!(!water_fallback_load(WATER_RESOLVE ^ 1, offset));
+        }
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x112bc)); // depth-guided tap
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x127b8)); // history input
+
+        let mut actual = Feed(blake3::Hasher::new());
+        assert!(!feed_water_fallback(&mut actual, WATER_RESOLVE ^ 1));
+        assert!(feed_water_fallback(&mut actual, WATER_RESOLVE));
+
+        let mut tags = Vec::new();
+        let d_water = rules_digest(WATER_RESOLVE, None, Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&19), "WATER_RESOLVE must emit tag 19: {tags:?}");
+        tags.clear();
+        let d_other = rules_digest(0x488b_12f5_81b3_7bfc, None, Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&19), "other FINITE_PRODUCTS shader must not emit tag 19: {tags:?}");
+        assert_ne!(d_water, d_other);
+    }
+
+    #[test]
+    fn water_ray_load_and_view_require_exact_table_entry() {
+        assert!(water_ray_load(WATER_RESOLVE, Some((1, 48))));
+        assert!(!water_ray_load(WATER_RESOLVE ^ 1, Some((1, 48))));
+        for wrong in [None, Some((0, 48)), Some((1, 40)), Some((1, 104))] {
+            assert!(!water_ray_load(WATER_RESOLVE, wrong));
+        }
+        let id = UsedResource {
+            root: RootType::Table,
+            slot: 1,
+            user_data: 4,
+            table_offset_dwords: 48,
+            kind: ResourceType::Srv,
+            dwords: 8,
+            stride: 0,
+            lower_bound: 0,
+        };
+        let color = Some((1, 104));
+        assert_eq!(water_ray_view(color, 4, &[id]), Some((1, 48)));
+        for wrong in [None, Some((0, 104)), Some((1, 96))] {
+            assert_eq!(water_ray_view(wrong, 4, &[id]), None);
+        }
+        assert_eq!(water_ray_view(color, 4, &[]), None);
+        assert_eq!(water_ray_view(color, 5, &[id]), None);
+        for wrong in [
+            UsedResource { root: RootType::Descriptor, ..id },
+            UsedResource { kind: ResourceType::Uav, ..id },
+            UsedResource { slot: 0, ..id },
+            UsedResource { table_offset_dwords: 40, ..id },
+            UsedResource { dwords: 4, ..id },
+        ] {
+            assert_eq!(water_ray_view(color, 4, &[wrong]), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn shadow_tile_overflow_matches_only_2620618869072a85_and_emits_tag20() {
+        let u = uncounted(SHADOW_TILE_OVERFLOW).expect("2620618869072a85 uncounted rule");
+        assert_eq!(u.count, 0x255c);
+        assert_eq!(u.past.len(), 6);
+        assert!(uncounted(SHADOW_TILE_OVERFLOW ^ 1).is_none());
+
+        let mut tags = Vec::new();
+        let d_hit = rules_digest(SHADOW_TILE_OVERFLOW, None, Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&20), "2620618869072a85 must emit tag 20: {tags:?}");
+        tags.clear();
+        let d_other = rules_digest(0xDEAD_BEEF_CAFE_2620, None, Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&20), "unlisted shader must not emit tag 20: {tags:?}");
+        assert_ne!(d_hit, d_other);
     }
 }

@@ -7,7 +7,12 @@
 //! game's picture. M switches to the classic panel; if the picture cannot be painted the
 //! classic panel is shown instead.
 
-use super::base::ready::not_ready;
+fn not_ready(s: &State, item: Item) -> Option<&'static str> {
+    if matches!(item, Item::Start(i) if super::extra::STARTS[i].key == "fast_simulation") {
+        return None;
+    }
+    super::base::ready::not_ready(s, item)
+}
 use std::sync::Arc;
 #[path = "studio.rs"]
 pub(super) mod studio;
@@ -73,6 +78,12 @@ pub(super) struct Place {
     mapping: Option<Mapping>,
     /// The text box is open ([`text_poll`]): a row needed words.
     typing: Option<textbox::TextBox>,
+    /// Transactional staged graphics edits waiting for explicit `Apply` or `Revert Draft`.
+    pub(super) draft: crate::settings::PendingDraft,
+    /// Active 15-second `Keep / Revert` confirmation timer after a transactional batch Apply.
+    pub(super) safety: Option<crate::settings::SafetyConfirm>,
+    /// Labels of committed `When::Start` edits queued for the next restart.
+    pub(super) queued_restart: Vec<String>,
 }
 
 /// MAP CONTROLLER BUTTONS under way: the step (an index into [`MAP_STEPS`]), the
@@ -258,10 +269,44 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.output",
                 &["resolution", "*console", "+aspect_ratio", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
-            ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
-            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance"]),
-            ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "+rr_raw", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener", "postfx_sharpen"]),
+            ("look.section.detail", &[
+                "+mip_bias",
+                "+aniso",
+                "taa",
+                "draw_distance",
+                "car_detail_distance",
+                "tree_lod_scale",
+                "shadow_cascade_res",
+                "directional_shadow_quality",
+                "local_shadow_quality",
+                "pom_quality",
+                "subsurface_scatter_quality",
+                "deepsurface_quality",
+                "volumetrics_lighting_quality",
+                "water_lighting_quality",
+                "water_simulation_quality",
+                "texture_streaming_quality",
+                "tessellation",
+            ]),
+            ("look.section.world", &["crowd_density", "traffic_density", "+fast_simulation"]),
+            ("look.section.ray_tracing", &[
+                "+ray_tracing",
+                "+ray_reconstruction",
+                "+rr_preset",
+                "+rr_raw",
+                "bvh_quality",
+                "global_illumination_quality",
+                "reflection_quality",
+                "rt_directional_shadows",
+                "rt_local_shadows",
+                "rt_lod_light_shadows",
+                "rt_reflection_distance",
+                "rt_reflection_roughness",
+                "+hw_rt_host",
+                "+hw_rt_positions",
+                "+hw_rt_compact",
+            ]),
         ],
     ),
     (
@@ -269,7 +314,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.effects",
-                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+lens_flare", "+depth_of_field", "+heat_haze", "+weather"],
+                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+lens_flare", "bloom_intensity", "+depth_of_field", "+heat_haze", "+weather"],
             ),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
@@ -367,11 +412,47 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.input", &["+controls", "*mnk", "+pc_controls", "+game_keyboard", "+mouse_capture", "+english_keyboard"]),
             (
                 "look.section.mouse",
-                &["+sensitivity", "+native_mouse", "+invert_y", "+lmb_melee", "+menu_mouse", "+wheel_invert",
-                    "+mouse_linear_look", "+wheel_sensitivity", "+map_drag_invert", "+map_drag_sensitivity", "+map_key_speed"],
+                &[
+                    "+sensitivity",
+                    "+aim_sensitivity",
+                    "+scope_sensitivity",
+                    "+vehicle_sensitivity",
+                    "+vertical_sensitivity",
+                    "+zoom_scale",
+                    "+tk_wheel_sensitivity",
+                    "+phone_navigation_sensitivity",
+                    "+tk_map_edge_pan_speed",
+                    "+tk_map_pan_speed",
+                    "+tk_map_drag_invert",
+                    "+tk_map_wheel_invert",
+                    "+tk_walk_scale",
+                    "+native_mouse",
+                    "+invert_y",
+                    "+lmb_melee",
+                    "+menu_mouse",
+                    "+wheel_invert",
+                    "+mouse_linear_look",
+                    "+wheel_sensitivity",
+                    "+map_drag_invert",
+                    "+map_drag_sensitivity",
+                    "+map_key_speed",
+                ],
             ),
-            ("look.section.camera", &["first_person", "+view_notice", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving", "+wheel_hold"]),
+            (
+                "look.section.camera",
+                &[
+                    "first_person",
+                    "+native_first_person",
+                    "+view_notice",
+                    "first_person_fov",
+                    "+first_person_vehicle_fov",
+                    "+third_person_fov",
+                    "+vehicle_fov",
+                    "+vehicle_speed_fov",
+                    "+vehicle_auto_center",
+                ],
+            ),
+            ("look.section.vehicle", &["+tk_steer_ramp_ms", "*keyboard_driving", "+wheel_hold"]),
             ("look.section.binding_options", &["+bindings_only"]),
             (
                 "look.section.pad",
@@ -1191,10 +1272,18 @@ fn tabs(s: &State) -> Vec<Tab> {
                 section.items.retain(|i|match *i {
                     Item::Opt(o)=>matches!(s.opts[o].def.key,
                         "resolution"|"frame_rate"|"frame_generation"|"reflex"|"upscaler"|"upscaler_mode"|
-                        "upscaler_sharpening"|"texture_detail"|"motion_blur"|"exposure"|"gamma"|"reflection_quality"|"scaling_mode")
+                        "upscaler_sharpening"|"texture_detail"|"motion_blur"|"exposure"|"gamma"|"reflection_quality"|"scaling_mode"|
+                        "car_detail_distance"|"tree_lod_scale"|
+                        "rt_reflection_distance"|"rt_reflection_roughness"|"postfx_sharpen"|"bloom_intensity"|"shadow_cascade_res"|
+                        "bvh_quality"|"global_illumination_quality"|"directional_shadow_quality"|"local_shadow_quality"|
+                        "rt_directional_shadows"|"rt_local_shadows"|"rt_lod_light_shadows"|
+                        "pom_quality"|"subsurface_scatter_quality"|"deepsurface_quality"|
+                        "volumetrics_lighting_quality"|"water_lighting_quality"|"water_simulation_quality"|
+                        "texture_streaming_quality"|"tessellation")
                         && !unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        |"distant_rt_shadows"|"fast_simulation"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_layout"|"menu_graphs"
@@ -1283,6 +1372,51 @@ fn t_section(title: &'static str) -> &'static str {
 #[cfg(test)]
 pub(super) fn page_now(s: &State) -> usize {
     s.menu.look.tab
+}
+
+/// Current focused row index in the active tab (test helper).
+#[cfg(test)]
+pub(super) fn row_now(s: &State) -> usize {
+    s.menu.look.row.get(s.menu.look.tab).copied().unwrap_or(0)
+}
+
+/// Current scroll top offset on the active tab (test helper).
+#[cfg(test)]
+pub(super) fn top_now(s: &State) -> Option<(usize, usize, bool)> {
+    s.menu.look.top
+}
+
+/// Dispatches a synthetic F1 mouse click with an explicit prior focused row (test helper).
+#[cfg(test)]
+pub(super) fn test_click(s: &mut State, hit: dmenu::Hit, prior_row: Option<usize>) {
+    click_with_prior(s, hit, prior_row);
+    settle_top(s);
+}
+
+/// Dispatches synthetic mouse-wheel notches (test helper).
+#[cfg(test)]
+pub(super) fn test_wheel(s: &mut State, notches: i32) -> bool {
+    let changed = wheel(s, notches);
+    settle_top(s);
+    changed
+}
+
+/// Finds `(tab_index, display_line_index)` for `needle` (accounting for section headings; test helper).
+#[cfg(test)]
+pub(super) fn find_item_tab_and_line(s: &State, needle: Item) -> Option<(usize, usize)> {
+    for (ti, tab) in tabs(s).iter().enumerate() {
+        let mut line = 0usize;
+        for section in &tab.sections {
+            line += 1; // Heading
+            for &item in &section.items {
+                if item == needle {
+                    return Some((ti, line));
+                }
+                line += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Every row that does nothing here: its page, its name and why.
@@ -1398,7 +1532,7 @@ fn waiting(s: &State, i: usize) -> Option<&'static str> {
         let size = opt_of(s, "resolution").and_then(value_of).map(crate::panels::f1::base::game::settings::size_of);
         return shape_note(size, super::menu::series_s(s), super::extra::current(s, i));
     }
-    if super::base::ready::start(key) {
+    if key == "fast_simulation" || super::base::ready::start(key) {
         return None;
     }
     if let Some(why) = not_ready(s, Item::Start(i)) {
@@ -1717,9 +1851,21 @@ fn run_action(s: &mut State, item: Item, armed: bool) {
         Item::ZipLogs => super::tools::zip_logs(s),
         Item::AddPlayer => super::tools::add_player(s),
         Item::SwitchPlayer => super::tools::switch_player(s, None),
-        Item::Close => menu::close(s),
+        Item::Close => {
+            if !s.menu.look.draft.is_empty() {
+                discard_draft(s);
+            } else {
+                menu::close(s);
+            }
+        }
         Item::SaveQuit => super::tools::save_and_quit(s),
-        Item::SaveNow => super::tools::save_now(s),
+        Item::SaveNow => {
+            if !s.menu.look.draft.is_empty() {
+                apply_draft(s);
+            } else {
+                super::tools::save_now(s);
+            }
+        }
         _ => {}
     }
 }
@@ -1817,8 +1963,21 @@ fn action_bar(s: &State, chinese: bool) -> dmenu::ActionBar {
             })
             .collect(),
         zip: upper(t("look.zip_logs.label"), chinese),
-        close: upper(t("look.close.label"), chinese),
-        save: upper(t("look.save_now.label"), chinese),
+        close: if !s.menu.look.draft.is_empty() {
+            if s.menu.look.expert { upper("Revert Draft", chinese) } else { "Revert Draft".to_owned() }
+        } else if !s.menu.look.expert {
+            "Close".to_owned()
+        } else {
+            upper(t("look.close.label"), chinese)
+        },
+        save: if !s.menu.look.draft.is_empty() {
+            let label = format!("Apply ({})", s.menu.look.draft.len());
+            if s.menu.look.expert { upper(&label, chinese) } else { label }
+        } else if !s.menu.look.expert {
+            "Save changes".to_owned()
+        } else {
+            upper(t("look.save_now.label"), chinese)
+        },
         focus: s.menu.look.bar,
         open,
         save_data: BAR_MENUS.iter().position(|m| m.id == BarMenuId::SaveData),
@@ -1856,8 +2015,59 @@ fn rows(tab: &Tab) -> Vec<Item> {
 }
 
 fn t(key: &str) -> &str {
-    if matches!(key, "DLSS 5" | "Neural rendering") { return key; }
-    crate::panels::f1::base::core::i18n::text(key)
+    if matches!(key, "DLSS 5" | "Neural rendering") {
+        return key;
+    }
+    if let Some(found) = crate::panels::f1::base::core::i18n::lookup(key) {
+        return found;
+    }
+    match key {
+        "look.start.aim_sensitivity.label" => "ADS sensitivity",
+        "look.start.aim_sensitivity.about" => "Mouse turn speed multiplier while aiming down sights (smoothly blended over 100 ms in TrueKeys).",
+        "look.start.scope_sensitivity.label" => "Scope sensitivity",
+        "look.start.scope_sensitivity.about" => "Extra mouse turn speed multiplier when zoomed into sniper scopes or binoculars in TrueKeys.",
+        "look.start.vehicle_sensitivity.label" => "Vehicle mouse sensitivity",
+        "look.start.vehicle_sensitivity.about" => "Mouse camera turn speed multiplier while driving or riding in a vehicle (TrueKeys).",
+        "look.start.vertical_sensitivity.label" => "Vertical sensitivity",
+        "look.start.vertical_sensitivity.about" => "Vertical mouse look speed relative to horizontal (1.00 = identical X/Y sensitivity in TrueKeys).",
+        "look.start.zoom_scale.label" => "Scale sensitivity by FOV zoom",
+        "look.start.zoom_scale.about" => "Automatically slow mouse look proportionally as camera FOV narrows during ADS and scope zoom (TrueKeys).",
+        "look.start.tk_wheel_sensitivity.label" => "Weapon wheel sensitivity",
+        "look.start.tk_wheel_sensitivity.about" => "Mouse cursor speed inside the weapon wheel and lockpicking minigames (TrueKeys).",
+        "look.start.phone_navigation_sensitivity.label" => "Phone mouse-motion navigation",
+        "look.start.phone_navigation_sensitivity.about" => "Optional relative mouse-flick navigation for the in-game phone (Off keeps free camera look while LMB, RMB, and scroll wheel still control the phone).",
+        "look.start.tk_map_edge_pan_speed.label" => "Map edge-pan speed",
+        "look.start.tk_map_edge_pan_speed.about" => "Smooth quadratic edge panning when the mouse reaches the world map border (px/s; Off disables edge panning). Applies live in TrueKeys.",
+        "look.start.tk_map_pan_speed.label" => "Map WASD pan speed",
+        "look.start.tk_map_pan_speed.about" => "Maximum world map keyboard pan speed in screen pixels per second (TrueKeys).",
+        "look.start.tk_map_drag_invert.label" => "Invert map mouse drag",
+        "look.start.tk_map_drag_invert.about" => "Reverses left-click drag and flick-inertia panning direction on the world map (TrueKeys).",
+        "look.start.tk_map_wheel_invert.label" => "Invert map zoom wheel",
+        "look.start.tk_map_wheel_invert.about" => "Reverses mouse-wheel zoom direction on the world map (TrueKeys).",
+        "look.start.tk_steer_ramp_ms.label" => "Keyboard steering ramp",
+        "look.start.tk_steer_ramp_ms.about" => "Smooth counter-steer-aware analog steering ramp in cars, bikes, and boats (rise time in ms; Off = instant binary lock). Never affects on-foot or aircraft controls (TrueKeys).",
+        "look.start.tk_walk_scale.label" => "On-foot walk speed",
+        "look.start.tk_walk_scale.about" => "Movement speed while slow-walk is toggled on foot (Grave / ~ by default; auto-clears on sprint, vehicle entry, or menu) in TrueKeys.",
+        "look.start.native_first_person.label" => "Native 1P/3P camera",
+        "look.start.native_first_person.about" => "Drives first-person and third-person views through the game's native camera state machine so cutscenes, cover, and script locks stay clean. Turn Off for legacy forced lock.",
+        "look.start.first_person_vehicle_fov.label" => "First-person vehicle FOV",
+        "look.start.first_person_vehicle_fov.about" => "Independent live first-person cockpit/vehicle horizontal 16:9 FOV (70°..120°) with smooth seat-transition glide.",
+        "look.start.third_person_fov.label" => "Third-person on-foot FOV",
+        "look.start.third_person_fov.about" => "Live third-person on-foot field of view (+5°..+30° additive boost or 75°..110° 16:9 horizontal target). Automatically preserves stock ADS and scope zoom.",
+        "look.start.vehicle_fov.label" => "Third-person vehicle FOV",
+        "look.start.vehicle_fov.about" => "Live third-person vehicle field of view (+5°..+30° additive boost or 75°..110° 16:9 horizontal target) with smooth seat-transition glide.",
+        "look.start.vehicle_speed_fov.label" => "Dynamic vehicle speed FOV",
+        "look.start.vehicle_speed_fov.about" => "Optional smooth velocity-scaled extra FOV boost while driving fast (+2°..+10°).",
+        "look.start.picture_preset.series_s" => "Xbox Series S",
+        "look.start.picture_preset.series_x" => "Xbox Series X",
+        "look.start.picture_preset.ps5_pro" => "PS5 Pro",
+        "look.start.picture_preset.solstice_ultra_rt" => "Solstice Ultra RT",
+        "look.start.picture_preset.high_fps_rt" => "RT Native",
+        "look.start.picture_preset.high_fps_rt_balanced" => "RT Fast",
+        "look.start.fast_simulation.label" => "Fast simulation",
+        "look.start.fast_simulation.about" => "Scales distant and off-screen ped, crowd, AI driver, and vehicle-effect simulation rates while keeping nearby, aimed, and combat entities at full rate. Cuts CPU load at 60+ FPS (live).",
+        _ => crate::panels::f1::base::core::i18n::text(key),
+    }
 }
 
 /// How many values a row has and the index of the one it has, in the order
@@ -1872,7 +2082,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             Some((r.values.len(), r.at))
         }
         Item::Trainer(i) if super::trainer::is_toggle(i) => Some((2, usize::from(crate::panels::f1::base::trainer::is_on(i)))),
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(effective_opt_pick(s, o)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(TEXT_DEFAULT))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -1882,7 +2092,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Start(i) if super::picture::is_preset(i) => None,
         Item::Start(i) if !super::extra::fixed(i) && waiting(s, i).is_none() => Some((super::extra::STARTS[i].values.len(), super::picture::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
-        Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        Item::Console if !menu::console_fixed() => Some((2, usize::from(effective_series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
         Item::Folder(cache) if !super::tools::folder_fixed(cache) => {
             let choices = super::tools::folder_choices(cache);
@@ -1913,8 +2123,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
+            if menu::index(effective_opt_pick(s, o)) != to {
+                stage_opt(s, o, menu::pick(to));
             }
         }
         Item::Text => menu::set_value(s, "text", (to != TEXT_DEFAULT).then_some(TEXTS[to].0)),
@@ -1934,9 +2144,9 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
         Item::Console => {
-            if (to == 1) != menu::series_s(s) {
-                menu::switch_console(s);
-            }
+            let want_s = to == 1;
+            s.menu.look.draft.stage_console(want_s, menu::series_s(s));
+            s.menu.look.draft.set_preset(None);
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Folder(cache) => {
@@ -1985,9 +2195,10 @@ fn set_mnk(s: &mut State, on: bool) {
 }
 
 /// The mouse on the menu, as Darner's menu takes it: a click on a tab turns to it, on Q or E
-/// turns back or on, on a row picks it and steps its value (back on its `<`), on the bar opens
-/// a menu or acts (twice for a restart), on an answer answers; the wheel moves the cursor.
-/// True if anything changed.
+/// turns back or on, on any visible row selects it (and clicking an already-selected row or
+/// its left/right value control steps/toggles it), on a right-pane value selects it directly,
+/// on the scrollbar jumps cleanly, on the bar opens a menu or acts, on an answer answers;
+/// the wheel scrolls lists and dropdowns smoothly. True if anything changed.
 pub(super) fn mouse(s: &mut State) -> bool {
     // Clicks come from their window messages, each where it landed: the button's state, read
     // once a frame, misses a quick click at the menu's frame rate (it needed a slow "focused"
@@ -1999,42 +2210,127 @@ pub(super) fn mouse(s: &mut State) -> bool {
     if s.menu.look.typing.is_some() {
         let hit_of = |(at, size): mouse::MenuClick| dmenu::painted_output().and_then(|output| client_to_output(at, size, output)).and_then(dmenu::hit_at);
         return first_hit(clicks, hit_of).is_some_and(|hit| {
-            click(s, hit);
+            click_with_prior(s, hit, None);
             true
         });
     }
     let mut changed = false;
-    if studio::active(s) && notches != 0 {
-        studio::act(s,if notches>0 { UP } else { DOWN });
-        return true;
-    }
     if notches != 0 {
-        if s.menu.look.choosing.is_some() || (s.menu.look.ask_reset || s.menu.look.ask_tempt) {
-            // A value list or the question: the wheel steps through it.
-            let act = if notches > 0 { UP } else { DOWN };
-            for _ in 0..notches.unsigned_abs().min(8) {
-                act_on(s, act);
-            }
-        } else {
-            // The wheel scrolls the page, three rows a notch; the selection stays.
-            let (tab, top, total, shown) = settle_top(s);
-            let most = total.saturating_sub(shown) as i64;
-            let to = (top as i64 - i64::from(notches) * 3).clamp(0, most) as usize;
-            s.menu.look.top = Some((tab, to, true));
-        }
-        changed = true;
+        changed |= wheel(s, notches);
     }
+    // Capture the selected row BEFORE hover updates it, so clicking an unhovered row's label
+    // cleanly focuses it without accidentally mutating its setting, while clicking an already-
+    // selected row or directly on its value/control area steps/toggles immediately.
+    let prior_row = focused_row(s);
     let point = cursor_on_output();
     if hover(s, point) {
         changed = true;
     }
     let hit_of = |(at, size): mouse::MenuClick| dmenu::painted_output().and_then(|output| client_to_output(at, size, output)).and_then(dmenu::hit_at);
     if let Some(hit) = first_hit(clicks, hit_of) {
-        click(s, hit);
+        click_with_prior(s, hit, prior_row);
         changed = true;
     }
     settle_top(s);
     changed
+}
+
+/// The row index currently focused in the active list (`studio`, `tools::list`, or the current tab),
+/// or `None` when the action bar or a header/footer shortcut holds focus.
+fn focused_row(s: &State) -> Option<usize> {
+    if studio::active(s) {
+        return studio::cursor(s);
+    }
+    if super::tools::list_open() {
+        return super::tools::list_picked();
+    }
+    if s.menu.look.bar.is_some() || s.menu.look.shortcut.is_some() {
+        return None;
+    }
+    Some(s.menu.look.row.get(s.menu.look.tab).copied().unwrap_or(0))
+}
+
+/// Handles `notches` of mouse-wheel scroll (`> 0` up, `< 0` down). True if anything changed.
+fn wheel(s: &mut State, notches: i32) -> bool {
+    if notches == 0 {
+        return false;
+    }
+    let steps = notches.unsigned_abs().min(8);
+    let act = if notches > 0 { UP } else { DOWN };
+    if studio::active(s) {
+        for _ in 0..steps {
+            studio::act(s, act);
+        }
+        return true;
+    }
+    if s.menu.look.open.is_some()
+        || s.menu.look.choosing.is_some()
+        || s.menu.look.ask_reset
+        || s.menu.look.ask_tempt
+    {
+        for _ in 0..steps {
+            act_on(s, act);
+        }
+        return true;
+    }
+    if super::tools::list_open() {
+        let (tab, top, total, shown) = list_window(s);
+        if total > shown {
+            let most = total.saturating_sub(shown) as i64;
+            let to = (top as i64 - i64::from(notches) * 3).clamp(0, most) as usize;
+            s.menu.look.top = Some((tab, to, true));
+            return to != top;
+        }
+        for _ in 0..steps {
+            super::tools::list_act(s, act);
+        }
+        return true;
+    }
+    let (tab, top, total, shown) = list_window(s);
+    if total > shown {
+        // Scroll the viewport smoothly (3 rows per notch) without yanking selection back.
+        let most = total.saturating_sub(shown) as i64;
+        let to = (top as i64 - i64::from(notches) * 3).clamp(0, most) as usize;
+        s.menu.look.top = Some((tab, to, true));
+        return to != top;
+    }
+    // Short tab where every row already fits: scroll the row highlight cleanly without wrapping.
+    let tabs = tabs(s);
+    let len = tabs.get(tab).map_or(0, |t| rows(t).len());
+    if len == 0 {
+        return false;
+    }
+    if s.menu.look.row.len() <= tab {
+        s.menu.look.row.resize(tab + 1, 0);
+    }
+    let before = s.menu.look.row[tab].min(len - 1);
+    let after = if notches > 0 {
+        before.saturating_sub(steps as usize)
+    } else {
+        (before + steps as usize).min(len - 1)
+    };
+    let cleared_focus = s.menu.look.bar.take().is_some() || s.menu.look.shortcut.take().is_some();
+    if after != before || cleared_focus {
+        s.menu.look.row[tab] = after;
+        s.menu.note = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Active painted list metrics `(tab, top, total, shown)`, preferring `dmenu::painted_list`
+/// when it matches the active tab (exact for card grids & dock mode).
+fn list_window(s: &mut State) -> (usize, usize, usize, usize) {
+    let settled = settle_top(s);
+    match dmenu::painted_list() {
+        Some((tab, _, total, shown)) if tab == settled.0 && shown > 0 => {
+            let most = total.saturating_sub(shown);
+            let top = s.menu.look.top.filter(|&(t, ..)| t == tab).map_or(settled.1, |(_, t, _)| t).min(most);
+            (tab, top, total, shown)
+        }
+        _ => settled,
+    }
 }
 
 /// The one click a menu frame takes: the first of its clicks that lands on something. The
@@ -2057,8 +2353,14 @@ fn row_item(s: &State, row: usize) -> usize {
 /// under it takes the focus (a row's value left as it is), and the tab under it is lit, as
 /// Darner's menu does on hover. True if anything changed.
 fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
-    if studio::active(s) {return false}
     let hit = point.and_then(dmenu::hit_at);
+    if studio::active(s) {
+        if point == s.menu.look.last_cursor {
+            return false;
+        }
+        s.menu.look.last_cursor = point;
+        return studio::hover(s, hit);
+    }
     let tab = match hit {
         Some(dmenu::Hit::Tab(tab)) => Some(tab),
         _ => None,
@@ -2069,7 +2371,26 @@ fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
         return changed;
     }
     s.menu.look.last_cursor = point;
-    if s.menu.look.choosing.is_some() || (s.menu.look.ask_reset || s.menu.look.ask_tempt) {
+    if s.menu.look.ask_reset || s.menu.look.ask_tempt {
+        return changed;
+    }
+    if s.menu.look.choosing.is_some() {
+        if let Some(dmenu::Hit::Value(index)) = hit
+            && s.menu.look.choosing != Some(index)
+        {
+            s.menu.look.choosing = Some(index);
+            changed = true;
+        }
+        return changed;
+    }
+    if super::tools::list_open() {
+        if let Some(dmenu::Hit::Row { row, .. }) = hit
+            && row > 0
+            && super::tools::list_select(row - 1)
+        {
+            s.menu.note = None;
+            changed = true;
+        }
         return changed;
     }
     // A restart's "press again" stands only where it was said: a new focus drops it.
@@ -2147,13 +2468,21 @@ pub(super) fn toggle_expert(s: &mut State) {
 }
 
 fn click(s: &mut State, hit: dmenu::Hit) {
-    click_inner(s, hit);
+    let prior = focused_row(s);
+    click_with_prior(s, hit, prior);
+}
+
+fn click_with_prior(s: &mut State, hit: dmenu::Hit, prior_row: Option<usize>) {
+    click_inner(s, hit, prior_row);
     settle_footer(s);
 }
 
-fn click_inner(s: &mut State, hit: dmenu::Hit) {
+fn click_inner(s: &mut State, hit: dmenu::Hit, prior_row: Option<usize>) {
     s.menu.look.shortcut = None;
-    if studio::active(s){studio::click(s,hit);return}
+    if studio::active(s) {
+        studio::click(s, hit, prior_row);
+        return;
+    }
     if matches!(hit,dmenu::Hit::More|dmenu::Hit::Optimize) && (super::tools::list_open() || searching(s)) {return}
     if super::tools::list_open() && matches!(hit, dmenu::Hit::Expert | dmenu::Hit::Search | dmenu::Hit::Preset(_) | dmenu::Hit::Optimize) {
         return;
@@ -2193,11 +2522,22 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
                 s.menu.look.choosing = None;
                 s.menu.look.row.resize(s.menu.look.row.len().max(1), 0);
                 s.menu.look.row[0] = 0;
-                if super::picture::pending() == Some(index) {
-                    super::picture::apply_preset(s, i, index);
+                if index == 0 {
+                    discard_draft(s);
+                } else if s.menu.look.draft.preset().is_some_and(|(at, _)| at == index) {
+                    apply_draft(s);
                 } else {
-                    super::picture::set_pending(Some(index));
-                    s.menu.note = Some(t("look.simple.confirm").to_owned());
+                    super::picture::set_pending(None);
+                    let mut draft = std::mem::take(&mut s.menu.look.draft);
+                    super::picture::stage_preset_into(s, i, index, &mut draft);
+                    let n = draft.len();
+                    s.menu.look.draft = draft;
+                    let label = t(super::extra::STARTS[i].values[index].1);
+                    s.menu.note = Some(if n > 0 {
+                        format!("{label} staged ({n} changes) — review VRAM budget and click Apply.")
+                    } else {
+                        format!("{label} already matches active settings.")
+                    });
                 }
             }
         }
@@ -2212,12 +2552,26 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
             s.menu.look.choosing = None;
             s.menu.note = None;
         }
-        dmenu::Hit::Row { row, back, tag } => {
+        dmenu::Hit::Row { row, back, control, tag } => {
+            if super::tools::list_open() {
+                if row > 0 {
+                    let idx = row - 1;
+                    let already = prior_row == Some(idx);
+                    if super::tools::list_select(idx) {
+                        s.menu.note = None;
+                    }
+                    if already || control {
+                        super::tools::list_act(s, CONFIRM);
+                    }
+                }
+                return;
+            }
             let item = row_item(s, row);
             let tab = s.menu.look.tab;
             if s.menu.look.row.len() <= tab {
                 s.menu.look.row.resize(tab + 1, 0);
             }
+            let already = prior_row == Some(item);
             // A restart's "press again" stands only on the row that said it.
             if s.menu.look.row[tab] != item || s.menu.look.bar.is_some() {
                 s.menu.note = None;
@@ -2225,17 +2579,51 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
             s.menu.look.row[tab] = item;
             s.menu.look.bar = None;
             s.menu.look.choosing = None;
-            // A trainer option's hotkey slot: Set hotkey.
+            if let Some((.., free)) = s.menu.look.top.as_mut() {
+                *free = false;
+            }
             let tabs = tabs(s);
             let list = rows(&tabs[tab.min(tabs.len() - 1)]);
+            // A trainer option's hotkey slot: Set hotkey.
             if tag && let Some(&Item::Trainer(i)) = list.get(item) {
                 start_capture(s, i);
                 return;
             }
-            // A trainer section's card, Don't tempt me, a trainer action and a vehicle or a
-            // weather (but their back arrow): as Enter.
-            if matches!(list.get(item), Some(Item::TrainerFold(_) | Item::TrainerTempt))
-                || (!back && matches!(list.get(item), Some(Item::TrainerVehicle(_))))
+            // Clicking an unselected row's label area selects/focuses it cleanly without
+            // mutating its value; clicking an already-selected row or its value/control area
+            // (or a trainer section card) immediately steps/toggles/activates it.
+            if !already && !control && !matches!(list.get(item), Some(Item::TrainerFold(_))) {
+                return;
+            }
+            // Single-action rows (rebind, reset, pad find/map, trainer cards/actions, tools actions):
+            // dispatch CONFIRM so clicking them triggers their action cleanly.
+            if matches!(
+                list.get(item),
+                Some(
+                    Item::TrainerFold(_)
+                        | Item::TrainerTempt
+                        | Item::ResetControls
+                        | Item::PadFind
+                        | Item::PadMap
+                        | Item::Bind(_)
+                        | Item::Export
+                        | Item::Import
+                        | Item::ExportControls
+                        | Item::ImportControls
+                        | Item::KeybindPresets
+                        | Item::AutoDetect
+                        | Item::ZipLogs
+                        | Item::AddPlayer
+                        | Item::SwitchPlayer
+                        | Item::Close
+                        | Item::SaveQuit
+                        | Item::SaveNow
+                        | Item::ResetAll
+                        | Item::ExportSave
+                        | Item::ImportSave
+                        | Item::Restart(_)
+                )
+            ) || (!back && matches!(list.get(item), Some(Item::TrainerVehicle(_))))
                 || matches!(list.get(item), Some(&Item::Trainer(i))
                     if !super::trainer::is_toggle(i) && !(back && crate::panels::f1::base::trainer::is_list(i)))
             {
@@ -2243,6 +2631,32 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
                 return;
             }
             act_on(s, if back { LEFT } else { RIGHT });
+        }
+        dmenu::Hit::Value(index) => {
+            if super::tools::list_open() || s.menu.look.bar.is_some() {
+                return;
+            }
+            let tabs = tabs(s);
+            let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+            let list = rows(&tabs[tab]);
+            let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+            if let Some(&item) = list.get(at)
+                && let Some((n, _)) = values_of(s, &item)
+                && index < n
+            {
+                s.menu.look.choosing = None;
+                s.menu.note = None;
+                note_recent(item);
+                set_to(s, item, index);
+            }
+        }
+        dmenu::Hit::Scrollbar(permille) => {
+            let (tab, _, total, shown) = list_window(s);
+            let most = total.saturating_sub(shown);
+            if most > 0 {
+                let to = ((most * usize::from(permille) + 500) / 1000).min(most);
+                s.menu.look.top = Some((tab, to, true));
+            }
         }
         // A trigger opens its menu and closes it again; another place acts at once.
         dmenu::Hit::Bar(spot) => {
@@ -2386,6 +2800,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     // IMPORT SAVE's or AUTO-DETECT's list, in place of the rows.
     if super::tools::list_open() {
         super::tools::list_act(s, act);
+        return;
+    }
+    // 15-second transactional Keep / Revert safety confirmation modal.
+    if s.menu.look.safety.is_some() {
+        if act & CONFIRM != 0 {
+            confirm_safety(s);
+        } else if act & BACK != 0 {
+            revert_safety(s);
+        }
         return;
     }
     // Don't tempt me? Yes or no, nothing else.
@@ -2682,12 +3105,28 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Start(i)) if super::picture::is_preset(i) => {
                 if act & RESET != 0 {
-                    super::picture::reset_preset(s);
+                    discard_draft(s);
                 } else if act & CONFIRM != 0 {
-                    let at = super::picture::current(s, i);
-                    super::picture::apply_preset(s, i, at);
+                    if !s.menu.look.draft.is_empty() {
+                        apply_draft(s);
+                    } else {
+                        let at = super::picture::current(s, i);
+                        super::picture::apply_preset(s, i, at);
+                    }
                 } else {
-                    super::picture::step_preset(s, i, back);
+                    let n = super::extra::STARTS[i].values.len();
+                    let now = effective_start_val(s, i);
+                    let next = if back { (now + n - 1) % n } else { (now + 1) % n };
+                    if next == 0 {
+                        discard_draft(s);
+                    } else {
+                        let mut draft = std::mem::take(&mut s.menu.look.draft);
+                        super::picture::stage_preset_into(s, i, next, &mut draft);
+                        let count = draft.len();
+                        s.menu.look.draft = draft;
+                        let label = t(super::extra::STARTS[i].values[next].1);
+                        s.menu.note = Some(format!("{label} staged ({count} changes) — press Enter or Apply to commit."));
+                    }
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
@@ -2701,7 +3140,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
                 let default = if super::extra::STARTS[i].key == "vehicle_auto_center"
-                    && mouse::profile() == mouse::Profile::Darner { 2 } else { 0 };
+                    && mouse::profile() == mouse::Profile::Darner
+                {
+                    2
+                } else {
+                    super::extra::default_of(&super::extra::STARTS[i])
+                };
                 let to = if act & RESET != 0 { default } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
                 let o = &super::extra::STARTS[i];
@@ -2721,9 +3165,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
             Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
-                    menu::switch_console(s);
-                }
+                let want_s = if act & RESET != 0 { false } else { !effective_series_s(s) };
+                s.menu.look.draft.stage_console(want_s, menu::series_s(s));
+                s.menu.look.draft.set_preset(None);
             }
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
@@ -2793,12 +3237,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(crate::panels::f1::base::core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
+                None if act & RESET != 0 => stage_opt(s, o, None),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
+                    let now = menu::index(effective_opt_pick(s, o));
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    stage_opt(s, o, menu::pick(next));
                 }
             },
             None => {}
@@ -2906,7 +3350,9 @@ struct View {
     quick: usize,
     search: Option<String>,
     live: Option<dmenu::Live>,
+    vram: Option<dmenu::VramBar>,
     waiting: Option<dmenu::Waiting>,
+    safety_question: Option<dmenu::Question>,
     /// The action bar under the list (none while IMPORT SAVE's or AUTO-DETECT's list shows).
     bar: Option<dmenu::ActionBar>,
     /// The text box, open.
@@ -3198,13 +3644,42 @@ fn view(s: &State) -> View {
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let here = super::base::ready::has_here(o.key).and_then(|v| o.values.iter().position(|(value, _)| *value == v));
-                    let at = here.unwrap_or_else(|| super::extra::shown(s, i));
+                    let at = here.unwrap_or_else(|| effective_start_val(s, i));
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    let live_value = match o.key {
+                        "sensitivity" => Some(format!("{:.2}", mouse::look_sensitivity())),
+                        "aim_sensitivity" => Some(format!("{:.2}", mouse::aim_sensitivity())),
+                        "scope_sensitivity" => Some(format!("{:.2}", mouse::scope_sensitivity())),
+                        "vehicle_sensitivity" => Some(format!("{:.2}", mouse::vehicle_sensitivity())),
+                        "vertical_sensitivity" => Some(format!("{:.2}", mouse::vertical_sensitivity())),
+                        "tk_wheel_sensitivity" => Some(format!("{:.2}", mouse::tk_wheel_sensitivity())),
+                        "phone_navigation_sensitivity" => {
+                            let v = mouse::phone_navigation_sensitivity();
+                            Some(if v <= 0.001 { t("menu.choice.off").to_owned() } else { format!("{v:.2}") })
+                        }
+                        "tk_map_edge_pan_speed" => {
+                            let v = super::extra::tk_opt_f32("map_edge_pan_speed", 450.0, 0.0, 5000.0);
+                            Some(if v <= 0.5 { t("menu.choice.off").to_owned() } else { format!("{} px/s", v.round() as i32) })
+                        }
+                        "tk_map_pan_speed" => {
+                            let v = super::extra::tk_opt_f32("map_pan_speed", 300.0, 50.0, 5000.0);
+                            Some(format!("{} px/s", v.round() as i32))
+                        }
+                        "tk_steer_ramp_ms" => {
+                            let v = super::extra::tk_opt_f32("steer_ramp_ms", 120.0, 0.0, 1000.0);
+                            Some(if v <= 0.5 { t("menu.choice.off").to_owned() } else { format!("{} ms", v.round() as i32) })
+                        }
+                        "tk_walk_scale" => {
+                            let v = super::extra::tk_opt_f32("walk_scale", 0.38, 0.1, 1.0);
+                            Some(format!("{}%", (v * 100.0).round() as i32))
+                        }
+                        _ => None,
+                    };
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
+                        value: live_value.unwrap_or_else(|| values[at].clone()),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
@@ -3220,10 +3695,10 @@ fn view(s: &State) -> View {
                     pending: false,
                 },
                 Item::Console => {
-                    let chosen = menu::series_s(s);
+                    let chosen = effective_series_s(s);
                     let running = crate::panels::f1::base::console::current() == crate::panels::f1::base::console::Console::SeriesS;
-                    let pending = !menu::console_fixed() && chosen != running;
-                    pending_any |= pending;
+                    let pending = !menu::console_fixed() && (chosen != running || s.menu.look.draft.staged_console().is_some());
+                    pending_any |= !menu::console_fixed() && menu::series_s(s) != running;
                     Line::Row {
                         label: t("look.console.label").to_owned(),
                         value: console_words[usize::from(chosen)].clone(),
@@ -3246,18 +3721,19 @@ fn view(s: &State) -> View {
                             pending: false,
                         },
                         None => {
+                            let effective = effective_opt_pick(s, o);
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
+                            let control = match effective {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = if !s.menu.look.expert && opt.wanted.is_none() {
+                            let value = if !s.menu.look.expert && effective.is_none() {
                                 let name=match opt.def.key {
                                     "upscaler"=>"Automatic".to_owned(),
                                     _ if opt.def.target.layer_default()==Some("off")=>"Off (Default)".into(),
@@ -3266,8 +3742,8 @@ fn view(s: &State) -> View {
                                     _=>opt.display_text(None),
                                 };
                                 with_size(s,opt,None,name)
-                            } else {with_size(s, opt, opt.wanted, opt.display_text(opt.wanted))};
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            } else {with_size(s, opt, effective, opt.display_text(effective))};
+                            Line::Row { label, value, values, control, dim: unused(s, opt), pending: pending || s.menu.look.draft.staged_opt(opt.def.key).is_some() }
                         }
                     }
                 }
@@ -3465,7 +3941,7 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
-            let at = super::extra::shown(s, i);
+            let at = effective_start_val(s, i);
             let mut notes = if super::picture::live(o.key) || matches!(
                 o.key,
                 "display_mode"
@@ -3482,7 +3958,29 @@ fn view(s: &State) -> View {
                     | "map_key_speed"
                     | "perf_overlay"
                     | "lt_strength" | "rt_strength" | "strength_step"
-                    | "sensitivity" | "invert_y" | "vehicle_auto_center" | "wheel_invert" | "lmb_melee"
+                    | "sensitivity"
+                    | "aim_sensitivity"
+                    | "scope_sensitivity"
+                    | "vehicle_sensitivity"
+                    | "vertical_sensitivity"
+                    | "zoom_scale"
+                    | "tk_wheel_sensitivity"
+                    | "phone_navigation_sensitivity"
+                    | "tk_map_edge_pan_speed"
+                    | "tk_map_pan_speed"
+                    | "tk_map_drag_invert"
+                    | "tk_map_wheel_invert"
+                    | "tk_steer_ramp_ms"
+                    | "tk_walk_scale"
+                    | "invert_y"
+                    | "vehicle_auto_center"
+                    | "native_first_person"
+                    | "first_person_vehicle_fov"
+                    | "third_person_fov"
+                    | "vehicle_fov"
+                    | "vehicle_speed_fov"
+                    | "wheel_invert"
+                    | "lmb_melee"
                     | "mouse_linear_look"
             ) || o.key.starts_with("panel_")
                 || o.key.starts_with("stats_")
@@ -3520,6 +4018,19 @@ fn view(s: &State) -> View {
                 && let Some(file) = darner_input::truekeys::file()
             {
                 notes.push(file.display().to_string());
+                if darner_input::truekeys::on() {
+                    let issues = darner_input::truekeys::conflicts();
+                    if issues.is_empty() {
+                        notes.push("truekeys.ini: 0 conflicts (F5 Clean HUD, F6 Photo Mode, ~ Walk)".to_owned());
+                    } else {
+                        for issue in issues.iter().take(3) {
+                            notes.push(format!("truekeys.ini: {issue}"));
+                        }
+                        if issues.len() > 3 {
+                            notes.push(format!("truekeys.ini: +{} more conflict(s) (see truekeys-status.txt)", issues.len() - 3));
+                        }
+                    }
+                }
             }
             if matches!(o.key, "mfg_unlocker" | "force_mfg_rtx40") {
                 notes.push(crate::render::mfg::status().to_owned());
@@ -3583,8 +4094,9 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let effective = effective_opt_pick(s, o);
+            let mut options = vec![(with_size(s, opt, None, default_text), effective.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), effective == Some(i))));
             let mut notes = Vec::new();
             if opt.def.key == "upscaler" {
                 notes.push("Select DLSS and use the DLSS 5 tab for optional neural rendering.".to_owned());
@@ -3695,21 +4207,49 @@ fn view(s: &State) -> View {
             }
             _ => {}
         }
-        if matches!(lines.get(line), Some(Line::Row { pending: true, .. })) {
+        if matches!(lines.get(line), Some(Line::Row { pending: true, .. })) && !matches!(item, Item::Opt(_)) {
             row.push((upper(t("look.tag.restart"), chinese), dmenu::Mark::Warn));
         }
         if s.menu.look.studio.initial.iter().find(|(i,_)|*i==item)
             .is_some_and(|val| !s.menu.look.studio.last.contains(val)) {
             row.push(("Changed".into(),dmenu::Mark::Info));
         }
-        if let Item::Opt(o)=item {
-            let impact=match s.opts[o].def.key {
-                "resolution"|"upscaler_mode"|"scaling_mode"|"reflection_quality"=>Some("High"),
-                "texture_detail"|"motion_blur"|"frame_generation"=>Some("Medium"),
-                "exposure"|"gamma"|"upscaler_sharpening"=>Some("Low"),
-                _=>None,
-            };
-            if let Some(cost)=impact {row.push((format!("{cost} cost"),dmenu::Mark::Quiet));}
+        if let Item::Opt(o) = item {
+            let opt = &s.opts[o];
+            let when = opt.when(s.live);
+            let is_restart = matches!(when, When::Start(_));
+            if let Some(staged_pick) = s.menu.look.draft.staged_opt(opt.def.key) {
+                let ctx = vram_context(s);
+                let from_t = opt.wanted.map(|idx| opt.def.choices[idx].text);
+                let to_t = staged_pick.map(|idx| opt.def.choices[idx].text);
+                let d_mib = crate::settings::vram_budget::delta_mib(opt.def.key, from_t, to_t, ctx);
+                if let Some(delta_pill) = crate::settings::vram_budget::format_delta_mib(d_mib) {
+                    row.push((delta_pill, if d_mib > 0 { dmenu::Mark::Warn } else { dmenu::Mark::Good }));
+                }
+                row.push((if is_restart { "RESTART".into() } else { "LIVE".into() }, if is_restart { dmenu::Mark::Warn } else { dmenu::Mark::Good }));
+            } else if opt.wanted != opt.running && is_restart {
+                row.push(("RESTART".into(), dmenu::Mark::Warn));
+            } else if is_restart {
+                row.push(("RESTART".into(), dmenu::Mark::Warn));
+            } else if matches!(
+                opt.def.key,
+                "upscaler_mode"
+                    | "frame_generation"
+                    | "frame_rate"
+                    | "texture_detail"
+                    | "draw_distance"
+                    | "car_detail_distance"
+                    | "tree_lod_scale"
+                    | "bvh_quality"
+                    | "global_illumination_quality"
+                    | "directional_shadow_quality"
+                    | "local_shadow_quality"
+                    | "rt_directional_shadows"
+                    | "rt_reflection_distance"
+                    | "rt_reflection_roughness"
+            ) {
+                row.push(("LIVE".into(), dmenu::Mark::Good));
+            }
         }
         tags[line] = row;
     }
@@ -3740,22 +4280,29 @@ fn view(s: &State) -> View {
         expert: s.menu.look.expert,
         presets: match list.first() {
             Some(&Item::Start(i)) if tabs[tab].name == QUICK && super::picture::is_preset(i) => {
-                let names = super::extra::STARTS[i].values.iter().map(|&(_, key)| t(key).to_owned()).collect();
-                Some((super::picture::current(s, i), names))
+                // Five spacious primary reference profiles across the Quick preset bar:
+                // Custom, Xbox Series S, Xbox Series X, PS5 Pro, Solstice Ultra RT.
+                let vals = super::extra::STARTS[i].values;
+                let count = vals.len().min(5);
+                let names = vals[..count].iter().map(|&(v, key)| super::picture::value_name(super::picture::PRESET, v, key)).collect();
+                let active = effective_start_val(s, i);
+                Some((if active < count { active } else { 0 }, names))
             }
             _ => None,
         },
         tags,
         quick,
         search: s.menu.look.search.clone(),
-        live: live_card(chinese),
+        vram: vram_card(s, tabs[tab].name),
+        live: live_card(chinese, vram_card(s, tabs[tab].name).is_none()),
         waiting: waiting_card(s, &tabs, chinese),
+        safety_question: safety_question_view(s),
         bar: Some(action_bar(s, chinese)),
         text_box: text_box_view(s),
         hover_tab: s.menu.look.hover_tab,
         top: s.menu.look.top.filter(|&(t, ..)| t == tab).map(|(_, top, free)| (top, free)),
         chinese,
-        title: "DARNER".to_owned(),
+        title: "SOLSTICE VI".to_owned(),
         tabs: tabs.iter().map(|page| {
             let key = match page.name {
                 QUICK => "look.section.quick",
@@ -3869,17 +4416,21 @@ fn live_line(rates: Option<crate::panels::f1::base::gpu::overlay::display::Rates
 }
 
 /// What the game runs at now, for the card beside the values.
-fn live_card(chinese: bool) -> Option<dmenu::Live> {
+fn live_card(chinese: bool, include_memory: bool) -> Option<dmenu::Live> {
     let (rates, busy, memory) = crate::panels::f1::base::gpu::overlay::perf::live();
-    if rates.is_none() && memory.is_none() {
+    if rates.is_none() && (!include_memory || memory.is_none()) {
         return None;
     }
     let line = live_line(rates, busy);
     let gb = |bytes: u64| format!("{:.1}", bytes as f64 / (1u64 << 30) as f64);
-    let mut memory_line = memory.map_or_else(String::new, |(used, budget)| {
-        crate::panels::f1::base::core::i18n::format("look.live.memory", &[&gb(used), &gb(budget)])
-    });
-    if let Some(Some(mb)) = super::extra::heap() {
+    let mut memory_line = if include_memory {
+        memory.map_or_else(String::new, |(used, budget)| {
+            crate::panels::f1::base::core::i18n::format("look.live.memory", &[&gb(used), &gb(budget)])
+        })
+    } else {
+        String::new()
+    };
+    if include_memory && let Some(Some(mb)) = super::extra::heap() {
         if !memory_line.is_empty() {
             memory_line.push_str(" · ");
         }
@@ -3889,14 +4440,18 @@ fn live_card(chinese: bool) -> Option<dmenu::Live> {
         title: upper(t("look.live.title"), chinese),
         figure: rates.map_or_else(|| "--".to_owned(), |r| format!("{:.0}", r.fps)),
         line,
-        memory: memory.filter(|&(_, budget)| budget > 0).map(|(used, budget)| used as f32 / budget as f32),
+        memory: include_memory
+            .then_some(memory)
+            .flatten()
+            .filter(|&(_, budget)| budget > 0)
+            .map(|(used, budget)| used as f32 / budget as f32),
         memory_line,
     })
 }
 
 /// The rows changed that wait for a restart, in every tab, for the card beside the values.
 fn waiting_card(s: &State, tabs: &[Tab], chinese: bool) -> Option<dmenu::Waiting> {
-    let mut rows: Vec<String> = Vec::new();
+    let mut rows: Vec<String> = s.menu.look.queued_restart.clone();
     let mut seen: Vec<Item> = Vec::new();
     for item in tabs.iter().flat_map(|t_| t_.sections.iter()).flat_map(|sec| sec.items.iter().copied()) {
         if seen.contains(&item) || not_ready(s, item).is_some() {
@@ -3919,16 +4474,25 @@ fn waiting_card(s: &State, tabs: &[Tab], chinese: bool) -> Option<dmenu::Waiting
             _ => false,
         };
         if pending {
-            rows.push(label_of(s, item));
+            let lbl = label_of(s, item);
+            if !rows.contains(&lbl) {
+                rows.push(lbl);
+            }
         }
     }
     if rows.is_empty() {
         return None;
     }
+    let count = rows.len();
+    let title = if chinese {
+        format!("{} ({})", upper(t("look.waiting.title"), chinese), count)
+    } else {
+        format!("{count} SETTING{} QUEUED", if count == 1 { "" } else { "S" })
+    };
     Some(dmenu::Waiting {
-        title: upper(t("look.waiting.title"), chinese),
+        title,
         rows,
-        how: t("look.waiting.how").to_owned(),
+        how: "Restart Now / Keep Playing".to_owned(),
     })
 }
 
@@ -4133,11 +4697,13 @@ fn darner_view(v: &View) -> dmenu::MenuView {
         notes,
         note: v.foot_note.clone().unwrap_or_default(),
         build: crate::panels::f1::base::gpu::build_name().to_owned(),
-        question: v.ask_reset.then(|| dmenu::Question {
-            title: v.words.reset_title.clone(),
-            text: v.words.reset_text.clone(),
-            yes: format!("{}  {}", keys[3], v.words.yes),
-            no: format!("{}  {}", keys[4], v.words.no),
+        question: v.safety_question.clone().or_else(|| {
+            v.ask_reset.then(|| dmenu::Question {
+                title: v.words.reset_title.clone(),
+                text: v.words.reset_text.clone(),
+                yes: format!("{}  {}", keys[3], v.words.yes),
+                no: format!("{}  {}", keys[4], v.words.no),
+            })
         }),
         see: v.see,
         text: v.text,
@@ -4145,6 +4711,7 @@ fn darner_view(v: &View) -> dmenu::MenuView {
         search: v.search.clone(),
         search_hint: t("look.search.hint").to_owned(),
         live: v.live.clone(),
+        vram: v.vram.clone(),
         waiting: v.waiting.clone(),
         prev_key,
         next_key,
@@ -4228,4 +4795,323 @@ fn text_box_view(s: &State) -> Option<dmenu::TextBox> {
         at: tb.at,
         hint: t(if s.menu.look.pad { "look.text_box.pad" } else { "look.text_box.keys" }).to_owned(),
     })
+}
+
+// ---------------------------------------------------------------- Wave 26-F transactional draft & VRAM budget
+
+fn effective_opt_pick(s: &State, o: usize) -> Option<usize> {
+    s.menu.look.draft.staged_opt(s.opts[o].def.key).unwrap_or(s.opts[o].wanted)
+}
+
+fn effective_start_val(s: &State, i: usize) -> usize {
+    if super::picture::is_preset(i)
+        && let Some((at, _)) = s.menu.look.draft.preset()
+    {
+        return at;
+    }
+    s.menu.look.draft.staged_start(i).unwrap_or_else(|| super::extra::shown(s, i))
+}
+
+fn effective_series_s(s: &State) -> bool {
+    s.menu.look.draft.staged_console().unwrap_or_else(|| menu::series_s(s))
+}
+
+fn stage_opt(s: &mut State, o: usize, pick: Option<usize>) {
+    if s.opts[o].def.target == crate::panels::f1::base::game::settings::Target::Language {
+        menu::change(s, o, pick);
+        return;
+    }
+    let key = s.opts[o].def.key;
+    let current = s.opts[o].wanted;
+    s.menu.look.draft.stage_opt(key, pick, current);
+    s.menu.look.draft.set_preset(None);
+}
+
+fn discard_draft(s: &mut State) {
+    s.menu.look.draft.clear();
+    super::picture::set_pending(None);
+    s.menu.note = Some("Draft reverted.".to_owned());
+}
+
+fn vram_context(s: &State) -> crate::settings::vram_budget::VramContext {
+    let series_s = effective_series_s(s);
+    let output = s
+        .opts
+        .iter()
+        .enumerate()
+        .find(|(_, o)| o.def.key == "resolution")
+        .and_then(|(idx, o)| effective_opt_pick(s, idx).map(|i| o.def.choices[i].text))
+        .and_then(crate::settings::vram_budget::parse_resolution)
+        .unwrap_or_else(|| output_size(s));
+    let rt_hardware = super::extra::start("ray_tracing")
+        .map(|i| super::extra::STARTS[i].values[effective_start_val(s, i)].0 != "off")
+        .unwrap_or(true);
+    crate::settings::vram_budget::VramContext { output, series_s, rt_hardware }
+}
+
+fn vram_card(s: &State, tab_name: &str) -> Option<dmenu::VramBar> {
+    let show = matches!(
+        tab_name,
+        QUICK
+            | "look.tab.picture"
+            | "look.tab.memory"
+            | "look.tab.frames"
+            | "look.tab.effects"
+            | "look.tab.lighting"
+            | "look.tab.shadows"
+            | "look.tab.display"
+    );
+    if !show {
+        return None;
+    }
+    let current_opts: Vec<(&str, Option<&str>)> = s
+        .opts
+        .iter()
+        .map(|o| (o.def.key, o.wanted.map(|i| o.def.choices[i].text)))
+        .collect();
+    let staged_opts: Vec<(&str, Option<&str>)> = s
+        .menu
+        .look
+        .draft
+        .opt_edits()
+        .iter()
+        .filter_map(|&(key, pick)| {
+            let opt = s.opts.iter().find(|o| o.def.key == key)?;
+            Some((key, pick.map(|i| opt.def.choices[i].text)))
+        })
+        .collect();
+    let rt_idx = super::extra::start("ray_tracing");
+    let rt_cur = rt_idx.map(|i| super::extra::STARTS[i].values[super::extra::current(s, i)].0 != "off").unwrap_or(true);
+    let rt_staged = rt_idx.and_then(|i| {
+        s.menu
+            .look
+            .draft
+            .staged_start(i)
+            .map(|val| super::extra::STARTS[i].values[val].0 != "off")
+    });
+    let snap = crate::settings::vram_budget::snapshot_live(
+        &current_opts,
+        &staged_opts,
+        menu::series_s(s),
+        s.menu.look.draft.staged_console(),
+        rt_cur,
+        rt_staged,
+    );
+    let severity = match snap.severity {
+        crate::settings::vram_budget::VramSeverity::Safe => 0,
+        crate::settings::vram_budget::VramSeverity::Caution => 1,
+        crate::settings::vram_budget::VramSeverity::Spillover => 2,
+    };
+    let badge = match severity {
+        2 => "WDDM SPILLOVER".to_owned(),
+        1 => "82%+ TIGHT".to_owned(),
+        _ => "SAFE".to_owned(),
+    };
+    let detail = if !s.menu.look.draft.is_empty() {
+        let mut live_n = 0usize;
+        let mut restart_n = usize::from(s.menu.look.draft.staged_console().is_some());
+        for &(key, _) in s.menu.look.draft.opt_edits() {
+            if s.opts.iter().find(|o| o.def.key == key).is_some_and(|o| matches!(o.when(s.live), When::Start(_))) {
+                restart_n += 1;
+            } else {
+                live_n += 1;
+            }
+        }
+        for &(si, _) in s.menu.look.draft.start_edits() {
+            let k = super::extra::STARTS[si].key;
+            if super::picture::live(k) || k == "fast_simulation" {
+                live_n += 1;
+            } else {
+                restart_n += 1;
+            }
+        }
+        match (live_n, restart_n) {
+            (l, 0) => format!("{l} LIVE STAGED"),
+            (0, r) => format!("{r} RESTART STAGED"),
+            (l, r) => format!("{l} LIVE \u{00b7} {r} RESTART"),
+        }
+    } else {
+        let pct = (snap.predicted_ratio() * 100.0).round() as i32;
+        if snap.live_measured {
+            format!("LIVE DXGI \u{00b7} {pct}%")
+        } else {
+            format!("ESTIMATE \u{00b7} {pct}%")
+        }
+    };
+    Some(dmenu::VramBar {
+        used_gib: snap.used_gib(),
+        predicted_gib: snap.predicted_gib(),
+        budget_gib: snap.budget_gib(),
+        delta_mib: snap.delta_mib,
+        severity,
+        badge,
+        detail,
+    })
+}
+
+/// Atomically applies all staged edits in `s.menu.look.draft` and opens the 15-second
+/// `Keep / Revert (15s)` safety confirmation prompt.
+pub(super) fn apply_draft(s: &mut State) {
+    if s.menu.look.draft.is_empty() {
+        return;
+    }
+    let draft = std::mem::take(&mut s.menu.look.draft);
+    let mut previous_opts: Vec<(&'static str, Option<usize>)> = Vec::new();
+    let mut previous_starts: Vec<(usize, usize)> = Vec::new();
+    let mut previous_console: Option<bool> = None;
+    let previous_preset = super::extra::start(super::picture::PRESET).map(|i| super::extra::current(s, i));
+    let mut restart_labels: Vec<String> = Vec::new();
+
+    if !draft.opt_edits().is_empty() {
+        match super::choose_batch(s, draft.opt_edits()) {
+            Ok(applied) => {
+                previous_opts = applied.previous;
+                for key in applied.restart_keys {
+                    if let Some(opt) = s.opts.iter().find(|o| o.def.key == key) {
+                        restart_labels.push(menu::setting_label(opt.def).to_owned());
+                    }
+                }
+            }
+            Err(why) => {
+                s.menu.note = Some(why);
+                return;
+            }
+        }
+    }
+    for &(si, to) in draft.start_edits() {
+        let cur = super::extra::current(s, si);
+        if cur != to {
+            previous_starts.push((si, cur));
+            super::extra::set(s, si, to);
+            let o = &super::extra::STARTS[si];
+            super::picture::after_set(o.key, o.values[to].0);
+            if !super::picture::live(o.key) && o.key != "fast_simulation" {
+                restart_labels.push(t(&format!("look.start.{}.label", o.key)).to_owned());
+            }
+        }
+    }
+    if let Some(want_s) = draft.staged_console() {
+        let cur_s = menu::series_s(s);
+        if want_s != cur_s {
+            previous_console = Some(cur_s);
+            menu::switch_console(s);
+            restart_labels.push(t("look.console.label").to_owned());
+        }
+    }
+    if let Some((at, _)) = draft.preset()
+        && let Some(pi) = super::extra::start(super::picture::PRESET)
+    {
+        super::extra::set(s, pi, at);
+    }
+
+    if !restart_labels.is_empty() {
+        for lbl in &restart_labels {
+            if !s.menu.look.queued_restart.contains(lbl) {
+                s.menu.look.queued_restart.push(lbl.clone());
+            }
+        }
+    }
+    if previous_opts.is_empty() && previous_starts.is_empty() && previous_console.is_none() {
+        s.menu.note = Some("No effective changes to apply.".to_owned());
+        return;
+    }
+    s.menu.look.safety = Some(crate::settings::SafetyConfirm::new(
+        previous_opts,
+        previous_starts,
+        previous_console,
+        previous_preset,
+        restart_labels,
+        std::time::Instant::now(),
+    ));
+}
+
+/// Confirms an active 15-second transactional Apply, locking in the committed settings.
+pub(super) fn confirm_safety(s: &mut State) {
+    let Some(confirm) = s.menu.look.safety.take() else { return };
+    if confirm.restart_labels.is_empty() {
+        s.menu.note = Some("Graphics changes kept.".to_owned());
+    } else {
+        let n = confirm.restart_labels.len();
+        s.menu.note = Some(format!("{n} setting{} queued — Restart Now / Keep Playing", if n == 1 { "" } else { "s" }));
+    }
+}
+
+/// Atomically rolls back an unconfirmed or timed-out transactional Apply.
+pub(super) fn revert_safety(s: &mut State) {
+    let Some(confirm) = s.menu.look.safety.take() else { return };
+    if !confirm.previous_opts.is_empty() {
+        if let Err(why) = super::choose_batch(s, &confirm.previous_opts) {
+            tracing::warn!("settings: revert batch error: {why}");
+        }
+    }
+    for (si, prev) in confirm.previous_starts {
+        super::extra::set(s, si, prev);
+        let o = &super::extra::STARTS[si];
+        super::picture::after_set(o.key, o.values[prev].0);
+    }
+    if let Some(prev_s) = confirm.previous_console
+        && menu::series_s(s) != prev_s
+    {
+        menu::switch_console(s);
+    }
+    if let Some(prev_preset) = confirm.previous_preset
+        && let Some(pi) = super::extra::start(super::picture::PRESET)
+    {
+        super::extra::set(s, pi, prev_preset);
+    }
+    for lbl in &confirm.restart_labels {
+        s.menu.look.queued_restart.retain(|x| x != lbl);
+    }
+    s.menu.note = Some("Changes reverted.".to_owned());
+}
+
+/// Advances the 15-second Keep/Revert countdown; auto-reverts when elapsed.
+pub(super) fn tick_safety(s: &mut State, now: std::time::Instant) -> bool {
+    let Some(confirm) = &s.menu.look.safety else {
+        return false;
+    };
+    if confirm.expired(now) {
+        revert_safety(s);
+    }
+    true
+}
+
+fn safety_question_view(s: &State) -> Option<dmenu::Question> {
+    let confirm = s.menu.look.safety.as_ref()?;
+    let rem = confirm.remaining_secs(std::time::Instant::now());
+    let total = confirm.previous_opts.len() + confirm.previous_starts.len() + usize::from(confirm.previous_console.is_some());
+    let restart_n = confirm.restart_labels.len();
+    let live_n = total.saturating_sub(restart_n);
+    let mut text = format!(
+        "Applied {total} setting{} ({live_n} live, {restart_n} restart). Reverting automatically in {rem}s unless confirmed.",
+        if total == 1 { "" } else { "s" }
+    );
+    if restart_n > 0 {
+        text.push_str(&format!(
+            " {restart_n} setting{} queued — Restart Now / Keep Playing.",
+            if restart_n == 1 { "" } else { "s" }
+        ));
+    }
+    let (yes_key, no_key) = if s.menu.look.pad { ("A", "B") } else { ("ENTER", "ESC") };
+    Some(dmenu::Question {
+        title: "KEEP GRAPHICS CHANGES?".to_owned(),
+        text,
+        yes: format!("{yes_key}  KEEP CHANGES"),
+        no: format!("{no_key}  REVERT ({rem}s)"),
+    })
+}
+
+#[cfg(test)]
+pub(super) fn draft_len(s: &State) -> usize {
+    s.menu.look.draft.len()
+}
+
+#[cfg(test)]
+pub(super) fn safety_active(s: &State) -> bool {
+    s.menu.look.safety.is_some()
+}
+
+#[cfg(test)]
+pub(super) fn test_render_view(s: &State) -> dmenu::MenuView {
+    darner_view(&view(s))
 }

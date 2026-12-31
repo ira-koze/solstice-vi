@@ -11,12 +11,14 @@
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::buffers::Buffers;
 use super::clock;
+#[path = "gpu_profile.rs"]
+pub(super) mod gpu_profile;
 use super::device::Device;
 use super::engine::{self, COMPUTE_BLOCK, GRAPHICS_BLOCK, at, block, rva};
 use super::given_back::GivenBack;
@@ -192,6 +194,39 @@ pub(super) fn recording(token: usize, f: impl FnOnce(&mut Recorder)) {
     if let Some((ctx, compute)) = found {
         with(ctx, compute, "the upscaler", f);
     }
+}
+
+/// Returns `true` when `token` matches an active Direct-queue graphics recorder context.
+pub(super) fn is_direct_token(token: usize) -> bool {
+    let Some(s) = STATE.get() else { return false };
+    if token == 0 {
+        return false;
+    }
+    let all = s.contexts.read().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: contexts of the engine stay for good; checking the Direct graphics block list token only.
+    all.values().any(|c| unsafe { get::<usize>(c.ctx + super::engine::GRAPHICS_BLOCK + super::engine::block::LIST) } == token)
+}
+
+/// Runs `f` with the Direct-queue graphics recorder whose context owns `token`, returning `None` if not a Direct list.
+pub(super) fn recording_direct<R>(token: usize, f: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
+    let s = STATE.get()?;
+    if token == 0 {
+        return None;
+    }
+    let ctx = {
+        let all = s.contexts.read().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: contexts of the engine stay for good; a list belongs to at most one Direct graphics context.
+        all.values().find_map(|c| {
+            (unsafe { get::<usize>(c.ctx + super::engine::GRAPHICS_BLOCK + super::engine::block::LIST) } == token).then_some(c.ctx)
+        })
+    }?;
+    let mut out = None;
+    with(ctx, false, "character graph", |r| {
+        if !r.compute_queue {
+            out = Some(f(r));
+        }
+    });
+    out
 }
 
 /// Runs `f` for a hook that is not about a context.
@@ -498,8 +533,8 @@ macro_rules! original {
 macro_rules! slots {
     ($($slot:ident)*) => { $(static $slot: AtomicUsize = AtomicUsize::new(0);)* };
 }
-slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_UNLOCK O_RELEASE O_FRAME_END }
-slots! { O_TABLE_VIEW O_TABLE_UNORDERED O_TABLE_CONSTANTS O_TABLE_BYTES O_FRAMES_LAID_OUT O_FRAMES_SHARED_OUT O_PAGE }
+slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_LOCK O_UNLOCK O_RELEASE O_FRAME_END }
+slots! { O_TABLE_VIEW O_TABLE_UNORDERED O_TABLE_CONSTANTS O_TABLE_BYTES O_FRAMES_LAID_OUT O_FRAMES_SHARED_OUT O_PAGE O_HEAP_ROOM }
 slots! { O_VERTICES_DENTED O_VERTICES_EDITED O_VERTICES_MIXED }
 
 /// The engine is about to take a list from its pool.
@@ -558,8 +593,9 @@ extern "system" fn frame_done() -> u64 {
 /// watched the memory; here it sleeps.
 extern "system" fn queue_awaited(fence: usize, word: u64, _how: u64) {
     listening("a wait for a queue", |s| {
+        let begins = super::overlap::live() && engine::called_from(s.base) == engine::rva::FRAMES_BEHIND;
         // SAFETY: the queue's fence, which the engine has from its device.
-        if !unsafe { objects::wait(fence, word & (1 << 56) - 1) } {
+        if !unsafe { objects::wait(fence, word & (1 << 56) - 1, begins) } {
             s.r.why("a wait for a queue whose fence is none of ours");
         }
     });
@@ -651,13 +687,36 @@ impl State {
     }
 }
 
-/// The engine is about to lay the frames' own data out, by the sizes in its settings: larger, for the materials' constants ([`Pool`]).
+/// The engine is about to lay the frames' own data out, by the sizes in its settings: larger, for the materials' constants ([`Pool`])
+/// and for 256-byte-aligned PC constant pages ([`engine::larger_pages`]).
 extern "system" fn frames_laid_out() -> u64 {
     listening("the size of the frames' data", |s| {
+        let vram = super::card::get().map_or_else(super::card::memory_of_the_first, |c| c.memory);
+        if let Some(want) = engine::wanted_page_size_bytes(vram, std::env::var("DARNER_PAGE_SIZE_KIB").ok().as_deref()) {
+            // SAFETY: the engine reads its page settings in `0x5c5ff00` right after this hook returns.
+            match unsafe { engine::larger_pages(s.base, want) } {
+                Ok(Some((was, now, count))) => tracing::info!(
+                    pages = count,
+                    was_kib = was >> 10,
+                    now_kib = now >> 10,
+                    arena_mib = (u64::from(now) * u64::from(count)) >> 20,
+                    "PC renderer: enlarged frames' page arena to prevent 216-page 0x4a19 deadlock (DARNER_PAGE_SIZE_KIB)"
+                ),
+                Ok(None) => {}
+                Err(why) => s.r.why(&why),
+            }
+        }
         // SAFETY: the engine reads its settings in the function this stands before.
         match unsafe { engine::more_frames(s.base, MORE) } {
             Ok(()) => s.pool.larger.store(true, Relaxed),
             Err(why) => s.r.why(&why),
+        }
+        if super::overlap::runs_on() {
+            // SAFETY: as above; the frame heaps are laid out behind this call.
+            match unsafe { engine::three_turns(s.base) } {
+                Ok(()) => super::overlap::has_three_turns(),
+                Err(why) => s.r.why(&why),
+            }
         }
     });
     original!(O_FRAMES_LAID_OUT, fn() -> u64,)
@@ -670,7 +729,45 @@ extern "system" fn frames_shared_out(sizes: *mut [u32; 8], a: u64, b: i32) -> u6
             unsafe { (*sizes)[7] += (MORE >> 10) as u32 };
         }
     });
-    original!(O_FRAMES_SHARED_OUT, fn(*mut [u32; 8], u64, i32) -> u64, sizes, a, b)
+    let answer = original!(O_FRAMES_SHARED_OUT, fn(*mut [u32; 8], u64, i32) -> u64, sizes, a, b);
+    HEAPS_LAID.store(true, Release);
+    answer
+}
+
+/// The frame heaps have their sizes and their memory ([`frames_shared_out`]).
+static HEAPS_LAID: AtomicBool = AtomicBool::new(false);
+/// The engine gives them that within three seconds of its start. (Its first thread does, and does not wait for the one that draws.)
+const LAID_WITHIN: Duration = Duration::from_secs(15);
+
+/// Whether that came true within `most`, and how long it took.
+pub(super) fn comes_true(what: &AtomicBool, most: Duration) -> (bool, Duration) {
+    let from = Instant::now();
+    loop {
+        let (is, gone) = (what.load(Acquire), from.elapsed());
+        if is || gone >= most {
+            return (is, gone);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Room in a frame heap is asked for. At the start the thread that draws may do so for the loading screen before the first thread has given the
+/// heaps their sizes: nothing keeps it from that. A heap without a size has no room, and one that runs over stops the game (`int3` at `+0x31F50`).
+/// So it waits here, where nothing else is left to it. (Ported from TrustNo1/Darner `bbd0f517`, GPL-3.0-or-later.)
+extern "system" fn heap_room(bytes: u64, align: u64, heap: u64) -> u64 {
+    if !HEAPS_LAID.load(Acquire)
+        && let Some(s) = STATE.get()
+    {
+        let word = s.base + rva::FRAME_HEAPS + 8 * (heap as u32 as usize).min(5);
+        // SAFETY: a variable of the engine's that its threads change. (Who lays them out may ask for room himself, once the sizes are there.)
+        if unsafe { AtomicU64::from_ptr(word as *mut u64) }.load(Acquire) >> 32 == 0 {
+            match comes_true(&HEAPS_LAID, LAID_WITHIN) {
+                (true, time) => tracing::info!("PC renderer: the game drew before its frame heaps were laid out, and waited {time:?} for them"),
+                (false, time) => tracing::error!("PC renderer: the game draws, and its frame heaps are not laid out after {time:?}: it stops"),
+            }
+        }
+    }
+    original!(O_HEAP_ROOM, fn(u64, u64, u64) -> u64, bytes, align, heap)
 }
 
 /// A context takes a page of the frames' memory, and waits for it if the card still reads from the oldest one.
@@ -822,15 +919,36 @@ unsafe fn constants_memory(base: usize, object: usize, init: *const Init) -> Opt
 }
 
 extern "system" fn created(object: usize, init: *const Init) -> u64 {
+    // Disassembly of `O_CREATE` (`+0x6dc20`) proves newly allocated non-coherent memory (`+0x221ad20 -> +0x4fac3c0`)
+    // is only populated when `init != NULL && (init[0] != 0 || init[2] != 0)`, OR when the caller already placed
+    // pre-populated memory at `object + 0x18` before calling `O_CREATE`. Read both before `constants_memory` substitutes
+    // its own 256B-aligned block!
+    // SAFETY: the engine's own call (`object` is a live buffer object; `init` is NULL or a 24-byte `[from, len, existing]` struct).
+    let pre_populated = unsafe { get::<usize>(object + 0x18) != 0 };
+    let initialized = pre_populated
+        || (!init.is_null()
+            && unsafe {
+                let [from, _, existing] = init.read();
+                from != 0 || existing != 0
+            });
     // SAFETY: the engine's own call.
     let ours = STATE.get().and_then(|s| unsafe { constants_memory(s.base, object, init) }).map(|at| [0, 0, at]);
     let init = ours.as_ref().map_or(init, std::ptr::from_ref);
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
     if result & 0xff != 0 {
         // SAFETY: the buffer the engine has just made.
-        listening("a buffer's creation", |s| unsafe { s.buffers.created(object) });
+        listening("a buffer's creation", |s| unsafe { s.buffers.created_with(object, initialized) });
     }
     result
+}
+
+extern "system" fn locked(lock: usize) -> u8 {
+    let ok = original!(O_LOCK, fn(usize) -> u8, lock);
+    if ok != 0 {
+        // SAFETY: the engine's lock, just opened and still alive.
+        listening("a lock", |s| unsafe { s.buffers.locked(lock) });
+    }
+    ok
 }
 
 extern "system" fn unlocked(lock: usize) -> u64 {
@@ -942,6 +1060,9 @@ extern "system" fn frame_ends() -> u64 {
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        let drawn_part = super::upscaler::part().unwrap_or_else(|| f32::from_bits(super::upscaler::own_part()));
+        crate::engine::finer::frame(drawn_part);
+        crate::engine::reflections::keep();
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.
@@ -1006,7 +1127,16 @@ impl State {
             tracing::info!("{line}");
         }
         if let Some(clock) = clock::running() {
-            tracing::info!("PC renderer: {}", clock.line());
+            let report = clock.finish_window();
+            tracing::info!("PC renderer: {}", report.line);
+            if clock::profile_enabled() && report.frames > 0 {
+                tracing::info!("PC renderer:\n{}", report.table);
+                clock::write_profile_dump(&report.table);
+                if let Some(pass_summary) = gpu_profile::summarize_clock_table(&report.table, report.frames) {
+                    tracing::info!("PC renderer:\n{pass_summary}");
+                    clock::write_profile_dump(&pass_summary);
+                }
+            }
         }
         if let Some(c) = self.r.space.cached().filter(|c| c.watched()) {
             let last = std::mem::take(&mut *self.unsaid.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1062,6 +1192,8 @@ mod entry {
     pub(super) const ROOM: &[u8] = &[0x48, 0x8B, 0x49, 0x08, 0xE9, 0x37, 0xE6, 0x90, 0x02];
     pub(super) const ROOM_ASYNC: &[u8] = &[0x48, 0x8B, 0x49, 0x08, 0xE9, 0xE7, 0x02, 0x9A, 0x02];
     pub(super) const UNLOCK: &[u8] = &[0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10];
+    /// `O_LOCK` (`+0x5121690`): `push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx` (12 bytes, verified against retail `game_scarlett_master.exe`).
+    pub(super) const LOCK: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
     /// The last byte's address, and the first one's line.
     pub(super) const COUNTS: &[u8] = &[0x48, 0xFF, 0x05, 0xE9, 0xF1, 0x58, 0x06, 0xC3];
     pub(super) const FRAME_DONE: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0x8B, 0x15, 0xEE, 0x60, 0x13, 0x05];
@@ -1070,6 +1202,8 @@ mod entry {
     pub(super) const AWAIT: &[u8] = &[0x48, 0x83, 0xEC, 0x48, 0x45, 0x89, 0xC1, 0x4C, 0x8D, 0x44, 0x24, 0x28];
     /// `rax` is the record's distance from the pool's first.
     pub(super) const GIVE_BACK: &[u8] = &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02];
+    /// The second argument goes into `eax`.
+    pub(super) const HEAP_ROOM: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0x89, 0xD0];
     /// `dl` is compared with nothing.
     pub(super) const WHICH_HEAP: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0x84, 0xD2];
     /// `eax` is four times the argument.
@@ -1144,11 +1278,13 @@ fn hooks() -> Vec<Hook> {
         0x247_AC20 RSI_RDI_RBX_20 arena O_ARENA;
         0x4E4_B670 WRITE_BACK written_back;
         0xCC_8170 R15_R14_R13 frames_shared_out O_FRAMES_SHARED_OUT;
+        0x4E3_19C0 HEAP_ROOM heap_room O_HEAP_ROOM;
         0x49B0 R15_R14_RSI page O_PAGE;
         0x249_0DA0 ROOM room;
         0x249_2130 ROOM_ASYNC async_room;
         0xF_9F00 R15_R14_R12 material_room O_MATERIAL;
         0x6_DC20 R15_R14_RSI created O_CREATE;
+        0x512_1690 LOCK locked O_LOCK;
         0x4E8_ABE0 UNLOCK unlocked O_UNLOCK;
         0x4FA_FDB0 RSI_40 released O_RELEASE;
         0x9B_1CC0 R15_R14_R13 vertices_dented O_VERTICES_DENTED;

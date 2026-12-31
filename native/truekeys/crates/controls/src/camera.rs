@@ -75,6 +75,74 @@ impl AtomicPair {
     }
 }
 
+/// Duration (ms) of the C1 cubic Hermite smoothstep ADS sensitivity transition.
+pub(crate) const ADS_BLEND_MS: f32 = 100.0;
+/// Zoom factor window over which `scope_sensitivity` smoothly activates:
+/// normal over-the-shoulder ADS (~0.75-0.85) stays pure `aim_sensitivity`;
+/// high-magnification scopes & binoculars (<= 0.40) receive full `scope_sensitivity`.
+const SCOPE_ZOOM_HI: f32 = 0.65;
+const SCOPE_ZOOM_LO: f32 = 0.40;
+
+/// C1-continuous cubic Hermite smoothstep ADS sensitivity blender, avoiding a hard 1-frame snap
+/// when entering or leaving aim-down-sights.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AdsBlend {
+    progress: f32,
+    last_ms: u64,
+}
+
+impl AdsBlend {
+    pub const fn new() -> Self {
+        Self { progress: 0.0, last_ms: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.progress = 0.0;
+        self.last_ms = 0;
+    }
+
+    /// Advances the blend to `now_ms` and returns the effective multiplier between `1.0` (hip)
+    /// and `aim_sensitivity` (full ADS).
+    pub fn step(&mut self, aiming: bool, now_ms: u64, aim_sensitivity: f32) -> f32 {
+        let dt_ms = if self.last_ms == 0 {
+            0.0
+        } else {
+            now_ms.saturating_sub(self.last_ms).min(100) as f32
+        };
+        self.last_ms = now_ms;
+        let delta = dt_ms / ADS_BLEND_MS;
+        self.progress = if aiming {
+            (self.progress + delta).min(1.0)
+        } else {
+            (self.progress - delta).max(0.0)
+        };
+        let p = self.progress;
+        let smooth = p * p * (3.0 - 2.0 * p);
+        1.0 + (aim_sensitivity - 1.0) * smooth
+    }
+}
+
+/// Computes the effective camera zoom multiplier for `CameraMode::Native`:
+/// - honours `zoom_scale = false` (bypassing RAGE's camera FOV zoom factor when disabled);
+/// - smoothly applies `scope_sensitivity` once optical zoom drops below normal OTS ADS.
+#[inline]
+pub(crate) fn effective_zoom(raw_zoom: f32, zoom_scale: bool, scope_sensitivity: f32) -> f32 {
+    let valid = if raw_zoom.is_finite() && (0.02..=2.0).contains(&raw_zoom) {
+        raw_zoom
+    } else {
+        1.0
+    };
+    let base = if zoom_scale { valid } else { 1.0 };
+    let scope = if scope_sensitivity.is_finite() && scope_sensitivity > 0.0 {
+        let u = ((SCOPE_ZOOM_HI - valid) / (SCOPE_ZOOM_HI - SCOPE_ZOOM_LO)).clamp(0.0, 1.0);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        1.0 + (scope_sensitivity - 1.0) * smooth
+    } else {
+        1.0
+    };
+    base * scope
+}
+
 /// Whether a secondary camera look block should reuse the latched mouse delta from the primary
 /// camera in the same engine tick (or within 1.5 ms when `engine_ms` is unavailable).
 #[inline]
@@ -90,7 +158,7 @@ pub use imp::*;
 
 #[cfg(not(test))]
 mod imp {
-use super::{AtomicPair, share_latched};
+use super::{AtomicPair, effective_zoom, share_latched};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -144,12 +212,20 @@ const RID_INPUT: u32 = 0x1000_0003;
 const RIM_TYPEMOUSE: u32 = 0;
 const MOUSE_MOVE_ABSOLUTE: u16 = 1;
 
+/// Clears all buffered raw mouse movement and resets the native look rising-edge latch so stale
+/// counts from Alt-Tab, F1, menus, or the weapon wheel can never snap the camera on resume.
+pub fn clear_pending() {
+    RAW_DELTA.clear();
+    LATCH_DELTA.clear();
+    WAS_NATIVE_ON.store(false, Ordering::Release);
+}
+
 /// Updates whether the game window currently has input focus. Clears buffered mouse counts on
-/// focus loss so movement while Alt-Tabbed never leaks back into the game.
+/// both focus loss and focus gain so movement while Alt-Tabbed never leaks back into the game.
 pub fn set_focused(focused: bool) {
-    let was = RAW_FOCUSED.swap(focused, Ordering::Relaxed);
-    if was && !focused {
-        RAW_DELTA.clear();
+    let was = RAW_FOCUSED.swap(focused, Ordering::AcqRel);
+    if was != focused {
+        clear_pending();
     }
 }
 
@@ -249,7 +325,7 @@ pub fn start_raw_input_thread() {
 /// dedicated thread (fallback, or if a host re-registered raw mouse input on the game window).
 /// Processes the event immediately and asks the dedicated thread to reclaim raw input (rate-limited).
 pub fn on_main_window_raw_input(lparam: isize) {
-    if host::darner::held_out() {
+    if !RAW_FOCUSED.load(Ordering::Relaxed) || host::darner::held_out() {
         return;
     }
     on_raw_input(lparam);
@@ -448,6 +524,12 @@ pub static NATIVE_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::Ato
 pub static NATIVE_INVERT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Vertical turn speed relative to horizontal (f32 bits; `[mouse] vertical_sensitivity`).
 pub static NATIVE_Y_FACTOR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// Whether `[mouse] zoom_scale` scales native look by RAGE's camera zoom factor.
+pub static NATIVE_ZOOM_SCALE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// `[mouse] scope_sensitivity` (f32 bits): extra multiplier applied on optical scopes / binoculars.
+pub static NATIVE_SCOPE_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// Tracks rising edges of `NATIVE_ON` so the first frame back from pause/F1/wheel wipes stale counts.
+static WAS_NATIVE_ON: AtomicBool = AtomicBool::new(false);
 /// `[mouse] no_coast`: after each look update, the look block's stick-ramp node (`block + 0x340`,
 /// its accumulators `+0x84 / +0x88 / +0x8C`, from Night6767's notes) is zeroed, so a stick-shaped
 /// look input can't keep turning after the input stops. The mouse itself is added after that ramp,
@@ -566,18 +648,19 @@ unsafe extern "system" fn look_pull(block: usize, flag: usize) -> u64 {
         (told.looked)(block, engine_ms);
     }
     // Off (menus, the weapon wheel's pointer): the mod's step has the mouse.
-    if !NATIVE_ON.load(Ordering::Relaxed) {
+    if !NATIVE_ON.load(Ordering::Acquire) {
+        WAS_NATIVE_ON.store(false, Ordering::Release);
         if let Some(told) = told {
             (told.dropped)();
         }
         return r;
     }
+    let rising = !WAS_NATIVE_ON.swap(true, Ordering::AcqRel);
     let scale = f32::from_bits(NATIVE_SCALE.load(Ordering::Relaxed));
+    let zoom_scale = NATIVE_ZOOM_SCALE.load(Ordering::Relaxed);
+    let scope_scale = f32::from_bits(NATIVE_SCOPE_SCALE.load(Ordering::Relaxed));
     let b = block as *mut u8;
-    let zoom = |o: usize| {
-        let z = b.add(o).cast::<f32>().read_unaligned();
-        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-    };
+    let zoom = |o: usize| effective_zoom(b.add(o).cast::<f32>().read_unaligned(), zoom_scale, scope_scale);
     let ydir = if NATIVE_INVERT.load(Ordering::Relaxed) { 1.0 } else { -1.0 };
     // Radians a count: right, and up for a mouse moved down.
     let (right, up) = (scale * zoom(0x30), ydir * scale * zoom(0x34) * f32::from_bits(NATIVE_Y_FACTOR.load(Ordering::Relaxed)));
@@ -586,13 +669,13 @@ unsafe extern "system" fn look_pull(block: usize, flag: usize) -> u64 {
     let last_block = LATCH_BLOCK.load(Ordering::Relaxed);
     let last_ms = LATCH_ENGINE_MS.load(Ordering::Relaxed);
     let dt = now.saturating_sub(last_us);
-    let (dx, dy) = if share_latched(last_block, block, dt, last_ms, engine_ms) {
+    let (dx, dy) = if !rising && share_latched(last_block, block, dt, last_ms, engine_ms) {
         LATCH_DELTA.peek()
     } else {
-        // Counts gathered while no camera asked (a pause, a cutscene) are dropped, not turned
-        // into a jump.
+        // Counts gathered while no camera asked (a pause, F1, weapon wheel, or cutscene) are
+        // dropped on the rising edge or after a stall, never turned into a frame-1 camera snap.
         let (dx, dy) = take();
-        let late = dt > 250_000;
+        let late = rising || dt > 250_000;
         if let Some(told) = told {
             if late { (told.dropped)() } else { (told.taken)([right, up]) }
         }
@@ -772,5 +855,40 @@ mod tests {
         assert!(share_latched(0x1000, 0x2000, 12_000, 1000, 1000));
         assert!(!share_latched(0x1000, 0x2000, 50_000, 1000, 1000));
         assert!(!share_latched(0x1000, 0x2000, 12_000, 1000, 1016));
+    }
+
+    #[test]
+    fn ads_blend_smoothsteps_over_100ms_without_1frame_snap() {
+        let mut blend = AdsBlend::new();
+        // Frame 0 on ADS press starts at hipfire (1.0) rather than jumping immediately to 0.7.
+        assert!((blend.step(true, 1000, 0.7) - 1.0).abs() < 1e-5);
+        // Halfway (50 ms): smoothstep(0.5) = 0.5 -> 0.85.
+        assert!((blend.step(true, 1050, 0.7) - 0.85).abs() < 1e-4);
+        // Complete (100 ms): reaches exact 0.7.
+        assert!((blend.step(true, 1100, 0.7) - 0.7).abs() < 1e-5);
+        // Release blends smoothly back to 1.0.
+        let mid_out = blend.step(false, 1150, 0.7);
+        assert!((mid_out - 0.85).abs() < 1e-4);
+        assert!((blend.step(false, 1200, 0.7) - 1.0).abs() < 1e-5);
+        // Reset cleanly snaps progress back to hipfire (1.0).
+        let _ = blend.step(true, 1300, 0.7);
+        blend.reset();
+        assert!((blend.step(false, 1310, 0.7) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn effective_zoom_honors_zoom_scale_and_blends_scope_sensitivity() {
+        // Normal hipfire / OTS ADS (zoom >= 0.65): scope_sensitivity does not distort OTS ADS.
+        assert!((effective_zoom(1.0, true, 0.5) - 1.0).abs() < 1e-5);
+        assert!((effective_zoom(0.75, true, 0.5) - 0.75).abs() < 1e-5);
+        // zoom_scale = false bypasses RAGE's FOV zoom reduction completely on OTS ADS.
+        assert!((effective_zoom(0.75, false, 0.5) - 1.0).abs() < 1e-5);
+        // High-mag sniper scope (zoom <= 0.40): full scope_sensitivity applies cleanly.
+        assert!((effective_zoom(0.25, true, 0.6) - 0.15).abs() < 1e-5);
+        assert!((effective_zoom(0.25, false, 0.6) - 0.6).abs() < 1e-5);
+        // Mid-zoom (0.525): smoothstep weight = 0.5 -> scope factor = 0.8 for scope_sensitivity=0.6.
+        assert!((effective_zoom(0.525, false, 0.6) - 0.8).abs() < 1e-4);
+        // Invalid zoom falls back safely to 1.0.
+        assert!((effective_zoom(f32::NAN, true, 0.6) - 1.0).abs() < 1e-5);
     }
 }

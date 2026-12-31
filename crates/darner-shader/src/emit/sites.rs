@@ -579,6 +579,8 @@ const MARK: u32 = 0x5254_4851;
 pub(crate) const PROCEED: u8 = 0;
 pub(crate) const CANDIDATE_FIELDS: u8 = 1;
 pub(crate) const COMMITTED_FIELDS: u8 = CANDIDATE_FIELDS + FIELD_REGS;
+/// Candidate iteration counter carried through a site's synthetic `Proceed` loop (`SPARES` = 16).
+pub(crate) const PROCEED_COUNT: u8 = COMMITTED_FIELDS + FIELD_REGS;
 
 /// A synthetic instruction ([`Kind`]) of site `site` (ordinal), with the first of its spare
 /// registers ([`Synthetic::spares`]) and the first of the committed field registers it
@@ -627,6 +629,11 @@ impl Synthetic {
         Reg::V(self.spare + PROCEED)
     }
 
+    /// Candidate iteration count carried through the synthetic `Proceed` loop.
+    pub(crate) fn proceed_count(self) -> Reg {
+        Reg::V(self.spare + PROCEED_COUNT)
+    }
+
     /// The candidate's field registers.
     pub(crate) fn candidate_fields(self) -> Vec<Reg> {
         (0..FIELD_REGS).map(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k)).collect()
@@ -661,8 +668,9 @@ impl Synthetic {
             Kind::Query => (self.operand_reads(lanes).into_iter().chain(outputs.clone()).collect(), outputs),
             // (at the program's start, in every lane: nothing to keep)
             Kind::Init => (Vec::new(), spares),
-            Kind::Trace | Kind::Commit => (self.operand_reads(lanes), Vec::new()),
-            Kind::Proceed => (reads_and(&[self.proceed()]), vec![self.proceed()]),
+            Kind::Trace => (self.operand_reads(lanes), vec![self.proceed_count()]),
+            Kind::Commit => (self.operand_reads(lanes), Vec::new()),
+            Kind::Proceed => (reads_and(&[self.proceed()]), vec![self.proceed(), self.proceed_count()]),
             Kind::Candidate => (reads_and(&candidates), candidates),
             Kind::Committed => (reads_and(&committed), committed),
         };
@@ -678,7 +686,8 @@ impl Synthetic {
             Kind::Query => dedup(site.inputs().into_iter().chain(exec).collect()),
             Kind::Init => Vec::new(),
             Kind::Trace => dedup(site.ray_inputs().into_iter().chain(exec).collect()),
-            Kind::Proceed | Kind::Candidate => exec.collect(),
+            Kind::Proceed => exec.chain([self.proceed_count()]).collect(),
+            Kind::Candidate => exec.collect(),
             Kind::Commit => {
                 let decision = site.body.as_ref().map(|b| Reg::V(b.decision));
                 dedup(decision.into_iter().chain(exec).collect())

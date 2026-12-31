@@ -41,7 +41,7 @@ pub mod resolve;
 mod stacks;
 mod threads;
 mod thunks;
-mod tls;
+pub mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;

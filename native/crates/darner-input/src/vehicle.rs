@@ -387,39 +387,57 @@ pub(crate) fn in_world() -> bool {
     base != 0 && in_play(base)
 }
 
+/// Reads the local player's seat directly from the mapped build 1.0.2.1 image.
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 title image.
+unsafe fn seat_with_meta(base: usize) -> (Seat, Option<u32>, bool) {
+    if base == 0 || !in_play(base) {
+        return (Seat::None, None, false);
+    }
+    // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return (Seat::None, None, false);
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        match vehicle_ped_is_in(base, player, handle) {
+            None => (Seat::None, None, false),
+            Some(veh) if is_driver_of(base, veh, player) => {
+                let vt = vehicle_model_type(veh);
+                // Wheelchairs keep the player in seat 0 while using on-foot
+                // LT/RT aim & shoot controls (matching `0x144efb330`); report
+                // `Passenger` so driving remaps stay off and auto-center holds.
+                if is_wheelchair_veh(base, veh) {
+                    (Seat::Passenger, vt, true)
+                } else {
+                    (classify_driver_seat(vt), vt, false)
+                }
+            }
+            Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
+        }
+    }
+}
+
+/// Where the local player sits, read directly from the mapped build 1.0.2.1
+/// title image at `base` (works regardless of whether TrueKeys, Darner
+/// controls, or a controller is active).
+///
+/// # Safety
+/// `base` is either `0` or the mapped build 1.0.2.1 title image.
+pub unsafe fn seat_in_image(base: usize) -> Seat {
+    // SAFETY: forwarded from caller.
+    unsafe { seat_with_meta(base).0 }
+}
+
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
-    let (seat, veh_type, wheelchair) = if base == 0 || !in_play(base) {
-        (Seat::None, None, false)
-    } else {
-        // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                (Seat::None, None, false)
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => (Seat::None, None, false),
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        let vt = vehicle_model_type(veh);
-                        // Wheelchairs keep the player in seat 0 while using on-foot
-                        // LT/RT aim & shoot controls (matching `0x144efb330`); report
-                        // `Passenger` so driving remaps stay off and auto-center holds.
-                        if is_wheelchair_veh(base, veh) {
-                            (Seat::Passenger, vt, true)
-                        } else {
-                            (classify_driver_seat(vt), vt, false)
-                        }
-                    }
-                    Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
-                }
-            }
-        }
-    };
+    // SAFETY: `BASE` is set only for the verified build 1.0.2.1 image.
+    let (seat, veh_type, wheelchair) = unsafe { seat_with_meta(base) };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
@@ -999,5 +1017,11 @@ mod tests {
             pools[VEH_COMP_TAGS * 2 + 1] = VEH_TAGS_BITSET_OFF + 4;
             assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
         }
+    }
+
+    #[test]
+    fn seat_in_image_handles_null_base_without_vehicle_hook() {
+        // SAFETY: `seat_in_image` explicitly accepts `0` and returns `Seat::None`.
+        assert_eq!(unsafe { seat_in_image(0) }, Seat::None);
     }
 }

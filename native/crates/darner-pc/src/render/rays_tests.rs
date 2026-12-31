@@ -55,7 +55,7 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, update_scratch: 0 };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
@@ -70,30 +70,48 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
-    // (Not before the card is through with the frames that name it.)
+    // (Not before the card is through with lists of instances that may name it: those of this frame, two frames behind.)
     r.given_back(b, "");
-    for _ in 1..super::super::field::FRAMES {
+    for _ in 1..FADES {
         r.frame();
         assert_eq!(place(b), UNKEPT, "a list of instances on its way still finds it");
     }
     r.frame();
     assert_eq!(place(b), NOWHERE);
-    // Pieces of the engine's stretch are dealt out again when it likes. One built at the same place meanwhile stays; one that lies over another
-    // ends it at once.
+    // Its memory goes as if it had been given back only now: what was built with it since is known to be older than what went.
+    (1..super::super::field::FRAMES).for_each(|_| r.frame());
+    let other = r.take(4096).unwrap();
+    assert_ne!(other, b);
+    r.given_back(other, "");
+    r.frame();
+    assert_eq!(r.take(4096).unwrap(), b);
+    // A piece of the engine's stretch may be dealt out again at once. That ends what lay there, and so does the end of the stretch.
     let stretch = r.take_stretch(1 << 20).unwrap();
-    assert!(r.piece(stretch, 1024));
-    r.built(stretch, is, 0, false);
-    r.given_back(stretch, "");
-    assert!(r.piece(stretch, 1024));
-    assert_eq!(place(stretch), UNKEPT);
-    r.built(stretch, is, 0, false);
-    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
-    assert_eq!(place(stretch), UNKEPT, "the new one's");
-    r.piece(stretch + 1024, 1024);
-    r.built(stretch + 1024, is, 0, false);
-    r.given_back(stretch + 1024, "");
-    assert!(r.piece(stretch + 1536, 1024));
-    assert_eq!((place(stretch), place(stretch + 1024)), (UNKEPT, NOWHERE));
+    for (from, long) in [(stretch, 1024), (stretch + 512, 1024)] {
+        assert!(r.piece(stretch, 1024));
+        r.built(stretch, is, 0, false);
+        assert_eq!(place(stretch), UNKEPT);
+        r.given_back(stretch, "");
+        assert_eq!(place(stretch), UNKEPT);
+        assert!(r.piece(from, long));
+        assert_eq!(place(stretch), NOWHERE);
+        r.given_back(from, "");
+    }
+    assert!(r.piece(stretch + 4096, 1024));
+    r.built(stretch + 4096, is, 0, false);
+    assert_eq!(place(stretch + 4096), UNKEPT);
+    r.given_back(stretch + 4096, "");
+    assert_eq!(place(stretch + 4096), UNKEPT);
+    assert!(r.given_back(stretch, ""), "all of it");
+    assert_eq!(place(stretch + 4096), NOWHERE);
+    // One that is given back before the GPU list with its build ran: a late GPU write is cleared when `settle()` runs after FADES.
+    let c = r.take(4096).unwrap();
+    assert!(r.built_gpu(c, is, 0, false).1.is_some());
+    r.given_back(c, "");
+    // SAFETY: simulate the GPU WriteBufferImmediate landing after `given_back`.
+    unsafe { ((r.places.cpu + ((c - r.structures.va) / ALIGN * 4) as usize) as *mut u32).write_volatile(UNKEPT) };
+    (0..FADES + super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(place(c), NOWHERE);
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
 }
 

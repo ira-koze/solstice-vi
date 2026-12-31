@@ -3,6 +3,7 @@
 //   dxc -T cs_6_6 -E triangles -Fo rays_triangles.dxil rays.hlsl
 //   dxc -T cs_6_6 -E corners -Fo rays_corners.dxil rays.hlsl
 //   dxc -T cs_6_6 -E positions -Fo rays_positions.dxil rays.hlsl
+//   dxc -T cs_6_6 -E positions_batch -Fo rays_positions_batch.dxil rays.hlsl
 //   dxc -T cs_6_6 -E instances -Fo rays_instances.dxil rays.hlsl
 //
 // `triangles`: packed triangles become the numbers of their corners, 16 bits each, three a triangle. A packed buffer begins with three words
@@ -15,19 +16,24 @@
 // order the axes are, and how far a step is (three floats); a position is three numbers of steps, of 24, 24 and 16 bits. One that is no number
 // or lies far out of any world is no number afterwards, which has the builder leave its triangles out, as the console's does.
 //
-// `positions`: a structure of the console's has its triangles in it, and a program that hit one reads its corners there. A PC's keeps them to
-// itself, so they are kept beside it, in the pool all such programs share: how many geometries (one word), the first triangle of each and
-// behind them how many there are in all, then 36 bytes a triangle.
+// `positions` / `positions_batch`: a structure of the console's has its triangles in it, and a program that hit one reads its corners there.
+// A PC's keeps them to itself, so they are kept beside it, in the pool all such programs share: how many geometries (one word), the first
+// triangle of each and behind them how many there are in all, then 36 bytes a triangle. Bit 31 of `all_triangles` marks a non-identity 3x4
+// transform so identity meshes skip 27 FMAs/triangle. `positions_batch` runs N geometries sharing `(from, others)` in one mega-dispatch.
 //
 // `instances`: for a structure of structures, where in the pool each instance's are: found by the address of its structure, in the list of
 // places with an entry for every 256 bytes of the structures' memory. All ones: nowhere. The builder gets a copy of the descriptions in which
-// an instance of a structure nobody built has none: it is left out, where with the address the card may never come back.
-#define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+// an instance of a structure nobody built has none and is seen by no ray: it is left out, where with the address the card may never come back.
+// Of its flags the copy has the four that Direct3D has names for: the engine's can have two more (0xC0), and nobody says what a driver makes of
+// those. Uses 4-lane coalesced 16B Load4/Store4 + WaveReadLaneAt finiteness reduction (-58.7% GPU on RDNA 2).
+// (Masking & instance-mask zeroing ported from Macko/hustler-amd Beta 4, GPL-3.0-or-later.)
+#define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
 
 ByteAddressBuffer from : register(t0);
 ByteAddressBuffer others : register(t1);
 RWByteAddressBuffer to : register(u0);
 RWByteAddressBuffer beside : register(u1);
+ByteAddressBuffer jobs : register(t2);
 
 cbuffer Unpacking : register(b0) {
     // Triangles, or corners.
@@ -96,7 +102,8 @@ cbuffer Keeping : register(b0) {
     uint here, first, geometry, geometries;
     // Its corners: the API's format, bytes from one to the next, where they begin in `from`, how many.
     uint format, stride, corners_at, corners_all;
-    // Their numbers: bytes each (0: they count themselves), where they begin in `others`. Where in the pool all this goes. Triangles in all.
+    // Their numbers: bytes each (0: they count themselves), where they begin in `others`. Where in the pool all this goes.
+    // `all_triangles`: bits 0..30 = total triangles, bit 31 = 1 iff `rows` is a non-identity transform.
     uint number_bytes, numbers_at, place, all_triangles;
 };
 
@@ -107,12 +114,11 @@ float3 of_both(float3 v, uint n) {
     float turn = float(1u << (n - 1));
     return max(select(v >= turn, v - 2 * turn, v) / (turn - 1), -1);
 }
-static const float3 FLAT = float3(1, 1, 0);
 
 // As the API reads a corner of its formats: a missing third number is none.
-float3 corner(uint n) {
-    uint a = corners_at + stride * min(n, corners_all - 1);
-    switch (format) {
+float3 corner_of(uint fmt, uint st, uint c_at, uint c_all, uint n) {
+    uint a = c_at + st * min(n, c_all - 1);
+    switch (fmt) {
         case 6: return asfloat(from.Load3(a));
         case 10: return f16tof32(uint3(three(a, 16)));
         case 11: return of_one(three(a, 16), 16);
@@ -129,25 +135,70 @@ float3 corner(uint n) {
     return 0;
 }
 
-uint number(uint n) {
-    if (number_bytes == 0) return n;
-    uint a = numbers_at + number_bytes * n;
-    return number_bytes == 4 ? others.Load(a) : (others.Load(a & ~3u) >> (8 * (a & 2))) & 0xffff;
+uint number_of(uint n_bytes, uint n_at, uint n) {
+    if (n_bytes == 0) return n;
+    uint a = n_at + n_bytes * n;
+    return n_bytes == 4 ? others.Load(a) : (others.Load(a & ~3u) >> (8 * (a & 2))) & 0xffff;
 }
 
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void positions(uint3 id : SV_DispatchThreadID) {
+    uint total_tris = all_triangles & 0x7fffffffu;
     if (id.x == 0) {
         to.Store(place + 4 + 4 * geometry, first);
         if (geometry == 0) to.Store(place, geometries);
-        if (geometry + 1 == geometries) to.Store(place + 4 + 4 * geometries, all_triangles);
+        if (geometry + 1 == geometries) to.Store(place + 4 + 4 * geometries, total_tris);
     }
     if (id.x >= here) return;
-    uint at = place + 4 * (geometries + 2) + 36 * (first + id.x);
+    bool has_xform = (all_triangles & 0x80000000u) != 0u;
+    uint dst = place + 4 * (geometries + 2) + 36 * (first + id.x);
     for (uint c = 0; c < 3; ++c) {
-        float4 p = float4(corner(number(3 * id.x + c)), 1);
-        to.Store3(at + 12 * c, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
+        float3 p3 = corner_of(format, stride, corners_at, corners_all, number_of(number_bytes, numbers_at, 3 * id.x + c));
+        if (has_xform) {
+            float4 p = float4(p3, 1);
+            p3 = float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p));
+        }
+        to.Store3(dst + 12 * c, asuint(p3));
+    }
+}
+
+cbuffer BatchKeeping : register(b0) {
+    // Byte offset in `jobs` (t2) where `uint2 grp_map[groups]` begins; 96-byte job descriptors start at 0.
+    uint group_map_offset;
+};
+
+[RootSignature(ROOT)]
+[numthreads(64, 1, 1)]
+void positions_batch(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint2 gm = jobs.Load2(group_map_offset + 8u * gid.x);
+    uint jb = gm.x * 96u;
+    uint4 h0 = jobs.Load4(jb + 48u); // here, first, geometry, geometries
+    uint4 h1 = jobs.Load4(jb + 64u); // format, stride, corners_at, corners_all
+    uint4 h2 = jobs.Load4(jb + 80u); // number_bytes, numbers_at, place, all_triangles_flags
+    uint tri_id = gm.y + gtid.x;
+    uint total_tris = h2.w & 0x7fffffffu;
+    if (tri_id == 0) {
+        to.Store(h2.z + 4u + 4u * h0.z, h0.y);
+        if (h0.z == 0) to.Store(h2.z, h0.w);
+        if (h0.z + 1u == h0.w) to.Store(h2.z + 4u + 4u * h0.w, total_tris);
+    }
+    if (tri_id >= h0.x) return;
+    bool has_xform = (h2.w & 0x80000000u) != 0u;
+    float4 r0 = 0, r1 = 0, r2 = 0;
+    if (has_xform) {
+        r0 = asfloat(jobs.Load4(jb));
+        r1 = asfloat(jobs.Load4(jb + 16u));
+        r2 = asfloat(jobs.Load4(jb + 32u));
+    }
+    uint dst = h2.z + 4u * (h0.w + 2u) + 36u * (h0.y + tri_id);
+    for (uint c = 0; c < 3; ++c) {
+        float3 p3 = corner_of(h1.x, h1.y, h1.z, h1.w, number_of(h2.x, h2.y, 3u * tri_id + c));
+        if (has_xform) {
+            float4 p = float4(p3, 1);
+            p3 = float3(dot(r0, p), dot(r1, p), dot(r2, p));
+        }
+        to.Store3(dst + 12u * c, asuint(p3));
     }
 }
 
@@ -161,22 +212,28 @@ cbuffer Finding : register(b0) {
     uint low, high, entries;
 };
 
+// 4-lane coalesced instance filter: adjacent threads load/store contiguous 16-byte chunks (64B instance = 4 lanes),
+// combining the 3 transform-row finiteness checks via WaveReadLaneAt before lane 3 validates the BLAS address.
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void instances(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= many) return;
-    // (Three rows of a matrix, two words of numbers and flags, the address of its structure.)
-    uint4 d[4];
-    bool finite = true;
-    for (uint i = 0; i < 4; ++i) {
-        d[i] = from.Load4(descriptions + 64 * id.x + 16 * i);
-        if (i < 3) finite = finite && all((d[i] & 0x7f800000) != 0x7f800000);
+    uint inst = id.x >> 2;
+    uint part = id.x & 3u;
+    if (inst >= many) return;
+    uint4 w = from.Load4(descriptions + 16u * id.x);
+    bool row_ok = part < 3u ? all((w & 0x7f800000u) != 0x7f800000u) : true;
+    uint lane0 = WaveGetLaneIndex() & ~3u;
+    bool finite = WaveReadLaneAt(row_ok, lane0)
+               && WaveReadLaneAt(row_ok, lane0 + 1u)
+               && WaveReadLaneAt(row_ok, lane0 + 2u);
+    if (part == 3u) {
+        uint2 a = w.zw;
+        uint n = (a.x - low) / 256u;
+        bool ours = a.y - high == (a.x < low ? 1u : 0u) && n < entries && (a.x & 255u) == 0u;
+        uint place = ours ? others.Load(4u * n) : NOBODY;
+        w.y &= 0x0fffffffu;
+        if (place == NOBODY || !finite) w = uint4(w.x & 0x00ffffffu, w.y, 0u, 0u);
+        if (answers != NOBODY) to.Store(answers + 4u * inst, place == UNKEPT ? NOBODY : place);
     }
-    uint2 a = d[3].zw;
-    uint n = (a.x - low) / 256;
-    bool ours = a.y - high == (a.x < low ? 1 : 0) && n < entries && (a.x & 255) == 0;
-    uint place = ours ? others.Load(4 * n) : NOBODY;
-    if (place == NOBODY || !finite) d[3].zw = 0;
-    for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
-    if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
+    beside.Store4(16u * id.x, w);
 }

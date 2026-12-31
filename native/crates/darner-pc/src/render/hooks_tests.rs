@@ -70,8 +70,8 @@ fn undone(entry: &[u8], place: usize) -> Vec<u8> {
             }
             // mov r9, rcx: nobody misses it. (Its fourth argument is none.) test r8, r8.
             [0x49, 0x89, 0xC9, ..] | [0x4D, 0x85, 0xC0, ..] => i += 3,
-            // test dl, dl
-            [0x84, 0xD2, ..] => i += 2,
+            // test dl, dl; mov eax, edx.
+            [0x84, 0xD2, ..] | [0x89, 0xD0, ..] => i += 2,
             // lea rax, [r8 + 56]
             [0x49, 0x8D, 0x40, 0x38, ..] => i += 4,
             // mov r8, rcx; mov rcx, [rcx + 16]
@@ -164,6 +164,7 @@ const ARENA_SET: usize = 0x247_AC20;
 /// The engine's variables with the three parts of the block of the frames' data; their lengths are five words on.
 const FRAMES: usize = 0x75D_F140;
 const CREATE: usize = 0x6_DC20;
+const LOCK: usize = 0x512_1690;
 const UNLOCK: usize = 0x4E8_ABE0;
 const RELEASE: usize = 0x4FA_FDB0;
 const QUERY_END: usize = 0x248_2AE0;
@@ -194,8 +195,14 @@ const INSISTS_CODE: &[u8] =
 const MEMORY: usize = 0x247_4690;
 /// The size the second part of the frames' data is to have; what lays the block out, and what shares it out.
 const FRAMES_WANTED: usize = 0xA94_3918;
+/// Where the engine reads the turns of its frame heaps, and a constant of its with three for each.
+const TURNS_READ: usize = 0xCC_81FD;
+const TURNS_READ_CODE: &[u8] = &[0xC5, 0xF8, 0x28, 0x0D, 0x5B, 0x92, 0x49, 0x05];
+const MORE_TURNS: usize = 0x651_E170;
 const FRAMES_LAID_OUT: usize = 0x5C5_FF00;
 const FRAMES_SHARED_OUT: usize = 0xCC_8170;
+/// Room in one of the frame heaps.
+const HEAP_ROOM: usize = 0x4E3_19C0;
 /// Room for a material's constants, and the variables of their pool. A page of the frames' memory.
 const MATERIAL_ROOM: usize = 0xF_9F00;
 const MATERIALS: usize = 0x760_E158;
@@ -231,6 +238,14 @@ extern "system" fn call_back(ctx: usize, _: u64, texture: usize) {
     put(b + block::GROUP_COUNT, 1u32);
     at_place!(FLUSH, fn(usize))(b);
     at_place!(DRAW, fn(usize, u32, u32, u32))(ctx, 3, 1, 0);
+}
+
+#[test]
+fn what_never_comes_true_is_waited_for_no_longer_than_that() {
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    let (is, time) = hooks::comes_true(&AtomicBool::new(false), Duration::from_millis(20));
+    assert!(!is && time >= Duration::from_millis(20));
+    assert!(hooks::comes_true(&AtomicBool::new(true), Duration::ZERO).0);
 }
 
 #[test]
@@ -270,12 +285,12 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
 
     // With one function that is another than it should be nothing is put in.
     let functions = hooks::places();
-    assert_eq!(functions.len(), 84);
+    assert_eq!(functions.len(), 86);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
-    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
+    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (TURNS_READ, TURNS_READ_CODE, false), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, on256::places().into_iter().map(|(place, was)| (place, was, false)).collect()].concat();
-    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL]);
+    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MORE_TURNS]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
     let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());
@@ -405,14 +420,51 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     // The frames' data is laid out larger than the engine's settings say, and what is more goes to the materials' constants.
     let shares = d.m.of([1u32, 2, 3, 4, 5, 6, 7, 18 << 10, 9]);
     let share = at_place!(FRAMES_SHARED_OUT, fn(usize, u64, i32) -> u64);
+    // Who wants room in a frame heap that has no size yet waits until they are shared out. In one that has a size there is room at once.
+    let room = at_place!(HEAP_ROOM, fn(u64, u64, u64) -> u64);
+    put(base + FRAME_HEAPS + 8, 0x7700_0000_0000u64);
+    put(base + FRAME_HEAPS + 16, 0u64);
+    assert_eq!((room(0x7fc, 4, 1), calls().len()), (0x101, 1));
+    let from = std::time::Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert_eq!(share(shares, 5, 6), 0x101);
+        });
+        assert_eq!(room(0x7fc, 4, 2), 0x101);
+    });
+    assert!(from.elapsed() >= std::time::Duration::from_millis(40));
+    let was = calls();
+    assert_eq!(was.iter().map(|c| (c.0, c.1[..3].to_vec())).collect::<Vec<_>>(), [(FRAMES_SHARED_OUT, vec![shares as u64, 5, 6]), (HEAP_ROOM, vec![0x7fc, 4, 2])]);
+    // (From then on nobody waits, whatever the word says.)
+    assert_eq!((room(8, 4, 2), calls().len()), (0x101, 1));
     assert_eq!(share(shares, 5, 6), 0x101);
     // SAFETY: the test's own numbers.
     assert_eq!(unsafe { get::<[u32; 9]>(shares) }, [1, 2, 3, 4, 5, 6, 7, 18 << 10, 9], "nothing was made larger yet");
+    // (And one of its heaps gets a third turn when `DARNER_RUNS_ON` is enabled, where the engine reads how many there are.)
+    put(base + FRAMES_WANTED - 8, [128u32 << 10, 216u32]);
     put(base + FRAMES_WANTED, [47u64 << 20, 100 << 20]);
+    put(base + MORE_TURNS, [1u32, 3, 3, 3]);
     assert_eq!(at_place!(FRAMES_LAID_OUT, fn() -> u64)(), 0x101);
     assert_eq!(share(shares, 5, 6), 0x101);
+    let expected_second = if super::super::overlap::runs_on() { 118 << 20 } else { 100 << 20 };
     // SAFETY: as above; the page of the variables.
-    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([93 << 20, 100 << 20], [1, 2, 3, 4, 5, 6, 7, 64 << 10, 9]));
+    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([93 << 20, expected_second], [1, 2, 3, 4, 5, 6, 7, 64 << 10, 9]));
+    let expected_page = crate::render::engine::wanted_page_size_bytes(
+        crate::render::card::get().map_or_else(crate::render::card::memory_of_the_first, |c| c.memory),
+        std::env::var("DARNER_PAGE_SIZE_KIB").ok().as_deref(),
+    )
+    .unwrap_or(128 << 10);
+    // SAFETY: same mapped page right before `FRAMES_WANTED`.
+    assert_eq!(unsafe { get::<[u32; 2]>(base + FRAMES_WANTED - 8) }, [expected_page, 216]);
+    // SAFETY: the code that was put there.
+    let turns = unsafe { get::<[u8; 8]>(base + TURNS_READ) };
+    let from = TURNS_READ as i64 + 8 + i64::from(i32::from_le_bytes(turns[4..].try_into().unwrap()));
+    if super::super::overlap::runs_on() {
+        assert_eq!((&turns[..4], from), (&TURNS_READ_CODE[..4], MORE_TURNS as i64));
+    } else {
+        assert_eq!(&turns[..], TURNS_READ_CODE);
+    }
     let was = calls();
     assert_eq!(was.iter().map(|c| c.0).collect::<Vec<_>>(), [FRAMES_SHARED_OUT, FRAMES_LAID_OUT, FRAMES_SHARED_OUT]);
     assert_eq!(was[2].1[..3], [shares as u64, 5, 6]);
@@ -488,6 +540,16 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     put(lock + 0x3c, 2u8);
     assert_eq!(at_place!(UNLOCK, fn(usize) -> u64)(lock), 0x101);
     assert_eq!((calls()[0].0, on_card(&d)), (UNLOCK, 32));
+    // Mode-5 ring-append lock redirects directly to contiguous ReBAR WC VRAM (`O_LOCK` + `_mm_sfence()` on `O_UNLOCK`).
+    put(lock, AT);
+    put(lock + 0x3c, 5u8);
+    assert_eq!(at_place!(LOCK, fn(usize) -> u8)(lock), 1);
+    let direct_ptr = unsafe { get::<usize>(lock) };
+    assert_eq!(calls()[0].0, LOCK);
+    assert_ne!(direct_ptr, AT, "mode-5 lock should redirect to ReBAR WC pointer");
+    put(direct_ptr, 33u32);
+    assert_eq!(at_place!(UNLOCK, fn(usize) -> u64)(lock), 0x101);
+    assert_eq!((calls()[0].0, unsafe { get::<usize>(lock) }, on_card(&d), unsafe { get::<u32>(AT) }), (UNLOCK, AT, 33, 32));
     plain(RELEASE, buffer, 0);
     // A buffer of constants the engine takes memory for: ours takes it, on 256 bytes, and the bytes are in it before the engine's function.
     let made = |bind: u16, init: usize| {

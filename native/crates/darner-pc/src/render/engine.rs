@@ -302,6 +302,9 @@ pub(crate) mod rva {
     /// first one on, and copies the other two for its heaps later, at the end of +0x19f4df0.
     pub(super) const FRAMES: usize = 0x75D_F140;
     pub(super) const FRAMES_BYTES: usize = 0x75D_F168;
+    /// How large each page of the frames' arena is, and how many pages there are (`u32` pair right before [`Self::FRAMES_WANTED`], read by `+0x5c5ff00`).
+    pub(super) const FRAMES_PAGE_SIZE: usize = 0xA94_3910;
+    pub(super) const FRAMES_PAGE_COUNT: usize = 0xA94_3914;
     /// How large the engine is to make the second and the third of them, which it reads as it lays the block out.
     pub(super) const FRAMES_WANTED: usize = 0xA94_3918;
     /// The frame heaps in the second and third part, six words (the first is none): bytes left << 32 | bytes in use.
@@ -323,9 +326,70 @@ pub(crate) mod rva {
     pub(super) const QUERY_ENDS: usize = 0x55A_CD50;
     pub(super) const QUERY_ENDED: usize = 0x4F3_DB50;
     pub(super) const TIME_ENDED: usize = 0x1F7_7E50;
+    /// Where the engine is back from waiting until the card is done with the frame before the last (`+0x2474740` keeps where the last two end, and
+    /// counts the frames).
+    pub(in crate::render) const FRAMES_BEHIND: usize = 0x247_47AF;
+    /// Where the engine reads how many turns each of its first four frame heaps has (one, two, three, three), as it lays them out; and another
+    /// constant of its, with a third for the second one.
+    pub(super) const TURNS_READ: usize = 0xCC_81FD;
+    pub(super) const TURNS: usize = 0x616_1460;
+    pub(super) const MORE_TURNS: usize = 0x651_E170;
     /// The address of the word the graphics queue waits for at the beginning of a frame, and the count the processor writes into it.
     pub(in crate::render) const COUNTED: usize = 0x75E_75D0;
     pub(in crate::render) const COUNT: usize = 0x689_1A00;
+}
+
+/// Default frames'-arena page size for `DARNER_PAGE_SIZE_KIB`:
+/// - `256 KiB` (`2x` stock `128 KiB`, `216 * 256 KiB = 54 MiB`, `+27 MiB`, matching retail `0x5c5ff50`'s own `0x40000` default).
+///
+/// Wave 31: shrunk from `512 KiB` (`108 MiB`, `+81 MiB`) back to `256 KiB` (`54 MiB`) after telemetry proved
+/// `~88 pages/frame` is identical at 256 KiB vs 512 KiB, saving `54 MiB` of pinned VRAM + `54 MiB` of `Second` space
+/// while still eliminating dense-city `0x4a19` cyclic page-pool deadlocks.
+/// `DARNER_PAGE_SIZE_KIB=0` keeps stock `128 KiB`; explicit values clamp to `128..=1024 KiB` (64 KiB aligned).
+pub(crate) fn wanted_page_size_bytes(_vram_bytes: u64, env: Option<&str>) -> Option<u32> {
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("stock") {
+            return None;
+        }
+        if let Ok(kib) = raw.parse::<u32>() {
+            let aligned_kib = kib.clamp(128, 1024).next_multiple_of(64);
+            return Some(aligned_kib << 10);
+        }
+    }
+    Some(256 << 10)
+}
+
+/// Enlarges the engine's transient frames'-arena page size (`[base + FRAMES_PAGE_SIZE]`) before `0x5c5ff00`
+/// lays out the `216`-page block. Returns `Ok(Some((was_bytes, now_bytes, page_count)))` when enlarged,
+/// or `Ok(None)` when the page count is unpopulated or already `>= target_bytes`.
+///
+/// # Safety
+/// The image is the build [`crate::title::BUILD`], mapped at `base` for good, and the block is not laid out yet.
+pub(crate) unsafe fn larger_pages(base: usize, target_bytes: u32) -> Result<Option<(u32, u32, u32)>, String> {
+    if !(0x2_0000..=0x10_0000).contains(&target_bytes) || target_bytes % 0x1_0000 != 0 {
+        return Err(format!("{target_bytes:#x} is no valid frames' page size"));
+    }
+    let size_ptr = (base + rva::FRAMES_PAGE_SIZE) as *mut u32;
+    let count_ptr = (base + rva::FRAMES_PAGE_COUNT) as *const u32;
+    // SAFETY: the caller's: settings variables right beside `FRAMES_WANTED`, read by `0x5c5ff00` before arena allocation.
+    unsafe {
+        let count = count_ptr.read();
+        if count == 0 {
+            return Ok(None);
+        }
+        if !(16..=255).contains(&count) {
+            return Err(format!("{count} is no frames' page count"));
+        }
+        let was = size_ptr.read();
+        if was != 0 && (!(0x1_0000..=0x10_0000).contains(&was) || was % 0x1_0000 != 0) {
+            return Err(format!("{was:#x} is no frames' page size"));
+        }
+        if was != 0 && was >= target_bytes {
+            return Ok(None);
+        }
+        size_ptr.write(target_bytes);
+        Ok(Some((if was == 0 { 0x4_0000 } else { was }, target_bytes, count)))
+    }
 }
 
 /// Has the engine make the part of the frames' data that the processor only writes larger by `more` bytes than it was to be.
@@ -341,6 +405,40 @@ pub(crate) unsafe fn more_frames(base: usize, more: u64) -> Result<(), String> {
             return Err(format!("{was:#x} is no size for the frames' data"));
         }
         wanted.write(was + more);
+    }
+    Ok(())
+}
+
+/// The bytes of the frame heap that has two turns.
+const TWO_TURNS: u64 = 18 << 20;
+
+/// `vmovaps xmm1, [rip + ...]` at [`rva::TURNS_READ`], for the constant at `from`.
+fn reads_turns(from: usize) -> [u8; 8] {
+    let [a, b, c, d] = (from.wrapping_sub(rva::TURNS_READ + 8) as u32).to_le_bytes();
+    [0xC5, 0xF8, 0x28, 0x0D, a, b, c, d]
+}
+
+/// Has the engine give the frame heap with two turns a third, as the others have that the card reads for longer: who begins a frame need not wait for the
+/// end of the one before the last then ([`super::overlap::End::is_apart`]).
+///
+/// # Safety
+/// As [`more_frames`], and nobody runs the engine's code that lays the heaps out.
+pub(crate) unsafe fn three_turns(base: usize) -> Result<(), String> {
+    let wanted = (base + rva::FRAMES_WANTED + 8) as *mut u64;
+    // SAFETY: the caller's: the setting for what the processor reads too, beside that of [`more_frames`]; a constant of the engine's; and one whole
+    // instruction, for another of the same length.
+    unsafe {
+        let was = wanted.read();
+        if was < 3 * TWO_TURNS || was >> 30 != 0 || was % 1024 != 0 {
+            return Err(format!("{was:#x} is no size for the frame heaps"));
+        }
+        let turns = ((base + rva::MORE_TURNS) as *const [u32; 4]).read();
+        if turns != [1, 3, 3, 3] {
+            return Err(format!("{turns:?} are no turns for the frame heaps"));
+        }
+        darner_loader::patch(base + rva::TURNS_READ, &reads_turns(rva::TURNS), &reads_turns(rva::MORE_TURNS))
+            .map_err(|e| format!("the turns of the frame heaps: {e}"))?;
+        wanted.write(was + TWO_TURNS);
     }
     Ok(())
 }
@@ -570,6 +668,64 @@ mod tests {
             assert_eq!(unsafe { more_frames(base, 46 << 20) }.is_ok(), now.is_some());
             assert_eq!(v, [now.unwrap_or(was), 100 << 20]);
         }
+    }
+
+    #[test]
+    fn larger_pages_enlarges_retail_page_size_and_validates_bounds() {
+        assert_eq!(wanted_page_size_bytes(16 << 30, None), Some(256 << 10));
+        assert_eq!(wanted_page_size_bytes(8 << 30, None), Some(256 << 10));
+        assert_eq!(wanted_page_size_bytes(16 << 30, Some("0")), None);
+        assert_eq!(wanted_page_size_bytes(16 << 30, Some("384")), Some(384 << 10));
+        assert_eq!(wanted_page_size_bytes(16 << 30, Some("9999")), Some(1024 << 10));
+
+        // Retail layout: 128 KiB pages x 216 -> enlarged to 512 KiB x 216 = 108 MiB.
+        let mut cfg = [128u32 << 10, 216u32];
+        let base = (cfg.as_mut_ptr() as usize).wrapping_sub(rva::FRAMES_PAGE_SIZE);
+        // SAFETY: `base` maps `FRAMES_PAGE_SIZE` and `FRAMES_PAGE_COUNT` onto `cfg`.
+        assert_eq!(unsafe { larger_pages(base, 512 << 10) }, Ok(Some((128 << 10, 512 << 10, 216))));
+        assert_eq!(cfg, [512 << 10, 216]);
+        // Already >= target: no-op.
+        assert_eq!(unsafe { larger_pages(base, 512 << 10) }, Ok(None));
+        // Unpopulated count=0: safe no-op.
+        cfg = [0, 0];
+        assert_eq!(unsafe { larger_pages(base, 512 << 10) }, Ok(None));
+        // Corrupt size/count rejected without writing.
+        cfg = [12345, 216];
+        assert!(unsafe { larger_pages(base, 512 << 10) }.is_err());
+        assert_eq!(cfg[0], 12345);
+    }
+
+    #[test]
+    #[ignore = "needs the game's program (HUSTLER_TEST_PROGRAM)"]
+    fn frames_page_config_matches_retail_pe() {
+        let Some(path) = std::env::var_os("HUSTLER_TEST_PROGRAM") else { return };
+        let pe = std::fs::read(&path).expect("retail PE readable");
+        // Map RVA -> file offset from PE section headers.
+        let pe_off = u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize;
+        let nsec = u16::from_le_bytes(pe[pe_off + 6..pe_off + 8].try_into().unwrap()) as usize;
+        let opt_sz = u16::from_le_bytes(pe[pe_off + 20..pe_off + 22].try_into().unwrap()) as usize;
+        let sec_base = pe_off + 24 + opt_sz;
+        let at_rva = |rva: usize, len: usize| -> &[u8] {
+            for i in 0..nsec {
+                let s = sec_base + i * 40;
+                let va = u32::from_le_bytes(pe[s + 12..s + 16].try_into().unwrap()) as usize;
+                let raw_sz = u32::from_le_bytes(pe[s + 16..s + 20].try_into().unwrap()) as usize;
+                let raw_ptr = u32::from_le_bytes(pe[s + 20..s + 24].try_into().unwrap()) as usize;
+                if rva >= va && rva + len <= va + raw_sz {
+                    let off = raw_ptr + (rva - va);
+                    return &pe[off..off + len];
+                }
+            }
+            panic!("RVA {rva:#x} not mapped in retail PE");
+        };
+        // 0x5c5ff34: mov edx, dword ptr [rip + 0x4ce39d6] -> 0x5c5ff3a + 0x4ce39d6 = 0xa943910 (FRAMES_PAGE_SIZE)
+        assert_eq!(at_rva(0x5c5_ff34, 6), &[0x8b, 0x15, 0xd6, 0x39, 0xce, 0x04]);
+        assert_eq!(0x5c5_ff34 + 6 + 0x4ce_39d6, rva::FRAMES_PAGE_SIZE);
+        // 0x5c5ff62: mov eax, dword ptr [rip + 0x4ce39ac] -> 0x5c5ff68 + 0x4ce39ac = 0xa943914 (FRAMES_PAGE_COUNT)
+        assert_eq!(at_rva(0x5c5_ff62, 6), &[0x8b, 0x05, 0xac, 0x39, 0xce, 0x04]);
+        assert_eq!(0x5c5_ff62 + 6 + 0x4ce_39ac, rva::FRAMES_PAGE_COUNT);
+        // 0x247acd6: lea rsi, [rsi + rcx] (page descriptor step uses dynamic PAGE_SIZE, never hardcoded 0x20000!)
+        assert_eq!(at_rva(0x247_acd6, 4), &[0x48, 0x8d, 0x34, 0x0e]);
     }
 
     #[test]

@@ -26,14 +26,23 @@ use std::time::{Duration, Instant};
 
 use crate::scripthook::{self, Native};
 
+pub mod addons;
+pub mod bookmarks;
 mod camera;
 
 mod direct;
+pub mod ext;
+pub mod garage;
+pub mod kinetic;
 mod more;
+pub mod places;
+pub mod profile;
+pub mod rewind;
 pub(crate) mod rows;
+pub mod squad;
 mod tracker;
 pub(crate) mod vehicles;
-mod weapons;
+pub(crate) mod weapons;
 
 pub(crate) use vehicles::CLASSES as VEHICLE_CLASSES;
 pub(crate) use weapons::{CLASSES as WEAPON_CLASSES, LOADOUTS, WeaponClass};
@@ -447,6 +456,7 @@ pub fn set_locked(on: bool) {
     LOCKED.store(on, Ordering::Relaxed);
     if on {
         set_switches(0);
+        ext::reset_all_toggles();
         ASKED.store(0);
         SPAWN.store(0, Ordering::Relaxed);
     }
@@ -528,6 +538,7 @@ pub unsafe fn install(base: usize) {
         tracing::warn!("trainer: off (the player function did not match)");
         return;
     }
+    ext::install();
     READY.store(true, Ordering::Release);
     tracing::info!(functions = COUNT, missing, "trainer: on");
 }
@@ -577,6 +588,7 @@ pub fn fire(i: usize) {
     if d.key == "all_off" {
         // Every switch off at once (their frame puts back what each changed); keys stay.
         ON.store(0);
+        ext::reset_all_toggles();
         note("trainer.done.all_off".to_owned());
         return;
     }
@@ -725,7 +737,7 @@ fn key_edges(bound: &[(usize, u16)], before: &[u8], down: &[u8]) -> (Vec<usize>,
 
 /// `trainer.ini`'s text: each switch's state and each option's key.
 pub fn config_text(switches: u128, keys: &[u16], key_name: impl Fn(u8) -> String) -> String {
-    let mut out = String::from("; Darner's trainer (F1 > Trainer): Don't tempt me, the switches, then the key of each option.\n");
+    let mut out = String::from("; Solstice VI Native Trainer (F1 > Trainer): Don't tempt me, the switches, then the key of each option.\n");
     out.push_str("[trainer]\n; on: F1 has no Trainer tab and the trainer does nothing. Set it to off here to have them back.\n");
     out.push_str(&format!("dont_tempt_me = {}\n", if locked() { "on" } else { "off" }));
     out.push_str("[switches]\n");
@@ -1423,6 +1435,8 @@ struct Thread {
     /// Auto-teleport to waypoint: the waypoint last seen (none: none set), so only a new one
     /// is gone to; `None` until the switch is first put on.
     waypoint_seen: Option<Option<[f32; 2]>>,
+    ext: ext::ExtState,
+    kinetic: kinetic::KineticState,
 }
 
 /// The trainer's state, one for the process: the script update runs on whichever of the
@@ -1472,7 +1486,7 @@ pub(crate) fn tick() {
     hold_sea();
     let t = guard.get_or_insert_with(Thread::default);
     (|mut t: &mut Thread| {
-        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
+        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.ext.idle() && t.kinetic.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
             return;
         }
         let Some(p) = call(N::PlayerPedId, &[]) else { return };
@@ -1525,6 +1539,8 @@ pub(crate) fn tick() {
         }
         t.done = on;
         more::frame(&mut t.more, &c, on, now);
+        ext::tick(&mut t, &c, now, slow, on);
+        kinetic::tick(&mut t.kinetic, &c, now, on);
         direct::frame(&mut t, &c, now);
         direct::untrack(&mut t, now);
         if pick < WEATHER_STEPS {
@@ -1848,8 +1864,18 @@ fn start_landing(t: &mut Thread, c: &Ctx, x: f32, y: f32) -> &'static str {
     let e = c.carried();
     let Some(home) = ent(N::GetEntityCoords, e, &[0]).map(|r| to_v3(&r)) else { return "trainer.done.not_done" };
     t.back = Some(home);
+    ext::push_undo(home);
     let now = Instant::now();
     ent(N::FreezeEntityPosition, e, &[1]);
+    tracing::info!(
+        from_x = home[0],
+        from_y = home[1],
+        from_z = home[2],
+        to_x = x,
+        to_y = y,
+        car = c.veh.is_some(),
+        "trainer: teleport started"
+    );
     t.landing = Some(Landing { e, car: c.veh.is_some(), x, y, home, started: now, step: 0, step_at: now, ground: None });
     "trainer.done.teleporting"
 }
@@ -2055,9 +2081,10 @@ fn landing_step(t: &mut Thread, now: Instant) {
                 Some(h) => h + if l.car { up } else { 0.5 },
                 None => ground + up,
             };
-            let (e, at, car) = (l.e, [l.x, l.y, z], l.car);
+            let (e, at, car, elapsed_ms) = (l.e, [l.x, l.y, z], l.car, now.duration_since(l.started).as_millis() as u64);
             t.landing = None;
             finish(e, at, car);
+            tracing::info!(to_x = at[0], to_y = at[1], to_z = at[2], car, elapsed_ms, "trainer: teleport landed");
             note("trainer.done.teleported".to_owned());
         }
         return;
@@ -2072,6 +2099,7 @@ fn landing_step(t: &mut Thread, now: Instant) {
             }
         };
         t.landing = None;
+        tracing::warn!(to_x = to[0], to_y = to[1], to_z = to[2], car, "trainer: teleport timed out waiting for ground");
         finish(e, to, car);
         return;
     }

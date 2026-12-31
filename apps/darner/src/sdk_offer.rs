@@ -310,12 +310,17 @@ fn box_question(question: &str) -> &str {
     question.strip_suffix("[Y/n]").unwrap_or(question).trim_end()
 }
 
-/// Shows `text` in a box titled Darner with `flags`; the button pressed.
+/// Window title for native SDK prompt dialogs.
+fn dialog_title() -> &'static str {
+    "Solstice VI"
+}
+
+/// Shows `text` in a box titled Solstice VI with `flags`; the button pressed.
 #[cfg(windows)]
 fn message_box(text: &str, flags: u32) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (text, title) = (wide(text), wide("Darner"));
+    let (text, title) = (wide(text), wide(dialog_title()));
     // SAFETY: both strings end with a nul and live through the call; no owner window.
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), flags | MB_TOPMOST | MB_SETFOREGROUND) }
 }
@@ -638,5 +643,11 @@ mod tests {
         for script in [FETCH_NVIDIA, FETCH_AMD] {
             assert!(script.contains("[string]$To"));
         }
+    }
+
+    #[test]
+    fn sdk_dialog_title_uses_solstice_vi_branding() {
+        assert_eq!(super::dialog_title(), "Solstice VI");
+        assert!(!super::dialog_title().contains("Darner"));
     }
 }

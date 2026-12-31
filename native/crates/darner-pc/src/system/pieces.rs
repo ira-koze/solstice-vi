@@ -13,7 +13,7 @@ use std::sync::{OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device13, ID3D12Heap, ID3D12Pageable};
-use windows::core::Interface;
+use windows::core::{HSTRING, Interface};
 
 use super::memory::{PAGE, commit, range};
 use crate::d3d::err;
@@ -73,6 +73,7 @@ fn opened(card: &ID3D12Device13, at: usize, bytes: usize) -> windows::core::Resu
     // SAFETY: memory of ours that nobody else knows of yet.
     unsafe {
         let heap: ID3D12Heap = card.OpenExistingHeapFromAddress1(at as *const c_void, bytes)?;
+        let _ = heap.SetName(&HSTRING::from(format!("pieces evicted heap {at:#x}..{:#x}", at + bytes)));
         // (Much of it the card is never shown: until it is, Windows may do with the pages as with any other. See `render::space`.)
         card.Evict(&[Some(heap.cast::<ID3D12Pageable>()?)])?;
         Ok(heap)

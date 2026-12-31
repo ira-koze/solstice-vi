@@ -306,3 +306,234 @@ fn a_mod_that_changes_what_is_read_sees_every_read_end() {
     assert_eq!(file.read(all.len() as u64 - 4, &mut [0; 8]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     assert!((1..=8).contains(&file.at_once.as_ref().unwrap().lock().unwrap().len()));
 }
+
+#[test]
+fn rpf9_virtual_override_redirects_hits_falls_through_misses_and_blocks_traversal() {
+    let game = Folder::new("rpf9-game");
+    let temp = Folder::new("rpf9-temp");
+    let mods = Folder::new("rpf9-mods");
+    let ovr = mods.0.join("override");
+    std::fs::create_dir_all(ovr.join("data")).unwrap();
+
+    // Create a retail RPF9 stub in `game`, a matching override in `mods/override`, and a sibling secret outside `override`.
+    std::fs::write(game.0.join("common.rpf"), b"9FPR_RETAIL_BYTES").unwrap();
+    std::fs::write(game.0.join("script.rpf"), b"9FPR_SCRIPT_RETAIL").unwrap();
+    std::fs::write(ovr.join("common.rpf"), b"9FPR_OVERRIDE_BYTES").unwrap();
+    std::fs::write(ovr.join("data").join("handling.meta"), b"<handling/>").unwrap();
+    std::fs::write(mods.0.join("secret.rpf"), b"SECRET_OUTSIDE_OVERRIDE").unwrap();
+    std::fs::write(temp.0.join("common.rpf"), b"TEMP_FILE").unwrap();
+
+    let drives = [Drive::new(b'g', &game.0), Drive::new(b't', &temp.0)];
+
+    // 1. Override HIT for g:\common.rpf and nested g:\data\handling.meta
+    let (hit_w, hit_rel) = resolve_with_override(&drives, r"g:\common.rpf", Some(&ovr), true);
+    let hit_str = String::from_utf16_lossy(&hit_w);
+    assert_eq!(hit_rel.as_deref(), Some("common.rpf"));
+    assert!(hit_str.eq_ignore_ascii_case(&ovr.join("common.rpf").to_string_lossy()), "{hit_str}");
+
+    let (nested_w, nested_rel) = resolve_with_override(&drives, r"g:\data\handling.meta", Some(&ovr), true);
+    assert_eq!(nested_rel.as_deref(), Some(r"data\handling.meta"));
+    assert!(String::from_utf16_lossy(&nested_w).eq_ignore_ascii_case(&ovr.join("data").join("handling.meta").to_string_lossy()));
+
+    // 2. Override MISS falls through cleanly to read-only game directory
+    let (miss_w, miss_rel) = resolve_with_override(&drives, r"g:\script.rpf", Some(&ovr), true);
+    assert!(miss_rel.is_none());
+    assert!(String::from_utf16_lossy(&miss_w).eq_ignore_ascii_case(&game.0.join("script.rpf").to_string_lossy()));
+
+    // 3. DARNER_MODS_OVERRIDE=0 disables override completely
+    assert!(mods_override_enabled_for(None));
+    assert!(mods_override_enabled_for(Some("1")));
+    assert!(!mods_override_enabled_for(Some("0")));
+    assert!(!mods_override_enabled_for(Some("off")));
+    assert!(!mods_override_enabled_for(Some("FALSE")));
+    let (off_w, off_rel) = resolve_with_override(&drives, r"g:\common.rpf", Some(&ovr), false);
+    assert!(off_rel.is_none());
+    assert!(String::from_utf16_lossy(&off_w).eq_ignore_ascii_case(&game.0.join("common.rpf").to_string_lossy()));
+
+    // 4. Path traversal (`..`, `.`, drive colon, ADS) strictly rejected — never escapes `mods/override/`
+    for evil in [r"g:\..\secret.rpf", r"g:\data\..\..\secret.rpf", r"g:\.\common.rpf", r"g:\common.rpf:stream"] {
+        let (w, rel) = resolve_with_override(&drives, evil, Some(&ovr), true);
+        assert!(rel.is_none(), "evil path must never match override: {evil}");
+        assert!(!String::from_utf16_lossy(&w).to_ascii_lowercase().contains("override"), "{evil}");
+    }
+
+    // 5. Temporary drive `t:` is never redirected even if `common.rpf` exists in `mods/override/`
+    let (t_w, t_rel) = resolve_with_override(&drives, r"t:\common.rpf", Some(&ovr), true);
+    assert!(t_rel.is_none());
+    assert!(String::from_utf16_lossy(&t_w).eq_ignore_ascii_case(&temp.0.join("common.rpf").to_string_lossy()));
+}
+
+#[test]
+fn vicerpf_rpf_fallback_redirects_valid_archives_respects_override_priority_and_rejects_zero_rpf() {
+    let game = Folder::new("vicerpf-game");
+    let mods = Folder::new("vicerpf-mods");
+    let ovr = mods.0.join("override");
+    let rpf = mods.0.join("rpf");
+    std::fs::create_dir_all(&ovr).unwrap();
+    std::fs::create_dir_all(&rpf).unwrap();
+
+    std::fs::write(game.0.join("common.rpf"), b"9FPR_STOCK_COMMON").unwrap();
+    std::fs::write(game.0.join("script.rpf"), b"9FPR_STOCK_SCRIPT").unwrap();
+    std::fs::write(game.0.join("empty.rpf"), b"9FPR_STOCK_EMPTY").unwrap();
+    std::fs::write(game.0.join("zeroed.rpf"), b"9FPR_STOCK_ZEROED").unwrap();
+    std::fs::write(ovr.join("common.rpf"), b"9FPR_OVERRIDE_COMMON").unwrap();
+    std::fs::write(rpf.join("common.rpf"), b"9FPR_VICERPF_COMMON").unwrap();
+    std::fs::write(rpf.join("script.rpf"), b"9FPR_VICERPF_SCRIPT").unwrap();
+    std::fs::write(rpf.join("empty.rpf"), b"").unwrap();
+    std::fs::write(rpf.join("zeroed.rpf"), [0u8; 64]).unwrap();
+    std::fs::write(mods.0.join("secret.rpf"), b"9FPR_SECRET").unwrap();
+
+    let drives = [Drive::new(b'g', &game.0)];
+
+    // 1. `mods/override/` takes precedence over `mods/rpf/`.
+    let (w_common, rel_common) = resolve_with_overrides(&drives, r"g:\common.rpf", Some(&ovr), Some(&rpf), true);
+    assert_eq!(rel_common.as_deref(), Some("common.rpf"));
+    assert!(String::from_utf16_lossy(&w_common).eq_ignore_ascii_case(&ovr.join("common.rpf").to_string_lossy()));
+
+    // 2. `mods/rpf/` transparently serves valid rebuilt archives (`script.rpf`) not in `mods/override/`.
+    let (w_script, rel_script) = resolve_with_overrides(&drives, r"g:\script.rpf", Some(&ovr), Some(&rpf), true);
+    assert_eq!(rel_script.as_deref(), Some(r"rpf\script.rpf"));
+    assert!(String::from_utf16_lossy(&w_script).eq_ignore_ascii_case(&rpf.join("script.rpf").to_string_lossy()));
+
+    // 3. Empty or zero-header `.rpf` inside `mods/rpf/` is rejected and falls back cleanly to stock.
+    for bad in ["empty.rpf", "zeroed.rpf"] {
+        let (w_bad, rel_bad) = resolve_with_overrides(&drives, &format!(r"g:\{bad}"), Some(&ovr), Some(&rpf), true);
+        assert!(rel_bad.is_none(), "{bad} must be rejected by non-zero RPF header guard");
+        assert!(String::from_utf16_lossy(&w_bad).eq_ignore_ascii_case(&game.0.join(bad).to_string_lossy()));
+    }
+
+    // 4. Traversal blocked against `mods/rpf/` and `enabled = false` disables both roots.
+    let (w_trav, rel_trav) = resolve_with_overrides(&drives, r"g:\..\secret.rpf", Some(&ovr), Some(&rpf), true);
+    assert!(rel_trav.is_none());
+    assert!(!String::from_utf16_lossy(&w_trav).to_ascii_lowercase().contains(r"\rpf\"));
+
+    let (w_off, rel_off) = resolve_with_overrides(&drives, r"g:\script.rpf", Some(&ovr), Some(&rpf), false);
+    assert!(rel_off.is_none());
+    assert!(String::from_utf16_lossy(&w_off).eq_ignore_ascii_case(&game.0.join("script.rpf").to_string_lossy()));
+}
+
+fn make_o6meta(base_size: u64, tail_start: u64, tail_size: u64, base_hdr64: &[u8; 64]) -> Vec<u8> {
+    let mut b = vec![0u8; opensix_vfs::META_SIZE];
+    b[0..8].copy_from_slice(opensix_vfs::MAGIC);
+    b[8..16].copy_from_slice(&base_size.to_le_bytes());
+    b[16..24].copy_from_slice(&134_396_069_460_000_000u64.to_le_bytes());
+    b[24..32].copy_from_slice(&tail_start.to_le_bytes());
+    b[32..40].copy_from_slice(&tail_size.to_le_bytes());
+    b[104..168].copy_from_slice(base_hdr64);
+    b
+}
+
+#[test]
+fn opensix_o6lite1_stitches_pre_tail_straddling_and_post_tail_reads_and_fails_closed() {
+    let dir = Folder::new("opensix-o6lite1");
+    let game_dir = dir.0.join("game");
+    let mods_dir = dir.0.join("mods");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::create_dir_all(&mods_dir).unwrap();
+
+    // Base synthetic RPF9 archive (8192 bytes) + virtual tail starting at 7168 (4096 bytes) -> virtual 11264 bytes!
+    let mut base_data = vec![0u8; 8192];
+    base_data[0..4].copy_from_slice(b"9FPR");
+    for (i, byte) in base_data[4..].iter_mut().enumerate() {
+        *byte = ((i * 7 + 13) & 0xFF) as u8;
+    }
+    let tail_start: u64 = 7168;
+    let tail_data: Vec<u8> = (0..4096usize).map(|i| ((i * 11 + 0xA5) & 0xFF) as u8).collect();
+    let mut hdr64 = [0u8; 64];
+    hdr64.copy_from_slice(&base_data[0..64]);
+
+    let rpf_path = game_dir.join("packs.rpf");
+    std::fs::write(&rpf_path, &base_data).unwrap();
+    std::fs::write(mods_dir.join("packs.o6meta"), make_o6meta(base_data.len() as u64, tail_start, tail_data.len() as u64, &hdr64)).unwrap();
+    std::fs::write(mods_dir.join("packs.o6tail"), &tail_data).unwrap();
+
+    let rpf_wide: Vec<u16> = rpf_path.as_os_str().encode_wide().chain([0]).collect();
+    let roots = vec![mods_dir.clone()];
+
+    // 1. Valid O6LITE1 mount: virtual size = max(8192, 7168 + 4096) = 11264
+    let f = File::open_with_opensix(&rpf_wide, r"g:\packs.rpf", &roots, true).unwrap();
+    assert_eq!(f.bytes, 11264);
+
+    // Pre-tail read (pure retail base)
+    let mut buf_pre = vec![0u8; 256];
+    f.read(128, &mut buf_pre).unwrap();
+    assert_eq!(&buf_pre[..], &base_data[128..384]);
+
+    // Straddling read across tail_start (7040..7296 = 128 B base + 128 B tail!)
+    let mut buf_split = vec![0u8; 256];
+    f.read(tail_start - 128, &mut buf_split).unwrap();
+    assert_eq!(&buf_split[..128], &base_data[(tail_start as usize - 128)..(tail_start as usize)]);
+    assert_eq!(&buf_split[128..], &tail_data[0..128]);
+
+    // Pure post-tail read beyond original retail EOF (9000..9512 -> tail[1832..2344])
+    let mut buf_post = vec![0u8; 512];
+    f.read(9000, &mut buf_post).unwrap();
+    assert_eq!(&buf_post[..], &tail_data[(9000 - tail_start as usize)..(9512 - tail_start as usize)]);
+
+    // GameFile::reads sees full 11264 virtual size cleanly!
+    let gf = GameFile::new(f).unwrap();
+    assert_eq!(gf.bytes, 11264);
+    assert!(gf.reads(9000, 0x1000, 512).is_some());
+
+    // 2. DARNER_OPENSIX_VFS=0 disables tail mounting
+    assert!(opensix_vfs::enabled_for(None));
+    assert!(!opensix_vfs::enabled_for(Some("0")));
+    let f_off = File::open_with_opensix(&rpf_wide, r"g:\packs.rpf", &roots, false).unwrap();
+    assert_eq!(f_off.bytes, 8192);
+
+    // 3. Mismatched base_rpf_size fails closed cleanly (never corrupts!)
+    std::fs::write(mods_dir.join("packs.o6meta"), make_o6meta(9999, tail_start, tail_data.len() as u64, &hdr64)).unwrap();
+    let f_bad_size = File::open_with_opensix(&rpf_wide, r"g:\packs.rpf", &roots, true).unwrap();
+    assert_eq!(f_bad_size.bytes, 8192);
+
+    // 4. Truncated .o6tail fails closed cleanly
+    std::fs::write(mods_dir.join("packs.o6meta"), make_o6meta(base_data.len() as u64, tail_start, tail_data.len() as u64, &hdr64)).unwrap();
+    std::fs::write(mods_dir.join("packs.o6tail"), &tail_data[..100]).unwrap();
+    let f_short_tail = File::open_with_opensix(&rpf_wide, r"g:\packs.rpf", &roots, true).unwrap();
+    assert_eq!(f_short_tail.bytes, 8192);
+
+    // 5. Traversal console path never matches
+    assert!(opensix_vfs::find_tail_pair(&roots, r"g:\..\packs.rpf").is_none());
+}
+
+#[test]
+fn opensix_real_o6meta_samples_match_retail_rpf9_on_disk() {
+    let (Some(sample_env), Some(retail_env)) = (
+        std::env::var_os("SOLSTICE_TEST_OPENSIX_DIR"),
+        std::env::var_os("SOLSTICE_TEST_GAME_DIR"),
+    ) else {
+        return;
+    };
+    let sample_dir = Path::new(&sample_env);
+    let retail_dir = Path::new(&retail_env);
+    if !sample_dir.is_dir() || !retail_dir.is_dir() {
+        return;
+    }
+    for (stem, has_tail) in [("levels", false), ("packs", true)] {
+        let meta_bytes = std::fs::read(sample_dir.join(format!("{stem}.o6meta"))).unwrap();
+        let meta = opensix_vfs::O6LiteMeta::parse(&meta_bytes).unwrap();
+        let rpf_path = retail_dir.join(format!("{stem}.rpf"));
+        let rpf_meta = std::fs::metadata(&rpf_path).unwrap();
+        let mut hdr = [0u8; 64];
+        use std::io::Read as _;
+        std::fs::File::open(&rpf_path).unwrap().read_exact(&mut hdr).unwrap();
+        assert_eq!(meta.base_rpf_size, rpf_meta.len(), "{stem}.rpf exact base size");
+        assert_eq!(&meta.base_header[..], &hdr[..], "{stem}.rpf exact 64-byte RPF9 fingerprint");
+        if has_tail {
+            let tail_len = std::fs::metadata(sample_dir.join(format!("{stem}.o6tail"))).unwrap().len();
+            meta.validate_against(rpf_meta.len(), Some(&hdr), tail_len).unwrap();
+            assert_eq!(meta.virtual_size(), meta.tail_start_offset + meta.tail_size);
+        }
+    }
+}
+
+#[test]
+fn shaders_rpf_fast_startup_matcher_checks_exact_filename_case_insensitively() {
+    assert!(is_shaders_rpf("shaders.rpf"));
+    assert!(is_shaders_rpf(r"g:\shaders.rpf"));
+    assert!(is_shaders_rpf(r"g:\common\SHADERS.RPF"));
+    assert!(is_shaders_rpf("mods/rpf/shaders.rpf"));
+    assert!(!is_shaders_rpf("other-shaders.rpf"));
+    assert!(!is_shaders_rpf("shaders.rpf.bak"));
+    assert!(!is_shaders_rpf("packs.rpf"));
+}

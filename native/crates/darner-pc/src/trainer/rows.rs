@@ -212,6 +212,8 @@ fn t(key: &str) -> String {
 /// every launch); every other switch starts off, whatever the file kept: one left on
 /// (noclip, say) does not act before the player is in the game and has chosen it again.
 pub(crate) fn load(settings: &Path) {
+    trainer::bookmarks::load(settings);
+    trainer::garage::load(settings);
     let path = file(settings);
     if let Ok(text) = darner_core::text::read(&path) {
         let (on, keys) = at_start(&text);

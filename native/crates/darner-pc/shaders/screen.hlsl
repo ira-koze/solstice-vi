@@ -42,14 +42,27 @@ float3 nits_of(float3 c) {
     return 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
 }
 
-float4 brought(float4 c, float white) {
+float4 brought_nits(float4 c, float white) {
     float covers = saturate(c.a);
     float3 l = pow(saturate(c.rgb / max(covers, 1e-4)), 2.2);
     float3 wide = float3(
         dot(l, float3(0.6274039, 0.3292830, 0.0433131)),
         dot(l, float3(0.0690973, 0.9195404, 0.0113623)),
         dot(l, float3(0.0163914, 0.0880133, 0.8955953)));
-    return float4(pq(wide * white) * covers, covers);
+    return float4(wide * white * covers, covers);
+}
+
+float4 brought(float4 c, float white) {
+    float4 n = brought_nits(c, white);
+    return float4(pq(n.rgb / max(n.a, 1e-4)) * n.a, n.a);
+}
+
+// Triangular-PDF Interleaved Gradient Noise in [-0.48, +0.48] LSB: breaks 10-bit PQ & 8-bit SDR
+// shadow banding on transformed frames while keeping exact solid integers & 0.0 / 1.0 endpoints bit-exact.
+float tpdf_dither(float2 pos) {
+    float r1 = frac(52.9829189 * frac(dot(pos, float2(0.06711056, 0.00583715))));
+    float r2 = frac(52.9829189 * frac(dot(pos + float2(7.0, 11.0), float2(0.06711056, 0.00583715))));
+    return (r1 + r2 - 1.0) * 0.48;
 }
 
 // The radar and what belongs to it lie in this corner of the interface: left of the one, below the other.
@@ -108,26 +121,103 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     if (any(at < 0.0) || any(at >= size))
         return float4(0.0, 0.0, 0.0, 1.0);
     Texture2D<float4> picture = ResourceDescriptorHeap[under];
-    float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
-    if (what & UNDER_IS_PLAIN)
-        c = brought(c, white);
+    bool in_bars = (what & COVERED) != 0
+        && abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x
+        && min(at.y, size.y - at.y) < beside * size.y;
+
+    if (white > 0.0) {
+        // HDR10 (PQ, BT.2020): keep untouched PQ passthrough bit-exact; whenever exposure, supersampling,
+        // SDR-to-HDR conversion, or HUD compositing runs, perform all math in linear BT.2020 nits and
+        // encode PQ once at output. Apply sub-LSB TPDF dithering on continuous transforms (exposure,
+        // supersampling, translucent HUD blends), leaving opaque 8-bit SDR HUD colors chromaticity-exact.
+        bool touched = false;
+        bool dither = false;
+        float3 pq_c = 0.0;
+        float3 nits_c = 0.0;
+        if (by == 1.0 && !(what & UNDER_IS_PLAIN)) {
+            pq_c = picture.Load(int3(at, 0)).rgb;
+            if (times != 1.0) {
+                nits_c = nits_of(pq_c) * times;
+                touched = true;
+                dither = true;
+            }
+        } else {
+            if (what & UNDER_IS_PLAIN) {
+                float3 raw = by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, false);
+                nits_c = brought_nits(float4(raw, 1.0), white).rgb;
+            } else {
+                nits_c = nits_of(mean(picture, at, true));
+            }
+            if (times != 1.0)
+                nits_c *= times;
+            touched = true;
+            dither = by != 1.0 || times != 1.0;
+        }
+        if (what & COVERED) {
+            Texture2D<float4> laid = ResourceDescriptorHeap[over];
+            if (in_bars) {
+                pq_c = 0.0;
+                nits_c = 0.0;
+                touched = true;
+                dither = false;
+            }
+            float4 i = interface_at(laid, at / size);
+            if (i.a > 0.0) {
+                if (!touched)
+                    nits_c = nits_of(pq_c);
+                float4 ui;
+                if (what & OVER_IS_PLAIN) {
+                    ui = brought_nits(i, white);
+                } else {
+                    float covers = saturate(i.a);
+                    ui = float4(nits_of(i.rgb / max(covers, 1e-4)) * covers, covers);
+                }
+                if (ui.a >= 0.999) {
+                    nits_c = ui.rgb;
+                    dither = false;
+                } else {
+                    nits_c = nits_c * (1.0 - ui.a) + ui.rgb;
+                    dither = true;
+                }
+                touched = true;
+            }
+        }
+        if (!touched)
+            return float4(pq_c, 1.0);
+        float3 out_pq = pq(nits_c);
+        if (dither)
+            out_pq = saturate(out_pq + tpdf_dither(pixel.xy) / 1023.0);
+        return float4(out_pq, 1.0);
+    }
+
+    // SDR path: keep untouched passthrough & opaque HUD pixels bit-exact; apply TPDF dithering when
+    // exposure, shadow lift, supersampling, or translucent HUD blending transforms the pixel.
+    bool touched = by != 1.0 || times != 1.0 || lift > 0.0;
+    float3 c = by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, false);
     if (times != 1.0)
-        c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * times) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * times), 1.0 / 2.2);
-    if (lift > 0.0 && !(white > 0.0)) {
+        c = pow(saturate(pow(max(c, 0.0), 2.2) * times), 1.0 / 2.2);
+    if (lift > 0.0) {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
-        c.rgb += lift * dark * dark;
+        c += lift * dark * dark;
     }
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
-        // (Two pixels of the black are under the interface's edge.)
-        if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
-            c.rgb = 0.0;
+        if (in_bars) {
+            c = 0.0;
+            touched = false;
+        }
         float4 i = interface_at(laid, at / size);
-        if (what & OVER_IS_PLAIN)
-            i = brought(i, white);
-        c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
+        if (i.a >= 0.999) {
+            c = i.rgb;
+            touched = false;
+        } else if (i.a > 0.0) {
+            c = c * (1.0 - i.a) + i.rgb;
+            touched = true;
+        }
     }
-    return float4(c.rgb, 1.0);
+    if (touched)
+        c = saturate(c + tpdf_dither(pixel.xy) / 255.0);
+    return float4(c, 1.0);
 }
 
 // A panel of ours over it, texel for texel: from where it begins on, row by row, blue in the lowest byte.

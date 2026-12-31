@@ -162,8 +162,53 @@ pub(crate) fn load(path: PathBuf) {
     renew(&mut s);
     for o in &mut s.opts {
         o.running = o.wanted;
+        sync_world_opt(o);
     }
     *state() = Some(s);
+}
+
+/// Pushes live world-engine and Wave 10 beyond-Series-X settings directly to their atomic hooks
+/// whenever `settings.ini` loads or F1 edits/previews them (respecting env overrides).
+fn sync_world_opt(o: &Opt) {
+    if o.env.is_some()
+        || o.def.env.is_some_and(|name| std::env::var_os(name).is_some_and(|val| !val.is_empty()))
+    {
+        return;
+    }
+    match o.def.key {
+        "car_detail_distance" => {
+            crate::engine::car_detail::set(o.wanted.map(|i| o.def.choices[i].value as f32));
+        }
+        "tree_lod_scale" => {
+            crate::engine::trees::set(o.wanted.map_or(crate::engine::trees::DEFAULT, |i| o.def.choices[i].value as f32));
+        }
+        "rt_reflection_distance" => {
+            crate::engine::rt_ultra::set_reflection_distance(
+                o.wanted.map_or(crate::engine::rt_ultra::STOCK_DISTANCE, |i| o.def.choices[i].value as f32),
+            );
+        }
+        "rt_reflection_roughness" => {
+            crate::engine::rt_ultra::set_roughness_boost(
+                o.wanted.map_or(crate::engine::rt_ultra::STOCK_ROUGHNESS_BOOST, |i| o.def.choices[i].value as f32),
+            );
+        }
+        "postfx_sharpen" => {
+            crate::engine::postfx_purity::set_postfx_sharpen(
+                o.wanted.map_or(crate::engine::postfx_purity::STOCK_SHARPEN, |i| o.def.choices[i].value as f32),
+            );
+        }
+        "bloom_intensity" => {
+            crate::engine::postfx_purity::set_bloom_intensity(
+                o.wanted.map_or(crate::engine::postfx_purity::STOCK_BLOOM, |i| o.def.choices[i].value as f32),
+            );
+        }
+        "shadow_cascade_res" => {
+            crate::engine::shadows_ultra::set_cascade_resolution(
+                o.wanted.map_or(crate::engine::shadows_ultra::STOCK, |i| o.def.choices[i].value.round() as u32),
+            );
+        }
+        _ => {}
+    }
 }
 
 /// The options as they are in `crate::settings` now. (Other keys change some of them too.)
@@ -213,6 +258,22 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
         s.menu.note = Some(why);
     }
     renew(s);
+    if let Some(opt) = s.opts.get(o) {
+        sync_world_opt(opt);
+    }
+}
+
+/// Applies a batch of `(key, pick)` edits atomically via [`settings::apply_batch`], refreshes
+/// F1's mirrored `s.opts`, and synchronizes every affected live world-engine hook.
+fn choose_batch(s: &mut State, edits: &[(&'static str, Pick)]) -> Result<settings::BatchApplied, String> {
+    let applied = settings::apply_batch(edits)?;
+    renew(s);
+    for &(key, _) in edits {
+        if let Some(opt) = s.opts.iter().find(|o| o.def.key == key) {
+            sync_world_opt(opt);
+        }
+    }
+    Ok(applied)
 }
 
 /// The choice of `s` that a text means: by its text or its number; `Some(None)` for `default`.

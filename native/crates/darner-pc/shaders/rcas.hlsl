@@ -52,13 +52,15 @@ RWTexture2D<float4> out_texture : register(u0);
 
 #if RCAS_HDR
 // Linear HDR colour into [0, 1) and back: c / (1 + max(c)), t / (1 - max(t)).
+// Clamp to 65000 / 65001 (matching fsr_clean.hlsl) so HDR sun/neon highlights > 999 survive intact without FP16 Inf.
+static const float HDR_MAX_T = 65000.0 / 65001.0;
 float3 load(int2 at) {
     float3 c = max(in_texture.Load(int3(clamp(at, int2(0, 0), int2(size) - 1), 0)).rgb, 0.0);
     return c / (1.0 + max(max(c.r, c.g), c.b));
 }
 float3 store(float3 t) {
-    t = min(t, 0.999);
-    return t / (1.0 - max(max(t.r, t.g), t.b));
+    t = min(t, HDR_MAX_T);
+    return min(t / max(1.0 - max(max(t.r, t.g), t.b), 1.0 / 65001.0), 65000.0);
 }
 #else
 float3 load(int2 at) {

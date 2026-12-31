@@ -252,6 +252,44 @@ pub(super) fn list_view(s: &State) -> Option<ListView> {
     }
 }
 
+/// Current selected row index in the open tools list, if one is shown.
+pub(super) fn list_picked() -> Option<usize> {
+    let guard = list();
+    match guard.as_ref()? {
+        List::Import { names, at, .. } => Some(if names.is_empty() { 1 } else { *at }),
+        List::Auto(done) => Some(done.at),
+        List::Keybinds(page) => Some(super::keybinds::picked(page)),
+    }
+}
+
+/// Selects displayed `row` inside the open tools list; true if the selection changed.
+pub(super) fn list_select(row: usize) -> bool {
+    let mut guard = list();
+    let Some(open) = guard.as_mut() else { return false };
+    match open {
+        List::Import { names, at, armed } => {
+            if names.is_empty() {
+                return false;
+            }
+            let n = names.len() + 1;
+            if row >= n || *at == row {
+                return false;
+            }
+            *at = row;
+            *armed = false;
+            true
+        }
+        List::Auto(done) => {
+            if row >= done.len() || done.at == row {
+                return false;
+            }
+            done.at = row;
+            true
+        }
+        List::Keybinds(page) => super::keybinds::select(page, row),
+    }
+}
+
 /// A key pressed while a list is shown.
 pub(super) fn list_act(s: &mut State, act: u32) {
     use super::menu::{BACK, CONFIRM, DOWN, UP};
@@ -340,7 +378,7 @@ pub(super) fn reset_all(s: &mut State) {
         if matches!(start.key, "graphics_preset" | "panel_shown") || super::extra::fixed(i) {
             continue;
         }
-        let default = if start.key == "panel_scale" { start.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 };
+        let default = super::extra::default_of(start);
         if super::extra::current(s, i) != default {
             super::extra::set(s, i, default);
         }

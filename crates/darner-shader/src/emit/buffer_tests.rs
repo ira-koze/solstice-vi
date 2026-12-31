@@ -857,7 +857,10 @@ mod gpu {
         let io = io::raise(&p, &native).expect("io::raise");
         let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
         for rooted in [true, false] {
-            let shader = lower::with_rooted(rooted, || super::super::emit(&c, &native, &p, &st, &io, &res)).expect("emit");
+            let shader = super::super::with_unified_bindless(false, || {
+                lower::with_rooted(rooted, || super::super::emit(&c, &native, &p, &st, &io, &res))
+            })
+            .expect("emit");
             assert_eq!(shader.rooted, if rooted { vec![(1, 1)] } else { Vec::new() });
             assert_eq!(shader.root_cbvs.contains(&super::super::ROOTED_CBV), rooted);
             assert!(shader.constant_reads.iter().any(|r| (r.0, r.1, r.2, r.3) == (1, 8, 24, 1)), "{:?}", shader.constant_reads);
@@ -866,6 +869,13 @@ mod gpu {
                 v.validate(&mut copy).expect("DXIL validation failed");
             }
         }
+        // Wave 19A/B (`CONVERTER = 10`): dynamically-indexed CBV (`more == 1`, i.e. `c.anywhere == true`)
+        // MUST NOT be promoted to unbounded root CBV `b128` under `DARNER_UNIFIED_BINDLESS` (AMD safety).
+        let unified = super::super::with_unified_bindless(true, || {
+            lower::with_rooted(true, || super::super::emit(&c, &native, &p, &st, &io, &res))
+        })
+        .expect("emit unified");
+        assert!(!unified.rooted.contains(&(1, 1)), "c.anywhere CBV must not promote under unified bindless: {:?}", unified.rooted);
     }
 
     /// Two buffers at fixed places of a table: where asked, the table's list is a root constant
@@ -940,7 +950,10 @@ mod gpu {
             let io = io::raise(p, native).expect("io::raise");
             for tabled in [true, false] {
                 let made = || super::super::emit(&c, native, p, &st, &io, &res);
-                let shader = lower::with_rooted(tabled, || lower::with_tables(tabled, made)).expect("emit");
+                let shader = super::super::with_unified_bindless(false, || {
+                    lower::with_rooted(tabled, || lower::with_tables(tabled, made))
+                })
+                .expect("emit");
                 assert_eq!(shader.tables.binds(), tabled);
                 if tabled {
                     let by_address: Vec<_> = shader.tables.raw.iter().map(|r| (r.0, r.1, r.2)).collect();
@@ -1752,6 +1765,99 @@ mod gpu {
             assert_eq!(meetings(&twice, own_part), [3, 1], "own part {own_part}");
             assert_eq!(meetings(&looped, own_part), [2, 0], "own part {own_part}");
             assert_eq!(meetings(&region, own_part), [2, 2], "own part {own_part}");
+        }
+    }
+
+    /// A read of group memory for one thread alone, with no skip around it, so that every lane comes to it: where the caller asks for it, the lanes
+    /// without work read at an address of their own no more, and only there.
+    #[test]
+    fn lanes_without_work_read_inside_the_groups_memory_where_asked() {
+        let mut body = vec![0x1A << 25 | 5 << 17 | (128 + 7), 0x1A << 25 | 6 << 17 | (128 + 2), vop1(0x001, 7, 128)];
+        body.extend(own_write(0));
+        body.extend([v_cmp_eq_v0(3), s_and_saveexec_vcc64(20), READ_ANOTHERS[0], READ_ANOTHERS[1], USE_READ, s_or_exec64(20)]);
+        body.extend(MASK_AS_A_NUMBER);
+        let build = || {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let shader = build_cs_full(&body, false, [64, 1, 1], true, false, 16, None, |_| {});
+            lower::TEST_HOST_WAVE32.set(was);
+            shader.dxil
+        };
+        let usual = build();
+        assert!(lower::with_idle_lds_reads(false, &build) == usual);
+        assert!(lower::with_idle_lds_reads(true, &build) != usual);
+        assert!(build() == usual, "it stayed on");
+    }
+
+    /// The group barriers added for the exchanges of `body` in a group that is one console wave64, on a host of 32-lane waves; `turns`: with
+    /// `lower::with_own_turns`. Behind `body` a mask is read as a number: without such a read the halves have nothing to say to each other, and no
+    /// program is cut in two that way.
+    fn exchanges(body: &[u32], turns: bool) -> u32 {
+        let mut body = body.to_vec();
+        body.extend(MASK_AS_A_NUMBER);
+        let build = || build_cs_full(&body, false, [64, 1, 1], true, false, 0, None, |_| {});
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::TEST_MEETINGS.set(0);
+        if turns { lower::with_own_turns(build) } else { build() };
+        lower::TEST_HOST_WAVE32.set(was);
+        lower::TEST_MEETINGS.get()
+    }
+
+    /// The lanes whose `v4` is their `v5`, both words of the mask in one, in `v0`.
+    const MASK_AS_A_NUMBER: [u32; 4] = [
+        0x7C00_0000 | 0xC2 << 17 | 5 << 9 | (256 + 4), // v_cmp_eq_u32 vcc, v4, v5
+        sop2(0x0F, 24, VCC_LO, EXEC_LO),               // s_and_b64 s[24:25], vcc, exec
+        sop2(0x0E, 24, 24, 25),                        // s_and_b32 s24, s24, s25
+        vop1(0x001, 0, sgpr(24)),                      // v_mov_b32 v0, s24
+    ];
+
+    /// A loop whose lanes take turns by the value in `v5` (the thread's id, its lowest bit alone): the first lane's is compared with `v<with>`,
+    /// and the lanes that hold it add it to `v4` and leave. `at_once`: compared by an instruction that sets EXEC itself, as the game's compiler
+    /// has it where nothing else decides who leaves.
+    fn turns_by_v5(with: u32, at_once: bool) -> Vec<u32> {
+        if at_once {
+            return vec![
+                vop2(0x1B, 5, 129, 0),                            // v_and_b32 v5, 1, v0
+                vop1(0x001, 6, vgpr(0)),                          // v_mov_b32 v6, v0
+                0xBE80_0000 | 26 << 16 | 0x04 << 8 | EXEC_LO,     // s_mov_b64 s[26:27], exec
+                0xBE80_0000 | 28 << 16 | 0x04 << 8 | EXEC_LO,     // s_mov_b64 s[28:29], exec
+                vop1(V_READFIRSTLANE_B32, 22, vgpr(5)),           // the loop: v_readfirstlane_b32 s22, v5
+                0x7C00_0000 | 0xD2 << 17 | with << 9 | 22,        // v_cmpx_eq_u32 s22, v<with>
+                vop2(V_ADD_NC_U32, 4, 22, 4),                     // v_add_nc_u32 v4, s22, v4
+                0xBE80_0000 | 28 << 16 | 0x3A << 8 | 28,          // s_andn2_wrexec_b64 s[28:29], s[28:29]
+                0xBF80_0000 | 9 << 16 | (-5i32 as u32 & 0xFFFF),  // s_cbranch_execnz the loop
+                0xBE80_0000 | EXEC_LO << 16 | 0x04 << 8 | 26,     // s_mov_b64 exec, s[26:27]
+                vop1(0x001, 0, vgpr(4)),                          // v_mov_b32 v0, v4
+            ];
+        }
+        vec![
+            vop2(0x1B, 5, 129, 0),                                    // v_and_b32 v5, 1, v0
+            vop1(0x001, 6, vgpr(0)),                                  // v_mov_b32 v6, v0
+            0xBE80_0000 | 26 << 16 | 0x04 << 8 | EXEC_LO,             // s_mov_b64 s[26:27], exec
+            vop1(V_READFIRSTLANE_B32, 22, vgpr(5)),                   // the loop: v_readfirstlane_b32 s22, v5
+            0x7C00_0000 | 0xC2 << 17 | with << 9 | 22,                // v_cmp_eq_u32 vcc, s22, v<with>
+            s_and_saveexec_vcc64(20),                                 // s_and_saveexec_b64 s[20:21], vcc
+            vop2(V_ADD_NC_U32, 4, 22, 4),                             // v_add_nc_u32 v4, s22, v4
+            sop2(0x13, EXEC_LO, EXEC_LO, 20),                         // s_xor_b64 exec, exec, s[20:21]
+            0xBF80_0000 | 9 << 16 | (-6i32 as u32 & 0xFFFF),          // s_cbranch_execnz the loop
+            0xBE80_0000 | EXEC_LO << 16 | 0x04 << 8 | 26,             // s_mov_b64 exec, s[26:27]
+            vop1(0x001, 0, vgpr(4)),                                  // v_mov_b32 v0, v4
+        ]
+    }
+
+    /// Lanes leave such a loop one after the other, so no meeting of the group may stand in it: with two values in the group, those that left
+    /// would wait at another barrier than those still in it. Each half takes the first lane of its own; the exchange stays where the comparison is
+    /// not with the lane's own value, and without `with_own_turns` every program is as it was.
+    #[test]
+    fn lanes_that_take_turns_in_a_loop_ask_their_own_half() {
+        for at_once in [false, true] {
+            let body = |with| turns_by_v5(with, at_once);
+            let without = body(5)[..3].iter().chain(&body(5)[9..]).copied().collect::<Vec<_>>();
+            let straight = exchanges(&without, true);
+            let loops = exchanges(&body(5), false);
+            assert!(loops > straight, "{loops} with the loop, {straight} without it (at once: {at_once})");
+            assert_eq!(exchanges(&body(5), true), straight, "at once: {at_once}");
+            assert_eq!(exchanges(&body(6), true), exchanges(&body(6), false), "at once: {at_once}");
+            assert!(exchanges(&body(6), true) > straight, "at once: {at_once}");
         }
     }
 

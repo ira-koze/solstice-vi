@@ -106,6 +106,20 @@ pub enum Target {
     /// Composite draw distance scale (`object_detail_distance`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
+    /// Live vehicle detail / LOD distance multiplier (`engine::car_detail`, `1.0x..=2.5x`, default `1.5x`).
+    CarDetailDistance,
+    /// Live 3D tree mesh handoff distance multiplier (`engine::trees`, `1.0x..=2.0x`, default `1.0x`).
+    TreeLodScale,
+    /// Live RT reflection max ray / cull distance in meters (`engine::rt_ultra`, `50..=150`, default `50`).
+    RtReflectionDistance,
+    /// Live RT reflection roughness cutoff boost (`engine::rt_ultra`, `0.0..=0.50`, default `0.0` stock).
+    RtReflectionRoughness,
+    /// Live engine built-in post-FX sharpen multiplier (`engine::postfx_purity`, `0.0..=2.0`, default `1.0` stock).
+    PostfxSharpen,
+    /// Live HDR bloom pyramid intensity multiplier (`engine::postfx_purity`, `0.0..=1.5`, default `1.0` stock).
+    BloomIntensity,
+    /// Startup sun shadow cascade atlas width (`engine::shadows_ultra`, `2048` stock, `3072`, or `4096`).
+    ShadowCascadeRes,
     /// Live ambient & scenario pedestrian crowd density multiplier (`darner_hle::population`).
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`darner_hle::population`).
@@ -194,6 +208,12 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::CarDetailDistance => Some("1.5x"),
+            Target::TreeLodScale => Some("1.0x"),
+            Target::RtReflectionDistance => Some("50m"),
+            Target::RtReflectionRoughness => Some("stock"),
+            Target::PostfxSharpen | Target::BloomIntensity => Some("100%"),
+            Target::ShadowCascadeRes => Some("2048"),
             Target::PanelSide => Some("left"),
             Target::Ours(ours) => Some(ours.usual()),
         }
@@ -234,6 +254,13 @@ impl Target {
             | Target::WeatherLook
             | Target::DisplayMode
             | Target::Hdr
+            | Target::CarDetailDistance
+            | Target::TreeLodScale
+            | Target::RtReflectionDistance
+            | Target::RtReflectionRoughness
+            | Target::PostfxSharpen
+            | Target::BloomIntensity
+            | Target::ShadowCascadeRes
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
@@ -701,7 +728,7 @@ pub const SETTINGS: &[Setting] = &[
         // (Hustler, 12-12: up to 240 in the menu too, for frame generation's headroom; the launch's
         // DARNER_FRAME_RATE already took any value. Added after the console's four, which keep their places. 116, 138, 158 and 224 are a
         // little under what a monitor of 120, 144, 165 and 240 Hz shows: one that follows the frames (G-Sync, FreeSync) tears above its own rate.)
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("116", 116.0), c("120", 120.0), c("138", 138.0), c("144", 144.0), c("158", 158.0), c("165", 165.0), c("224", 224.0), c("240", 240.0), c("unlimited", 1000.0)],
+        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("116", 116.0), c("120", 120.0), c("138", 138.0), c("144", 144.0), c("158", 158.0), c("162", 162.0), c("165", 165.0), c("224", 224.0), c("240", 240.0), c("unlimited", 1000.0)],
         when: When::Now,
         env: Some("DARNER_FRAME_RATE"),
     },
@@ -719,10 +746,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
+        about: "Native runs DLAA or FSR 4.1.2 Native AA. Series S goes up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
+            c("85%", 0.85),
             c("ultra quality", 0.77),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
@@ -1227,6 +1255,76 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("DARNER_DRAW_DISTANCE"),
     },
     Setting {
+        key: "car_detail_distance",
+        page: Page::Picture,
+        label: "Car detail distance",
+        about: "Extends high-detail vehicle LOD distance live (1.0x..2.5x, default 1.5x) to cure close parked-car LOD pop-in.",
+        target: Target::CarDetailDistance,
+        choices: &[c("1.0x", 1.0), c("1.25x", 1.25), c("1.5x", 1.5), c("1.75x", 1.75), c("2.0x", 2.0), c("2.25x", 2.25), c("2.5x", 2.5)],
+        when: When::Now,
+        env: Some("DARNER_CAR_DETAIL_DISTANCE"),
+    },
+    Setting {
+        key: "tree_lod_scale",
+        page: Page::Picture,
+        label: "Tree detail distance",
+        about: "Extends 3D tree model handoff distance live before distant billboards appear (1.0x stock up to 2.0x; capped at 500 m).",
+        target: Target::TreeLodScale,
+        choices: &[c("1.0x", 1.0), c("1.25x", 1.25), c("1.5x", 1.5), c("1.75x", 1.75), c("2.0x", 2.0)],
+        when: When::Now,
+        env: Some("DARNER_TREE_LOD_SCALE"),
+    },
+    Setting {
+        key: "rt_reflection_distance",
+        page: Page::Picture,
+        label: "RT reflection distance",
+        about: "Extends ray-traced reflection ray distance live beyond Series X (50 m stock up to 150 m). Higher values cost GPU time.",
+        target: Target::RtReflectionDistance,
+        choices: &[c("50m", 50.0), c("75m", 75.0), c("100m", 100.0), c("125m", 125.0), c("150m", 150.0)],
+        when: When::Now,
+        env: Some("DARNER_RT_REFLECTION_DISTANCE"),
+    },
+    Setting {
+        key: "rt_reflection_roughness",
+        page: Page::Picture,
+        label: "RT reflection roughness",
+        about: "Raises RT reflection roughness cutoff live so satin asphalt and concrete receive RT reflections (+0.00 stock to +0.50).",
+        target: Target::RtReflectionRoughness,
+        choices: &[c("stock", 0.0), c("+0.10", 0.10), c("+0.20", 0.20), c("+0.30", 0.30), c("+0.40", 0.40), c("+0.50", 0.50)],
+        when: When::Now,
+        env: Some("DARNER_RT_ROUGHNESS_BOOST"),
+    },
+    Setting {
+        key: "postfx_sharpen",
+        page: Page::Picture,
+        label: "Engine sharpen",
+        about: "Scales the title's built-in post-FX sharpen pass live (0% off to 200%, 100% stock) to remove double-sharpening halos.",
+        target: Target::PostfxSharpen,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.50), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.50), c("200%", 2.0)],
+        when: When::Now,
+        env: Some("DARNER_POSTFX_SHARPEN"),
+    },
+    Setting {
+        key: "bloom_intensity",
+        page: Page::Picture,
+        label: "Bloom intensity",
+        about: "Scales scene HDR bloom pyramid intensity live (0% off to 150%, 100% stock) without altering auto-exposure.",
+        target: Target::BloomIntensity,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.50), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.50)],
+        when: When::Now,
+        env: Some("DARNER_BLOOM_INTENSITY"),
+    },
+    Setting {
+        key: "shadow_cascade_res",
+        page: Page::Picture,
+        label: "Sun shadow cascade res",
+        about: "Raises sun shadow cascade atlas width beyond Series X (2048 stock, 3072 or 4096 max 16K atlas). Takes effect on restart.",
+        target: Target::ShadowCascadeRes,
+        choices: &[c("2048", 2048.0), c("3072", 3072.0), c("4096", 4096.0)],
+        when: When::Start("sun shadow cascade atlases are allocated at start"),
+        env: Some("DARNER_SHADOW_CASCADE_RES"),
+    },
+    Setting {
         key: "crowd_density",
         page: Page::Picture,
         label: "Crowd density",
@@ -1727,5 +1825,77 @@ mod tests {
             assert_eq!(s.env, Some(format!("DARNER_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }
+    }
+
+    #[test]
+    fn car_detail_and_tree_lod_settings_fit_menu_and_safe_ranges() {
+        let car = SETTINGS.iter().find(|s| s.key == "car_detail_distance").expect("car_detail_distance");
+        assert_eq!(car.page, Page::Picture);
+        assert_eq!(car.target, Target::CarDetailDistance);
+        assert_eq!(car.target.layer_default(), Some("1.5x"));
+        assert!(!car.target.in_block() && !car.at_launch());
+        assert_eq!(car.when, When::Now);
+        assert_eq!(car.env, Some("DARNER_CAR_DETAIL_DISTANCE"));
+        assert!(car.label.len() < 32 && lines(car.about, 74) <= 2, "{}", car.about);
+        assert!(car.choices.is_sorted_by(|a, b| a.value < b.value));
+        assert_eq!(car.choices.first().unwrap().value, 1.0);
+        assert_eq!(car.choices.last().unwrap().value, 2.5);
+
+        let trees = SETTINGS.iter().find(|s| s.key == "tree_lod_scale").expect("tree_lod_scale");
+        assert_eq!(trees.page, Page::Picture);
+        assert_eq!(trees.target, Target::TreeLodScale);
+        assert_eq!(trees.target.layer_default(), Some("1.0x"));
+        assert!(!trees.target.in_block() && !trees.at_launch());
+        assert_eq!(trees.when, When::Now);
+        assert_eq!(trees.env, Some("DARNER_TREE_LOD_SCALE"));
+        assert!(trees.label.len() < 32 && lines(trees.about, 74) <= 2, "{}", trees.about);
+        assert!(trees.choices.is_sorted_by(|a, b| a.value < b.value));
+        assert_eq!(trees.choices.first().unwrap().value, 1.0);
+        assert_eq!(trees.choices.last().unwrap().value, 2.0);
+    }
+
+    #[test]
+    fn wave10_beyond_series_x_settings_fit_menu_with_stock_safe_defaults() {
+        let specs = [
+            ("rt_reflection_distance", Target::RtReflectionDistance, "50m", "DARNER_RT_REFLECTION_DISTANCE", false),
+            ("rt_reflection_roughness", Target::RtReflectionRoughness, "stock", "DARNER_RT_ROUGHNESS_BOOST", false),
+            ("postfx_sharpen", Target::PostfxSharpen, "100%", "DARNER_POSTFX_SHARPEN", false),
+            ("bloom_intensity", Target::BloomIntensity, "100%", "DARNER_BLOOM_INTENSITY", false),
+            ("shadow_cascade_res", Target::ShadowCascadeRes, "2048", "DARNER_SHADOW_CASCADE_RES", true),
+        ];
+        for (key, target, default, env, at_start) in specs {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.page, Page::Picture, "{key}");
+            assert_eq!(s.target, target, "{key}");
+            assert_eq!(s.target.layer_default(), Some(default), "{key}");
+            assert!(!s.target.in_block() && !s.at_launch(), "{key}");
+            assert_eq!(matches!(s.when, When::Start(_)), at_start, "{key}");
+            assert_eq!(s.env, Some(env), "{key}");
+            assert!(s.label.len() < 32, "{key}: {}", s.label);
+            assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+            assert!(s.choices.is_sorted_by(|a, b| a.value < b.value), "{key}");
+            assert!(s.choices.iter().any(|c| c.text == default), "{key}: missing stock choice {default}");
+        }
+    }
+
+    #[test]
+    fn upscaler_mode_includes_85_percent_ultra_plus_quality() {
+        let mode = SETTINGS.iter().find(|s| s.key == "upscaler_mode").expect("upscaler_mode");
+        assert!(mode.choices.is_sorted_by(|a, b| a.value > b.value), "choices must descend from native");
+        let idx = mode.choices.iter().position(|c| c.text == "85%").expect("85% choice missing");
+        assert_eq!(idx, 1, "85% must sit directly between native and ultra quality");
+        assert!((mode.choices[idx].value - 0.85).abs() < 1e-6);
+        assert_eq!(mode.choices[0].text, "native");
+        assert_eq!(mode.choices[2].text, "ultra quality");
+    }
+
+    #[test]
+    fn frame_rate_includes_162_freesync_vrr_ceiling() {
+        let fr = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate");
+        assert!(fr.choices.is_sorted_by(|a, b| a.value < b.value));
+        let idx = fr.choices.iter().position(|c| c.text == "162").expect("162 choice missing");
+        assert_eq!(fr.choices[idx].value, 162.0);
+        assert_eq!(fr.choices[idx - 1].text, "158");
+        assert_eq!(fr.choices[idx + 1].text, "165");
     }
 }

@@ -11,6 +11,8 @@ pub(crate) use f1::base::rig::{on_wine, windows_build};
 mod figures;
 mod limits;
 mod load;
+mod motion;
+pub(crate) mod native_trainer;
 mod notice;
 mod overlay;
 mod page;
@@ -23,10 +25,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use darner_input::{Asked, mnk, pad};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::{render, rows, screenshot, settings};
@@ -116,9 +118,9 @@ pub(crate) fn pc() -> String {
     format!("{}; {all:.1} GiB of memory, {free:.1} free, {kept:.1} with the page file; Windows build {windows}", overlay::pc())
 }
 
-/// The menu or the achievements' page is open: pads, keys and the mouse are its own.
+/// The menu, the achievements' page, or the F4 Native Trainer is open: pads, keys and the mouse are its own.
 pub fn open() -> bool {
-    OPEN.load(Relaxed) || awards_page::is_open()
+    OPEN.load(Relaxed) || awards_page::is_open() || native_trainer::is_open()
 }
 
 /// Whether there is anybody to paint panels and to close them again.
@@ -182,8 +184,10 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F2: usize = 0x71;
     const F3: usize = 0x72;
     const F4: usize = 0x73;
+    const F5: usize = 0x74;
     const F9: usize = 0x78;
     const F10: usize = 0x79;
+    const F11: usize = 0x7A;
     const STILL_DOWN: isize = 1 << 30;
     if THREAD.get().is_none() {
         return false;
@@ -200,9 +204,32 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             true
         }
         // (With Alt it closes the window, which is Windows' affair.)
+        // F4 toggles the GTA V-style Native Trainer side-rail; Shift+F4 (or DARNER_F4_TRAINER=0) keeps the 1-line FPS bar.
         WM_KEYDOWN if ours && wparam == F4 => {
             if !again {
-                rows::turn_fps_line();
+                if !f4_trainer_enabled() || shift_held() {
+                    rows::turn_fps_line();
+                } else {
+                    if OPEN.load(Relaxed) {
+                        tell(Event::Menu);
+                    }
+                    native_trainer::toggle();
+                    tell(Event::Changed);
+                }
+            }
+            true
+        }
+        // F11 triggers 12-frame visual forensics burst capture + temporal jumpiness heatmap.
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F11 => {
+            if !again && !render::capture::trigger_burst() {
+                notice::brief("F11: Burst capture already running");
+            }
+            true
+        }
+        // Dedicated 1-key Clean HUD toggle (F5), respecting explicit custom F5 trainer bindings.
+        WM_KEYDOWN if ours && !open() && wparam == F5 && f5_clean_hud_allowed() => {
+            if !again {
+                toggle_clean_hud();
             }
             true
         }
@@ -225,18 +252,34 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
+        WM_KEYDOWN | WM_SYSKEYDOWN if native_trainer::is_open() && !matches!(wparam, F1 | F10) => {
+            native_trainer::on_key_down(which(wparam, lparam), again);
+            tell(Event::Changed);
+            true
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN if open() || matches!(wparam, F1 | F10) => {
+            if matches!(wparam, F1 | F10) && native_trainer::is_open() {
+                native_trainer::close();
+            }
             if !again {
                 key(true);
             }
             true
         }
-        WM_KEYUP if wparam == F4 => {
+        WM_KEYUP if wparam == F4 || (!open() && wparam == F5 && f5_clean_hud_allowed()) => {
             key(false);
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F1 | F2 | F3 | F9 | F10) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F1 | F2 | F3 | F9 | F10 | F11) => {
             key(false);
+            true
+        }
+        WM_CHAR if native_trainer::is_open() => {
+            if let Some(ch) = char::from_u32(wparam as u32)
+                && native_trainer::on_char(ch)
+            {
+                tell(Event::Changed);
+            }
             true
         }
         WM_CHAR | WM_SYSCHAR => open(),
@@ -254,9 +297,78 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     }
 }
 
+/// Whether `F4` opens the Native Trainer side-rail (default ON; `DARNER_F4_TRAINER=0` restores legacy FPS bar).
+fn f4_trainer_enabled_for(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+fn f4_trainer_enabled() -> bool {
+    f4_trainer_enabled_for(std::env::var("DARNER_F4_TRAINER").ok().as_deref())
+}
+
+fn shift_held() -> bool {
+    const VK_SHIFT: i32 = 0x10;
+    // SAFETY: plain Win32 modifier key query on the window's thread.
+    unsafe { GetKeyState(VK_SHIFT) < 0 }
+}
+
+/// Whether `F5` is free to act as the 1-key Clean HUD shortcut (not rebound to another trainer option).
+fn f5_clean_hud_allowed() -> bool {
+    const VK_F5: u16 = 0x74;
+    crate::trainer::action_index("hide_hud").is_some_and(|i| crate::trainer::key_owner(VK_F5, i).is_none())
+}
+
+/// Toggles the game's HUD layer via `trainer::hide_hud` (`F5`) unless the player explicitly bound
+/// `F5` to a different trainer action.
+fn toggle_clean_hud() {
+    let Some(i) = crate::trainer::action_index("hide_hud") else {
+        return;
+    };
+    if !f5_clean_hud_allowed() {
+        return;
+    }
+    let next = !crate::trainer::is_on(i);
+    crate::trainer::set_on(i, next);
+    notice::brief(if next { "HUD hidden (F5)" } else { "HUD shown (F5)" });
+}
+
 /// The mouse over the game's window: its clicks and its wheel are the menu's while that is open.
 pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) {
     if !open() {
+        return;
+    }
+    if native_trainer::is_open() {
+        let packed = PICTURE.load(Relaxed);
+        let picture = [(packed >> 32) as u32, packed as u32];
+        match message {
+            WM_MOUSEMOVE => {
+                let at = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+                let mut inside = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: a plain question about the window whose message this is.
+                if unsafe { GetClientRect(window, &mut inside) } != 0 {
+                    native_trainer::on_mouse_move(at.0, at.1, (inside.right, inside.bottom), picture);
+                    tell(Event::Changed);
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let at = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+                let mut inside = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: a plain question about the window whose message this is.
+                if unsafe { GetClientRect(window, &mut inside) } != 0 {
+                    native_trainer::on_mouse_left(at.0, at.1, (inside.right, inside.bottom), picture);
+                    tell(Event::Changed);
+                }
+            }
+            WM_RBUTTONDOWN => {
+                native_trainer::on_mouse_right();
+                tell(Event::Changed);
+            }
+            WM_MOUSEWHEEL => {
+                native_trainer::on_mouse_wheel(i32::from((wparam >> 16) as u16 as i16));
+                tell(Event::Changed);
+            }
+            _ => {}
+        }
         return;
     }
     use f1::base::mouse;
@@ -359,6 +471,8 @@ struct Panels {
     pad: u32,
     /// What the menu was when it was painted last ([`f1::overlay::changed`]).
     menu: u64,
+    /// Next 60 Hz frame deadline while F1 highlight/tab springs are settling (`None` when idle).
+    menu_anim_next: Option<Instant>,
     /// The achievements' page as it was painted last.
     awards: Option<awards::HubView>,
     /// What the pad held there.
@@ -375,8 +489,11 @@ struct Panels {
     limits: bool,
     /// The frame rate is, while there are no figures.
     rate: Option<overlay::line::Line>,
-    /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page or the frame rate.
-    painted: [Option<Arc<Pane>>; 6],
+    /// Last painted F4 Native Trainer revision and 10 Hz live telemetry repaint deadline.
+    trainer_rev: u64,
+    trainer_next: Option<Instant>,
+    /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page, the frame rate, the F4 Native Trainer, or its Vehicle Showroom Preview Card.
+    painted: [Option<Arc<Pane>>; 8],
     /// The size of the picture they were painted for.
     picture: [u32; 2],
     failed: bool,
@@ -392,7 +509,13 @@ impl Panels {
     fn run(mut self, heard: &Receiver<Event>) {
         loop {
             let look = if open() { Self::OPEN } else { Self::CLOSED };
-            let next = self.next.into_iter().chain(self.notices.until()).min();
+            let next = self
+                .next
+                .into_iter()
+                .chain(self.notices.until())
+                .chain(self.trainer_next)
+                .chain(self.menu_anim_next)
+                .min();
             let wait = next.map_or(look, |next| next.saturating_duration_since(Instant::now()).min(look));
             let event = heard.recv_timeout(wait);
             let event = match event {
@@ -431,7 +554,7 @@ impl Panels {
         let figures_due = (figures > 0 || limits || rate) && (another || another_kind || self.next.is_none_or(|next| now >= next));
         if awards_page::is_open() && !OPEN.load(Relaxed) {
             self.ask_awards(event_key, now);
-        } else {
+        } else if !native_trainer::is_open() || OPEN.load(Relaxed) || asked {
             self.ask_menu(asked);
         }
         // (Its pictures come later than the page.)
@@ -439,10 +562,26 @@ impl Panels {
         let awards_changed = awards != self.awards || (awards.is_some() && (another || of_page));
         self.awards = awards;
         let menu = f1::overlay::changed();
-        let menu_changed = std::mem::replace(&mut self.menu, menu) != menu || another && open();
+        let menu_open_now = OPEN.load(Relaxed);
+        let menu_anim = menu_open_now
+            && f1::overlay::dmenu::animating()
+            && self.menu_anim_next.is_none_or(|t| now >= t);
+        let menu_changed = std::mem::replace(&mut self.menu, menu) != menu
+            || (another && menu_open_now)
+            || menu_anim;
+        if !menu_open_now {
+            self.menu_anim_next = None;
+        }
+        let trainer_open = native_trainer::is_open();
+        let trainer_rev = native_trainer::revision();
+        let trainer_due = trainer_open && self.trainer_next.is_none_or(|t| now >= t);
+        let trainer_changed = std::mem::replace(&mut self.trainer_rev, trainer_rev) != trainer_rev
+            || (trainer_open && another)
+            || trainer_due
+            || (!trainer_open && self.painted[6].is_some());
         // (Without a picture nobody would see it: it waits.)
         let notice_changed = picture[0] != 0 && (self.notices.turn(now) || another);
-        if !menu_changed && !awards_changed && !figures_due && !notice_changed && !another_kind {
+        if !menu_changed && !awards_changed && !trainer_changed && !figures_due && !notice_changed && !another_kind {
             return;
         }
         (self.figures, self.limits) = (figures, limits);
@@ -455,10 +594,27 @@ impl Panels {
         if menu_changed {
             let began = Instant::now();
             self.painted[0] = f1::overlay::painted((picture[0], picture[1])).map(Arc::new);
+            self.menu_anim_next = if menu_open_now && f1::overlay::dmenu::animating() {
+                Some(now + Duration::from_millis(16))
+            } else {
+                None
+            };
             tracing::debug!("panels: the menu is painted in {:.1} ms", began.elapsed().as_secs_f32() * 1000.0);
         }
         if awards_changed {
             self.painted[4] = self.awards.as_ref().and_then(|view| awards::paint(view, picture)).map(Arc::new);
+        }
+        if !trainer_open {
+            self.trainer_next = None;
+            self.painted[6] = None;
+            self.painted[7] = None;
+        } else if trainer_changed {
+            let live_fps = render::frames::with_generated()
+                .map(|n| n as f32)
+                .or_else(|| Figures::of_frames(&render::frames::last_minute()).frame.filter(|&ms| ms > 0.0).map(|ms| 1000.0 / ms));
+            self.painted[6] = native_trainer::paint(picture, live_fps).map(Arc::new);
+            self.painted[7] = native_trainer::paint_vehicle_preview(picture).map(Arc::new);
+            self.trainer_next = Some(now + Duration::from_millis(if native_trainer::animating() { 16 } else { 100 }));
         }
         if notice_changed {
             self.painted[2] = self.notices.page().and_then(|page| self.paint(&page, 1.0, Place::Below));
@@ -495,7 +651,8 @@ impl Panels {
                 self.painted[3] = self.paint(&limits::page(&numbers, &limits::Also::now()), settings::panel_scale(), other);
             }
         }
-        let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
+        // Composite order (bottom -> top): fps line, awards, limits, figures, F4 trainer + vehicle preview, notices, F1 menu.
+        let panes: Vec<_> = [5, 4, 3, 1, 6, 7, 2, 0].into_iter().filter_map(|i| self.painted[i].clone()).collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
@@ -598,5 +755,45 @@ mod tests {
     fn a_pad_goes_through_the_menu() {
         let of = |buttons, left_x, left_y| wanted_of_pad(&pad::PadState { buttons, left_x, left_y, ..Default::default() });
         assert_eq!([of(pad::A, 0.0, 0.9), of(0, -0.7, 0.3)], [f1::CONFIRM | f1::UP, f1::LEFT]);
+    }
+
+    #[test]
+    fn f5_clean_hud_toggles_and_respects_custom_trainer_hotkey() {
+        let hud = crate::trainer::action_index("hide_hud").expect("hide_hud action");
+        let other = crate::trainer::action_index("invincible").expect("invincible action");
+        let prev_hud = crate::trainer::is_on(hud);
+        let prev_other_key = crate::trainer::key(other);
+        crate::trainer::set_key(other, 0);
+        crate::trainer::set_on(hud, false);
+        assert!(f5_clean_hud_allowed());
+        toggle_clean_hud();
+        assert!(crate::trainer::is_on(hud));
+        toggle_clean_hud();
+        assert!(!crate::trainer::is_on(hud));
+        // Explicit user binding of F5 to another trainer option defers cleanly.
+        crate::trainer::set_key(other, 0x74);
+        assert!(!f5_clean_hud_allowed());
+        toggle_clean_hud();
+        assert!(!crate::trainer::is_on(hud));
+        // Restore prior state.
+        crate::trainer::set_key(other, prev_other_key);
+        crate::trainer::set_on(hud, prev_hud);
+    }
+
+    #[test]
+    fn f4_native_trainer_env_gate_and_open_state() {
+        assert!(f4_trainer_enabled_for(None));
+        assert!(f4_trainer_enabled_for(Some("1")));
+        assert!(f4_trainer_enabled_for(Some("on")));
+        assert!(!f4_trainer_enabled_for(Some("0")));
+        assert!(!f4_trainer_enabled_for(Some("off")));
+        assert!(!f4_trainer_enabled_for(Some("FALSE")));
+
+        native_trainer::close();
+        assert!(!native_trainer::is_open());
+        assert!(native_trainer::toggle());
+        assert!(open());
+        native_trainer::close();
+        assert!(!native_trainer::is_open());
     }
 }

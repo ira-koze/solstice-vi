@@ -22,6 +22,69 @@
 //! The pointer: the Windows cursor when the host shows it over the game, else a pointer of the
 //! plug-in's own that the mouse moves (the highlight shows where it is).
 
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+/// A menu has held still this long before the pointer moves its focus (screens being built).
+const STEADY_MS: u64 = 60;
+/// ... and has been open this long.
+const MIN_OPEN_MS: u64 = 80;
+
+/// Tracks the last list + item requested by hover so repeated ticks over the same row don't spam
+/// `ProcessFocus`, while wheel/keyboard navigation can clear it so re-hovering the previous row works.
+struct FocusDedupe {
+    list: AtomicUsize,
+    item: AtomicU32,
+}
+
+impl FocusDedupe {
+    const fn new() -> Self {
+        Self { list: AtomicUsize::new(0), item: AtomicU32::new(u32::MAX) }
+    }
+
+    /// Records `(list, item)` and returns `true` only if it matches the immediately preceding request.
+    fn mark_and_was_repeat(&self, list: usize, item: i32) -> bool {
+        let id = item as u32;
+        let same_list = self.list.swap(list, Ordering::Relaxed) == list;
+        let same_item = self.item.swap(id, Ordering::Relaxed) == id;
+        if !(same_list && same_item) {
+            self.item.store(id, Ordering::Relaxed);
+        }
+        same_list && same_item
+    }
+
+    fn set(&self, list: usize, item: i32) {
+        self.list.store(list, Ordering::Relaxed);
+        self.item.store(item as u32, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.list.store(0, Ordering::Relaxed);
+        self.item.store(u32::MAX, Ordering::Relaxed);
+    }
+}
+
+/// Direction (-1 left, +1 right) for a plain click (without drag) on a Settings slider/value bar.
+pub(crate) fn slider_click_dir(px: f32, x0: f32, width: f32) -> i32 {
+    if !px.is_finite() || !x0.is_finite() || !width.is_finite() || width <= 1.0 {
+        return 1;
+    }
+    if px < x0 + width * 0.5 { -1 } else { 1 }
+}
+
+/// Whole steps to emit during a horizontal slider drag.
+pub(crate) fn slider_drag_steps(px: f32, anchor: f32, step: f32) -> i32 {
+    if !px.is_finite() || !anchor.is_finite() || !step.is_finite() || step <= 0.0 {
+        return 0;
+    }
+    ((px - anchor) / step) as i32
+}
+
+#[cfg(not(test))]
+pub use imp::*;
+
+#[cfg(not(test))]
+mod imp {
+use super::{FocusDedupe, MIN_OPEN_MS, STEADY_MS, slider_click_dir, slider_drag_steps};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -60,10 +123,6 @@ const PROLOGUES: [(usize, [u8; 8]); 11] = [
     (MGR_SET_TARGET, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
 ];
 
-/// A menu has held still this long before the pointer moves its focus (screens being built).
-const STEADY_MS: u64 = 120;
-/// ... and has been open this long.
-const MIN_OPEN_MS: u64 = 150;
 /// After a wheel notch the hover waits until the pointer moves this far (share of the window).
 const WHEEL_LOCK_MOVE: f32 = 0.012;
 
@@ -93,9 +152,8 @@ static FREE_SINCE: AtomicU64 = AtomicU64::new(0);
 static SIG: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static SIG_SINCE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static LAST_PTR: [AtomicU64; 16] = [const { AtomicU64::new(u64::MAX) }; 16];
-/// The list and item last asked for (not asked again).
-static LAST_LIST: AtomicUsize = AtomicUsize::new(0);
-static LAST_ITEM: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The list and item last asked for (cleared on wheel/keyboard nav so re-hovering works).
+static LAST_FOCUS: FocusDedupe = FocusDedupe::new();
 pub static WALKS: AtomicU64 = AtomicU64::new(0);
 pub static FOCUS_MOVES: AtomicU64 = AtomicU64::new(0);
 
@@ -153,8 +211,11 @@ pub fn set_pointer(on: bool, x: f32, y: f32) {
         ACTIVE.store(false, Ordering::Relaxed);
         LOCKED.store(false, Ordering::Relaxed);
         ON_CONTROL.store(false, Ordering::Relaxed);
+        ON_SLIDER.store(false, Ordering::Relaxed);
+        SLIDER_MOVED.store(false, Ordering::Relaxed);
         DRAG.store(DRAG_NONE, Ordering::Relaxed);
         LR_STEPS.store(0, Ordering::Relaxed);
+        LAST_FOCUS.clear();
     }
 }
 
@@ -169,6 +230,17 @@ pub fn on_control() -> bool {
     installed() && (ON_CONTROL.load(Ordering::Relaxed) || DRAG.load(Ordering::Relaxed) != DRAG_NONE)
 }
 
+/// Whether the pointer is directly over a Settings `<` / `>` arrow or slider bar (so mouse wheel
+/// can step that control directly without scrolling the list away).
+pub fn on_slider() -> bool {
+    installed() && ON_SLIDER.load(Ordering::Relaxed)
+}
+
+/// Clears the hover focus deduplication cache (call when keyboard navigation moves menu focus).
+pub fn clear_focus_cache() {
+    LAST_FOCUS.clear();
+}
+
 /// Left / right steps the Settings controls asked for (negative: left). The step presses the native
 /// Left / Right keys for them, one at a time.
 pub fn take_lr() -> i32 {
@@ -181,10 +253,12 @@ pub fn click_allowed() -> bool {
     !installed() || !ACTIVE.load(Ordering::Relaxed) || ON_ITEM.load(Ordering::Relaxed)
 }
 
-/// The wheel moved the selection: the hover keeps off until the pointer moves away from here.
+/// The wheel moved the selection: the hover keeps off until the pointer moves away from here,
+/// and clears the focus cache so re-hovering the previous row always refocuses it.
 pub fn wheel_moved() {
     // The selection was picked on purpose: a click takes it wherever the pointer is.
     ON_ITEM.store(true, Ordering::Relaxed);
+    LAST_FOCUS.clear();
     LOCK_X.store(PX.load(Ordering::Relaxed), Ordering::Relaxed);
     LOCK_Y.store(PY.load(Ordering::Relaxed), Ordering::Relaxed);
     LOCKED.store(true, Ordering::Release);
@@ -280,6 +354,8 @@ fn frame(base: usize) {
     }
     if !settings {
         ON_CONTROL.store(false, Ordering::Relaxed);
+        ON_SLIDER.store(false, Ordering::Relaxed);
+        SLIDER_MOVED.store(false, Ordering::Relaxed);
         DRAG.store(DRAG_NONE, Ordering::Relaxed);
     }
     PREV_BUTTON.store(BUTTON.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -815,10 +891,7 @@ fn walk(base: usize, i: usize, entries: &[(usize, usize)], now: u64, nx: f32, ny
                 // The list's current item (+0x19C controller / +0x190 manager) and its request
                 // (+0x180 / +0x178, then -1): written, then the game's ProcessFocus takes it.
                 let (cur, req) = if mgr { (0x190, 0x178) } else { (0x19C, 0x180) };
-                let repeat = LAST_LIST.swap(list, Ordering::Relaxed) == list && LAST_ITEM.swap(id as u32, Ordering::Relaxed) == id as u32;
-                if !repeat {
-                    LAST_ITEM.store(id as u32, Ordering::Relaxed);
-                }
+                let repeat = LAST_FOCUS.mark_and_was_repeat(list, id);
                 if !repeat && r32(list + cur) as i32 != id {
                     ((list + req) as *mut u32).write_unaligned(id as u32);
                     ((list + req + 4) as *mut u32).write_unaligned(u32::MAX);
@@ -864,17 +937,21 @@ static BUTTON: AtomicBool = AtomicBool::new(false);
 static PREV_BUTTON: AtomicBool = AtomicBool::new(false);
 /// The pointer is over a Settings control (the left button goes to it).
 static ON_CONTROL: AtomicBool = AtomicBool::new(false);
+/// The pointer is specifically over a Settings `<`/`>` arrow or slider bar (for wheel-over-slider).
+static ON_SLIDER: AtomicBool = AtomicBool::new(false);
 /// The pointer position the last hit test ran for.
 static CONTROL_PTR: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Left / right steps for the step to press (negative: left).
 static LR_STEPS: AtomicI32 = AtomicI32::new(0);
 /// What the held left button is doing: DRAG_*; an arrow's direction and next repeat; a slider's
-/// anchor x and pixels per step (f32 bits).
+/// anchor x, pixels per step (f32 bits), whether it dragged, and click-to-step fallback direction.
 static DRAG: AtomicU8 = AtomicU8::new(DRAG_NONE);
 static DRAG_DIR: AtomicI32 = AtomicI32::new(0);
 static DRAG_NEXT: AtomicU64 = AtomicU64::new(0);
 static SLIDER_X: AtomicU32 = AtomicU32::new(0);
 static SLIDER_STEP: AtomicU32 = AtomicU32::new(0);
+static SLIDER_MOVED: AtomicBool = AtomicBool::new(false);
+static SLIDER_CLICK_DIR: AtomicI32 = AtomicI32::new(0);
 
 #[derive(Clone, Copy)]
 struct SettingsList {
@@ -887,8 +964,8 @@ struct SettingsList {
 enum Hit {
     /// `<` (-1) or `>` (+1).
     Arrow(i32),
-    /// The value / slider bar, this wide (pixels).
-    Slider(f32),
+    /// The value / slider bar: left edge and width in UI pixels.
+    Slider { x0: f32, width: f32 },
 }
 
 /// The Settings list's dyn list: the viewport's only child, or the widget itself.
@@ -979,7 +1056,8 @@ fn row_hit(base: usize, w: usize, px: f32, py: f32, depth: usize) -> Option<Hit>
         if let Some([cx, cy, cw, ch]) = bounds(base, w) {
             let bar_end = left_x.unwrap_or(cx + cw);
             if px >= cx - 120.0 && px < bar_end && py >= cy && py <= cy + ch {
-                return Some(Hit::Slider((bar_end - cx).max(160.0)));
+                let x0 = cx - 120.0;
+                return Some(Hit::Slider { x0, width: (bar_end - x0).max(160.0) });
             }
         }
     }
@@ -994,7 +1072,7 @@ fn row_hit(base: usize, w: usize, px: f32, py: f32, depth: usize) -> Option<Hit>
         if visible(base, bar) {
             if let Some(r) = bounds(base, bar) {
                 if r[2] >= 180.0 && contains(r, px, py).is_some() {
-                    return Some(Hit::Slider(r[2]));
+                    return Some(Hit::Slider { x0: r[0], width: r[2] });
                 }
             }
         }
@@ -1018,8 +1096,7 @@ fn focus_item(base: usize, ctrl: usize, id: i32) {
     if r32(ctrl + 0x19C) as i32 == id {
         return;
     }
-    LAST_LIST.store(ctrl, Ordering::Relaxed);
-    LAST_ITEM.store(id as u32, Ordering::Relaxed);
+    LAST_FOCUS.set(ctrl, id);
     // SAFETY: the controller's request fields, then the game's ProcessFocus (prologue checked), as
     // the hover does.
     unsafe {
@@ -1060,7 +1137,13 @@ fn settings_controls(base: usize, entries: &[(usize, usize)], now: u64, nx: f32,
     let button = BUTTON.load(Ordering::Relaxed);
     let pressed = button && !PREV_BUTTON.load(Ordering::Relaxed);
     if !button {
-        DRAG.store(DRAG_NONE, Ordering::Relaxed);
+        let prev_drag = DRAG.swap(DRAG_NONE, Ordering::Relaxed);
+        if prev_drag == DRAG_SLIDER && !SLIDER_MOVED.swap(false, Ordering::Relaxed) {
+            let dir = SLIDER_CLICK_DIR.load(Ordering::Relaxed);
+            if dir != 0 {
+                LR_STEPS.fetch_add(dir, Ordering::Relaxed);
+            }
+        }
     }
     let (px, py) = match bounds(base, top_root(list.root)) {
         Some([rx, ry, rw, rh]) => (rx + nx * rw, ry + ny * rh),
@@ -1085,6 +1168,7 @@ fn settings_controls(base: usize, entries: &[(usize, usize)], now: u64, nx: f32,
     }
     if DRAG.load(Ordering::Relaxed) == DRAG_NONE && (moved || pressed) {
         ON_CONTROL.store(on_track || hit.is_some(), Ordering::Relaxed);
+        ON_SLIDER.store(!on_track && hit.is_some(), Ordering::Relaxed);
     }
     if pressed {
         if on_track {
@@ -1098,9 +1182,11 @@ fn settings_controls(base: usize, entries: &[(usize, usize)], now: u64, nx: f32,
                     DRAG_NEXT.store(now + ARROW_FIRST_MS, Ordering::Relaxed);
                     DRAG.store(DRAG_ARROW, Ordering::Relaxed);
                 }
-                Hit::Slider(width) => {
+                Hit::Slider { x0, width } => {
                     SLIDER_X.store(px.to_bits(), Ordering::Relaxed);
                     SLIDER_STEP.store((width / 10.0).clamp(18.0, 48.0).to_bits(), Ordering::Relaxed);
+                    SLIDER_MOVED.store(false, Ordering::Relaxed);
+                    SLIDER_CLICK_DIR.store(slider_click_dir(px, x0, width), Ordering::Relaxed);
                     DRAG.store(DRAG_SLIDER, Ordering::Relaxed);
                 }
             }
@@ -1117,8 +1203,9 @@ fn settings_controls(base: usize, entries: &[(usize, usize)], now: u64, nx: f32,
         DRAG_SLIDER => {
             let anchor = f32::from_bits(SLIDER_X.load(Ordering::Relaxed));
             let step = f32::from_bits(SLIDER_STEP.load(Ordering::Relaxed));
-            let steps = ((px - anchor) / step) as i32;
+            let steps = slider_drag_steps(px, anchor, step);
             if steps != 0 {
+                SLIDER_MOVED.store(true, Ordering::Relaxed);
                 SLIDER_X.store((anchor + steps as f32 * step).to_bits(), Ordering::Relaxed);
                 LR_STEPS.fetch_add(steps, Ordering::Relaxed);
             }
@@ -1287,4 +1374,40 @@ fn hud_visible(base: usize, hash: u32) -> bool {
 
 pub fn shop_open(base: usize) -> bool {
     hud_visible(base, HUD_SHOP)
+}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_cache_clears_after_wheel_so_rehovering_same_row_refocuses() {
+        let dedupe = FocusDedupe::new();
+        assert!(!dedupe.mark_and_was_repeat(0x1000, 3));
+        assert!(dedupe.mark_and_was_repeat(0x1000, 3), "steady pointer on same row does not spam");
+        // Wheel / keyboard navigation clears cache -> re-hovering row 3 must not be treated as repeat.
+        dedupe.clear();
+        assert!(!dedupe.mark_and_was_repeat(0x1000, 3));
+        assert!(!dedupe.mark_and_was_repeat(0x1000, 4));
+        dedupe.set(0x1000, 7);
+        assert!(dedupe.mark_and_was_repeat(0x1000, 7));
+    }
+
+    #[test]
+    fn slider_click_steps_by_half_and_drag_computes_whole_steps() {
+        assert_eq!(slider_click_dir(120.0, 100.0, 200.0), -1);
+        assert_eq!(slider_click_dir(250.0, 100.0, 200.0), 1);
+        assert_eq!(slider_click_dir(200.0, 100.0, 200.0), 1);
+        assert_eq!(slider_drag_steps(165.0, 100.0, 20.0), 3);
+        assert_eq!(slider_drag_steps(55.0, 100.0, 20.0), -2);
+        assert_eq!(slider_drag_steps(110.0, 100.0, 20.0), 0);
+        assert_eq!(slider_drag_steps(110.0, 100.0, 0.0), 0);
+    }
+
+    #[test]
+    fn hover_timing_constants_are_snappy() {
+        assert_eq!(STEADY_MS, 60);
+        assert_eq!(MIN_OPEN_MS, 80);
+    }
 }

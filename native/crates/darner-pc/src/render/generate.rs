@@ -277,7 +277,14 @@ pub(super) struct View {
 
 impl View {
     /// None: that is not the camera the upscaler's description (`planes`, `fov` in radians) was made of.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn of(camera: &Camera, planes: [f32; 2], fov: f32, inverted: bool) -> Option<View> {
+        Self::of_with(camera, planes, fov, inverted, false)
+    }
+
+    /// As [`Self::of`], also permitting an infinite far plane (`FFX_UPSCALE_ENABLE_DEPTH_INFINITE` or `f32::MAX`/`inf`)
+    /// when depth is inverted.
+    fn of_with(camera: &Camera, planes: [f32; 2], fov: f32, inverted: bool, infinite: bool) -> Option<View> {
         let [right, up, back, at] = camera.matrix.map(|row| [0, 1, 2].map(|i| f64::from(row[i])));
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let unit = |a| (dot(a, a) - 1.0).abs() < 0.02;
@@ -289,9 +296,13 @@ impl View {
         let ordered = |a: f32, b: f32| (f64::from(a.min(b)), f64::from(a.max(b)));
         let ((near, far), (least, most)) = (ordered(camera.near, camera.far), ordered(planes[0], planes[1]));
         let (angle, aspect) = (f64::from(camera.degrees).to_radians(), f64::from(camera.aspect));
-        let sane = near > 0.0 && far > near && far.is_finite() && angle > 0.01 && angle < 3.1 && aspect > 0.1 && aspect < 10.0;
+        let unbounded = |v: f64| !v.is_finite() || v >= f64::from(f32::MAX) * 0.5;
+        let infinite_far = infinite || unbounded(most) || unbounded(far);
+        let far_sane = if infinite_far { inverted } else { far > near && far.is_finite() };
+        let sane = near > 0.0 && far_sane && angle > 0.01 && angle < 3.1 && aspect > 0.1 && aspect < 10.0;
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(sane && close(near, least) && close(far, most) && close(angle, f64::from(fov))) {
+        let far_matches = infinite_far || close(far, most);
+        if !(sane && close(near, least) && far_matches && close(angle, f64::from(fov))) {
             return None;
         }
         let row = |a: [f64; 3], w| [a[0], a[1], a[2], w];
@@ -300,10 +311,15 @@ impl View {
         let from_world = [column(0), column(1), column(2), [-dot(at, right), -dot(at, up), -dot(at, back), 1.0]];
         // It looks down its third axis the other way.
         let (sx, sy) = (1.0 / ((angle / 2.0).tan() * aspect), 1.0 / (angle / 2.0).tan());
-        let (a, b) = if inverted { (near / (far - near), near * far / (far - near)) } else { (far / (near - far), near * far / (near - far)) };
+        let (a, b) = if inverted {
+            if infinite_far { (0.0, near) } else { (near / (far - near), near * far / (far - near)) }
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: angle as f32, aspect: aspect as f32 })
+        let stored_far = if infinite_far && !far.is_finite() { f32::INFINITY } else { far as f32 };
+        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: stored_far, fov: angle as f32, aspect: aspect as f32 })
     }
 
     /// From this one's screen to `other`'s.
@@ -316,6 +332,32 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+}
+
+/// Reads and validates the calling thread's current engine camera against the upscaler's planes/FOV.
+/// Returns `None` when no camera hook is installed or the viewport record does not match.
+pub(super) fn current_view(planes: [f32; 2], fov: f32, inverted: bool, infinite: bool) -> Option<View> {
+    let c = camera()?;
+    View::of_with(&c, planes, fov, inverted, infinite)
+}
+
+/// Detects a hard camera discontinuity shared by both temporal upscalers (FSR/DLSS) and Frame Generation:
+/// position teleport `> 25 m`, forward orientation snap `> 60 deg` (`fwd_dot < 0.5`, e.g. look-behind `C`
+/// or instant camera switch at identical FOV), roll flip `> 60 deg` (`up_dot < 0.5`), or non-finite axes.
+pub(super) fn hard_camera_cut(prev: &View, now: &View) -> bool {
+    const MAX_STEP_SQ: f32 = 25.0 * 25.0;
+    const MIN_AXIS_DOT: f32 = 0.5;
+    let [_, prev_up, prev_fwd, prev_at] = prev.axes();
+    let [_, now_up, now_fwd, now_at] = now.axes();
+    let dist_sq = (0..3).map(|i| (now_at[i] - prev_at[i]).powi(2)).sum::<f32>();
+    let fwd_dot = (0..3).map(|i| prev_fwd[i] * now_fwd[i]).sum::<f32>();
+    let up_dot = (0..3).map(|i| prev_up[i] * now_up[i]).sum::<f32>();
+    !dist_sq.is_finite()
+        || !fwd_dot.is_finite()
+        || !up_dot.is_finite()
+        || dist_sq > MAX_STEP_SQ
+        || fwd_dot < MIN_AXIS_DOT
+        || up_dot < MIN_AXIS_DOT
 }
 
 // ---- What a frame gives --------------------------------------------------------------------------------------------------------------------
@@ -359,7 +401,63 @@ pub(super) struct Inputs {
     pub(super) consumed: super::warp::ConsumedInput,
 }
 
-static COPIES: Mutex<Option<Arc<Copies>>> = Mutex::new(None);
+/// Additional per-frame upscaler metadata forwarded to FSR Frame Generation without altering [`Said`]/[`Inputs`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Extra {
+    /// Engine simulation delta (`ffxDispatchDescUpscale::frameTimeDelta`, ms).
+    pub(super) frame_ms: f32,
+    /// Whether the upscaler context uses `FFX_UPSCALE_ENABLE_DEPTH_INFINITE` (`1 << 4`).
+    pub(super) infinite: bool,
+    /// Maximum render dimensions (`maxRenderSize`) from the upscaler context so DRS does not recreate FG contexts.
+    /// `[0, 0]` falls back to per-frame `said.render`.
+    pub(super) max_render: [u32; 2],
+}
+
+/// Depth/motion-vector copy ring slots (`>= Pace::MOST + 1` so Frame N+1 recording cannot overwrite Frame N before FG `Prepare`).
+pub(super) const COPIES_RING: usize = 4;
+
+struct CopyRing {
+    slots: Vec<Arc<Copies>>,
+    next: usize,
+}
+
+impl CopyRing {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), next: 0 }
+    }
+
+    /// Acquires the oldest ring slot matching `of`, lazily growing up to [`COPIES_RING`] slots and retiring mismatched slots to `left`.
+    fn acquire(
+        &mut self,
+        of: [(u64, u32, i32); 2],
+        left: &mut Vec<(Instant, Arc<Copies>)>,
+        make: impl FnOnce() -> Result<Copies, String>,
+    ) -> Result<(Arc<Copies>, bool), String> {
+        if self.slots.iter().any(|c| c.of != of) {
+            self.retire(left);
+        }
+        if self.slots.len() < COPIES_RING {
+            let made = Arc::new(make()?);
+            let first = self.slots.is_empty();
+            self.slots.push(made.clone());
+            return Ok((made, first));
+        }
+        let slot = self.slots[self.next].clone();
+        self.next = (self.next + 1) % self.slots.len();
+        Ok((slot, false))
+    }
+
+    fn retire(&mut self, left: &mut Vec<(Instant, Arc<Copies>)>) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        left.extend(self.slots.drain(..).map(|old| (now, old)));
+        self.next = 0;
+    }
+}
+
+static COPIES: Mutex<CopyRing> = Mutex::new(CopyRing::new());
 /// Copies nobody makes any more, which lists on their way may still use.
 static LEFT: Mutex<Vec<(Instant, Arc<Copies>)>> = Mutex::new(Vec::new());
 
@@ -438,19 +536,20 @@ fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resourc
     // SAFETY: plain questions about live textures.
     let descs = [depth, vectors].map(|t| unsafe { t.GetDesc() });
     let of = descs.map(|d| (d.Width, d.Height, d.Format.0));
-    let mut now = held(&COPIES);
-    if let Some(copies) = now.as_ref().filter(|c| c.of == of) {
-        return Ok(copies.clone());
-    }
     let like = |d: &D3D12_RESOURCE_DESC| D3D12_RESOURCE_DESC1 {
         DepthOrArraySize: d.DepthOrArraySize,
         MipLevels: d.MipLevels,
         ..plain([d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
     };
-    let made = Arc::new(Copies { depth: texture(device, &like(&descs[0]))?, vectors: texture(device, &like(&descs[1]))?, of });
-    tracing::info!("copies of a frame's depth and movement (width, height, format): {of:?}");
-    held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
-    Ok(made)
+    let mut ring = held(&COPIES);
+    let mut left = held(&LEFT);
+    let (slot, first) = ring.acquire(of, &mut left, || {
+        Ok(Copies { depth: texture(device, &like(&descs[0]))?, vectors: texture(device, &like(&descs[1]))?, of })
+    })?;
+    if first {
+        tracing::info!("copies of a frame's depth and movement (width, height, format, ring {COPIES_RING}): {of:?}");
+    }
+    Ok(slot)
 }
 
 /// Copies the frame's depth and movements behind what is in `list`, which is open.
@@ -472,7 +571,13 @@ pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex
 
 /// The upscaler's work is in `list`, which is open: the frame's depth and movements are copied behind it. Nothing, if nobody wants them.
 /// [`recorded`] has to follow.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, said: Said) -> Option<Inputs> {
+    copied_with(list, depth, vectors, said, Extra::default())
+}
+
+/// As [`copied`], with per-frame [`Extra`] metadata (`frame_ms`, `infinite`). [`recorded_with`] has to follow.
+pub(super) fn copied_with(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, said: Said, extra: Extra) -> Option<Inputs> {
     if !matches!(wanted(), Ok(1..)) && super::streamline::wants() == 0 && !super::warp::wanted() {
         return None;
     }
@@ -484,7 +589,7 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
         }
     };
     let camera = camera();
-    let view = camera.as_ref().and_then(|c| View::of(c, said.planes, said.fov, said.inverted));
+    let view = camera.as_ref().and_then(|c| View::of_with(c, said.planes, said.fov, said.inverted, extra.infinite));
     static SAID: AtomicBool = AtomicBool::new(false);
     if view.is_none() && !SAID.swap(true, Relaxed) {
         tracing::warn!("frame generation: a frame without: the camera is not the one of the upscaler: {camera:?}, planes {:?}, angle {}", said.planes, said.fov);
@@ -496,35 +601,42 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
 /// What was gathered, on its way to a present.
 struct Way {
     /// By the number of the list it was recorded in.
-    pending: Vec<(u64, Inputs)>,
+    pending: Vec<(u64, Inputs, Extra)>,
     /// Its list went to the card, and no present took it yet.
-    ran: Option<Inputs>,
+    ran: Option<(Inputs, Extra)>,
 }
 
 static WAY: Mutex<Way> = Mutex::new(Way { pending: Vec::new(), ran: None });
 static ANY: AtomicBool = AtomicBool::new(false);
 
 impl Way {
-    fn recorded(&mut self, list: u64, inputs: Inputs) {
+    fn recorded(&mut self, list: u64, inputs: Inputs, extra: Extra) {
         // (Lists that never go to the card leave theirs here.)
         if self.pending.len() >= 8 {
             self.pending.remove(0);
         }
-        self.pending.push((list, inputs));
+        self.pending.push((list, inputs, extra));
     }
 
     fn ran(&mut self, list: u64) {
-        let Some(i) = self.pending.iter().position(|&(of, _)| of == list) else { return };
-        let mut inputs = self.pending.remove(i).1;
-        // (Nobody showed the one before: that the picture has nothing before it still counts.)
-        inputs.said.reset |= self.ran.as_ref().is_some_and(|before| before.said.reset);
-        self.ran = Some(inputs);
+        let Some(i) = self.pending.iter().position(|&(of, _, _)| of == list) else { return };
+        let (_, mut inputs, extra) = self.pending.remove(i);
+        // Any frame that ran without being presented leaves FG's previous backbuffer one or more frames behind
+        // this frame's 1-frame motion vectors (and breaks `earlier_depth` reprojection); always force a clean reset.
+        inputs.said.reset |= self.ran.is_some();
+        self.ran = Some((inputs, extra));
     }
 }
 
 /// They were recorded in the list of this number.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn recorded(list: u64, inputs: Inputs) {
-    held(&WAY).recorded(list, inputs);
+    recorded_with(list, inputs, Extra::default());
+}
+
+/// As [`recorded`], carrying per-frame [`Extra`] metadata.
+pub(super) fn recorded_with(list: u64, inputs: Inputs, extra: Extra) {
+    held(&WAY).recorded(list, inputs, extra);
     ANY.store(true, Release);
 }
 
@@ -540,6 +652,11 @@ pub(super) fn ran(list: u64) {
 
 /// What the frame that is shown now is made of; none: nothing was made as large as the screen for it (a menu, a film, a load).
 pub(super) fn take() -> Option<Inputs> {
+    held(&WAY).ran.take().map(|(inputs, _)| inputs)
+}
+
+/// As [`take`], with the frame's [`Extra`] metadata for FSR Frame Generation.
+pub(super) fn take_with() -> Option<(Inputs, Extra)> {
     held(&WAY).ran.take()
 }
 
@@ -559,8 +676,9 @@ pub(super) fn let_go() {
 
 /// Nobody wants the copies; who still does has them made anew.
 pub(super) fn copies_go() {
-    let last = held(&COPIES).take();
-    held(&LEFT).extend(last.map(|old| (Instant::now(), old)));
+    let mut ring = held(&COPIES);
+    let mut left = held(&LEFT);
+    ring.retire(&mut left);
 }
 
 // ---- When each is shown --------------------------------------------------------------------------------------------------------------------
@@ -607,17 +725,43 @@ pub(super) struct Pace<T> {
     every: Duration,
     /// Where the steps of the last frame end.
     free: Option<Instant>,
+    /// When the last picture was emitted (`Next::Show`), preventing `<0.5x`-step double-taps on `late` catch-up.
+    last_shown: Option<Instant>,
+    /// Consecutive frames slower than `every` (distinguishes isolated hitches from sustained heavier scenes).
+    behind_streak: u32,
+    /// Consecutive calm frames (`<= every`) for `VCRR 2608160` 30-frame accelerated recovery.
+    calm_streak: u32,
+    /// Optional FreeSync / G-Sync VRR minimum inter-present floor (`1 / (refresh_hz - 3.0)`, e.g. `6.173 ms` @ `165 Hz`).
+    vrr_floor: Option<Duration>,
 }
 
 impl<T> Default for Pace<T> {
     fn default() -> Self {
-        Pace { turns: VecDeque::new(), last: None, every: Duration::ZERO, free: None }
+        Pace {
+            turns: VecDeque::new(),
+            last: None,
+            every: Duration::ZERO,
+            free: None,
+            last_shown: None,
+            behind_streak: 0,
+            calm_streak: 0,
+            vrr_floor: None,
+        }
     }
 }
 
 impl<T: Clone> Pace<T> {
     /// The most frames that wait. (The engine is two ahead of the card, and one is being shown.)
     pub(super) const MOST: usize = 3;
+    /// Maximum single-frame upward slowdown factor on `every` for isolated hitches (`VCRR 2608160`: `1.08 -> 1.04`).
+    pub(super) const MOST_SLOWDOWN: f64 = 1.04;
+    /// Calm-frame threshold after which `every` steps down faster toward equilibrium (`VCRR 2608160`: `60 -> 30`).
+    pub(super) const CALM_RECOVERY_FRAMES: u32 = 30;
+
+    /// Sets or clears the FreeSync / G-Sync VRR minimum inter-present floor (`6.173 ms` on `165 Hz`).
+    pub(super) fn set_vrr_floor(&mut self, floor: Option<Duration>) {
+        self.vrr_floor = floor;
+    }
 
     /// A frame with `each` pictures and its own; the card has made them at signal `made`. Where too many wait, the oldest is left out.
     pub(super) fn plan(&mut self, of: T, each: u32, made: u64) {
@@ -632,8 +776,14 @@ impl<T: Clone> Pace<T> {
     }
 
     /// Whether the card still makes something of what waits.
+    #[cfg(test)]
     pub(super) fn makes(&self) -> bool {
         self.turns.iter().any(|turn| turn.ready.is_none())
+    }
+
+    /// The earliest fence value the card has not yet reached among queued frames.
+    pub(super) fn pending_fence(&self) -> Option<u64> {
+        self.turns.iter().find(|turn| turn.ready.is_none()).map(|turn| turn.made)
     }
 
     /// The card has come to `done`.
@@ -641,23 +791,78 @@ impl<T: Clone> Pace<T> {
         for turn in self.turns.iter_mut().filter(|turn| turn.ready.is_none() && turn.made <= done) {
             turn.ready = Some(now);
             if let Some(last) = self.last.replace(now) {
+                let raw = now.saturating_duration_since(last);
+                // Two frames observed ready at the exact same instant say nothing about per-frame duration.
+                if raw.is_zero() {
+                    continue;
+                }
                 // (Neither a hitch nor two frames at once say how long the next takes.)
-                let took = now.saturating_duration_since(last).clamp(Duration::from_millis(4), Duration::from_millis(160));
-                self.every = if self.every.is_zero() { took } else { (self.every * 3 + took) / 4 };
+                let took = raw.clamp(Duration::from_millis(4), Duration::from_millis(160));
+                self.every = if self.every.is_zero() {
+                    (self.behind_streak, self.calm_streak) = (0, 0);
+                    took
+                } else if took > self.every {
+                    self.behind_streak = self.behind_streak.saturating_add(1);
+                    self.calm_streak = 0;
+                    let max_up = self.every.mul_f64(Self::MOST_SLOWDOWN);
+                    if self.behind_streak <= 2 {
+                        // Isolated hitch or brief 1-2 frame spike (`VCRR 2608160`): cap upward pull at `MOST_SLOWDOWN` (+4%)
+                        // so transient stutters never hold frame rates below equilibrium for seconds.
+                        ((self.every * 3 + took) / 4).min(max_up)
+                    } else if took > self.every * 2 {
+                        let capped = (self.every * 3) / 2;
+                        (self.every * 3 + capped) / 4
+                    } else {
+                        (self.every * 3 + took) / 4
+                    }
+                } else {
+                    self.behind_streak = 0;
+                    self.calm_streak = self.calm_streak.saturating_add(1);
+                    if took * 4 < self.every * 3 {
+                        // Sustained speedup (>25% faster, e.g. exiting a heavy scene or burst): recover quickly
+                        // so generated pictures are not scheduled behind the next real frame and dropped.
+                        (self.every + took) / 2
+                    } else if self.calm_streak >= Self::CALM_RECOVERY_FRAMES {
+                        // After 30 calm frames (`VCRR 2608160`), step down faster (`0.996` / 50% blend) toward `took`.
+                        ((self.every + took) / 2).min(self.every.mul_f64(0.996)).max(took)
+                    } else {
+                        (self.every * 3 + took) / 4
+                    }
+                };
             }
         }
         let behind = self.turns.get(1).and_then(|turn| turn.ready);
+        let sole_turn = self.turns.len() == 1;
+        let queue_full = self.turns.len() >= Self::MOST;
         let Some(turn) = self.turns.front_mut() else { return Next::Nothing };
         let Some(ready) = turn.ready else { return Next::Card };
         let (from, step) = *turn.from.get_or_insert_with(|| {
-            let step = self.every / (turn.each + 1);
-            // (Where the last frame's steps end, if that is no more than half a step from now: frames do not come as evenly as they are shown.)
-            let from = self.free.map_or(ready, |free| free.clamp(ready, ready + step / 2));
-            (from.max(now), step)
+            let raw_step = self.every / (turn.each + 1);
+            let step = self.vrr_floor.map_or(raw_step, |vrr| raw_step.max(vrr));
+            // When FG is active and no newer frame is queued at all, allow up to 3/4 of a step of
+            // alignment to `self.free` (up from 1/2) so early GPU completions don't bunch behind the previous Real frame.
+            // Keep the tighter 1/2-step bound whenever newer frames are queued so we never push into queue eviction.
+            let slack = if turn.each > 0 && sole_turn { (step * 3) / 4 } else { step / 2 };
+            let mut from = self.free.map_or(ready, |free| free.clamp(ready, ready + slack)).max(now);
+            if let Some((prev, vrr)) = self.last_shown.zip(self.vrr_floor) {
+                from = from.max(prev + vrr);
+            }
+            (from, step)
         });
         let at = from + step * turn.next;
         // (The frame behind it has waited for a step already: the engine's own is shown, and that one follows.)
         let late = behind.is_some_and(|ready| ready + step < now);
+        // Enforce a minimum inter-present floor (`3/8 step` when `!queue_full`, raised unconditionally to
+        // `vrr_floor` across all consecutive presents when FreeSync/G-Sync VRR ceiling guard is active so
+        // surplus generated frames skip via `late` instead of ever bursting above the display's VRR ceiling!).
+        let intra_gap = if !queue_full && turn.each > 0 && turn.next > 0 { (step * 3) / 8 } else { Duration::ZERO };
+        let min_gap = self.vrr_floor.map_or(intra_gap, |vrr| intra_gap.max(vrr));
+        if !min_gap.is_zero()
+            && let Some(floor) = self.last_shown.map(|prev| prev + min_gap)
+            && floor > now
+        {
+            return Next::At(if late { floor } else { at.max(floor) });
+        }
         if at > now && !late {
             return Next::At(at);
         }
@@ -667,17 +872,31 @@ impl<T: Clone> Pace<T> {
         }
         let (of, one) = (turn.of.clone(), if turn.next < turn.each { One::Generated(turn.next as usize) } else { One::Real });
         turn.next += 1;
+        self.last_shown = Some(now);
         if one == One::Real {
-            self.free = Some(from + step * (turn.each + 1));
+            let planned_end = from + step * (turn.each + 1);
+            self.free = Some(if late && !step.is_zero() { planned_end.min(now + step) } else { planned_end });
             self.turns.pop_front();
         }
         Next::Show(of, one)
     }
 
+    /// What is shown next, if nothing is left out for being late (`Darner 6f74e82` look-ahead composite).
+    pub(super) fn ahead(&self) -> Option<(T, One)> {
+        let turn = self.turns.front()?;
+        Some((turn.of.clone(), if turn.next < turn.each { One::Generated(turn.next as usize) } else { One::Real }))
+    }
+
+    /// True while the front queued frame has not yet anchored its presentation cadence (`turn.from.is_none()`),
+    /// so `paces()` can wait for its look-ahead composite on `front.queue` before anchoring `from` and presenting.
+    pub(super) fn front_unanchored(&self) -> bool {
+        self.turns.front().is_some_and(|turn| turn.from.is_none())
+    }
+
     /// Something else is shown now: the last frame that waits, whose own picture was not shown yet.
     pub(super) fn over(&mut self) -> Option<T> {
         let last = self.turns.pop_back().map(|turn| turn.of);
-        (self.last, self.free) = (None, None);
+        (self.last, self.free, self.last_shown, self.behind_streak, self.calm_streak) = (None, None, None, 0, 0);
         self.turns.clear();
         last
     }
@@ -686,3 +905,86 @@ impl<T: Clone> Pace<T> {
 #[cfg(test)]
 #[path = "generate_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod wave8_pace_tests {
+    use super::*;
+
+    #[test]
+    fn fg_pace_eliminates_sub_half_step_bunching_under_dynamic_jitter_and_late_catch_up() {
+        let start = Instant::now();
+        let mut pace = Pace::default();
+        // Warm up steady 20 ms real cadence (`every = 20 ms`, 2x FG -> `step = 10 ms`, `min_gap = 3.75 ms`).
+        for n in 1..=6u64 {
+            let t = start + Duration::from_millis(20 * n);
+            pace.plan(n, 0, n);
+            assert_eq!(pace.next(n, t), Next::Show(n, One::Real));
+        }
+        assert_eq!(pace.every, Duration::from_millis(20));
+
+        // Case 1: Early single-frame completion (`sole_turn`) aligns up to `3/4 step` to `self.free`
+        // instead of stopping at `1/2 step`. Frame 6 ended at `t = 120 ms` (`free = 140 ms`).
+        // Frame 7 (2x FG) arrives early at `t = 133 ms` (raw 13 ms -> fast-recovery `every = 16.5 ms`, `step = 8.25 ms`):
+        // old `1/2 step` would clamp at `133 + 4.125 = 137.125 ms`, while new `3/4 step` reaches `133 + 6.1875 = 139.1875 ms`!
+        let t_early = start + Duration::from_millis(133);
+        pace.plan(7, 1, 7);
+        assert_eq!(pace.next(7, t_early), Next::At(start + Duration::from_nanos(139_187_500)), "sole_turn allows 3/4-step alignment to free");
+        assert_eq!(pace.next(7, start + Duration::from_nanos(139_187_500)), Next::Show(7, One::Generated(0)));
+        assert_eq!(pace.next(7, start + Duration::from_nanos(147_437_500)), Next::Show(7, One::Real));
+
+        // Case 2: `late` catch-up right after `Generated(0)` enforces `min_gap = 3/8 step`
+        // instead of double-tapping `Real` `1 ms` behind `Generated(0)`.
+        let mut p2 = Pace::default();
+        for n in 1..=6u64 {
+            let t = start + Duration::from_millis(20 * n);
+            p2.plan(n, 0, n);
+            assert_eq!(p2.next(n, t), Next::Show(n, One::Real));
+        }
+        p2.plan(7, 1, 7);
+        p2.plan(8, 1, 8);
+        // Poll at `t = 136` observes BOTH 7 and 8 ready (`behind = Some(136)`): raw 16 ms -> `every = 19 ms`, `step = 9.5 ms`, `min_gap = 3.5625 ms`.
+        // `free = 140` delays 7's start to `140`.
+        assert_eq!(p2.next(8, start + Duration::from_millis(136)), Next::At(start + Duration::from_millis(140)));
+        // Show `Generated(0)` of 7 at `t = 145` (just before `late`, `136 + 9.5 = 145.5 ms`):
+        assert_eq!(p2.next(8, start + Duration::from_millis(145)), Next::Show(7, One::Generated(0)));
+        // 1 ms later (`t = 146`), `behind` (`136 + 9.5 < 146`) triggers `late == true`!
+        // Without `min_gap`, `Real` would double-tap 1 ms after `Generated(0)`; with `min_gap = 3.5625 ms`, it waits until `148.5625 ms`!
+        assert_eq!(p2.next(8, start + Duration::from_millis(146)), Next::At(start + Duration::from_nanos(148_562_500)));
+        assert_eq!(p2.next(8, start + Duration::from_nanos(148_562_500)), Next::Show(7, One::Real));
+
+        // Case 3: Stress test 80 realistic jittery 60 FPS frames (13..24 ms alternating early/late completions)
+        // at 2x FG (`each = 1`) and verify ZERO real frames dropped and ZERO sub-3/8-step double-taps!
+        let mut p3 = Pace::default();
+        let deltas_ms: [u64; 8] = [16, 22, 13, 19, 14, 24, 15, 17];
+        let mut made = Vec::new();
+        let mut acc = 0u64;
+        for i in 0..80usize {
+            acc += deltas_ms[i % deltas_ms.len()];
+            made.push(Duration::from_millis(acc));
+        }
+        let mut shown = Vec::new();
+        let mut planned = 0usize;
+        for tick in 0..20_000u32 {
+            let now = start + Duration::from_micros(100) * tick;
+            while planned < made.len() && (planned < 2 || start + made[planned - 2] <= now) {
+                p3.plan(planned as u64, 1, planned as u64 + 1);
+                planned += 1;
+            }
+            let done = made.iter().filter(|&&at| start + at <= now).count() as u64;
+            while let Next::Show(of, one) = p3.next(done, now) {
+                shown.push((of, one, (now - start).as_secs_f64() * 1000.0, p3.every.as_secs_f64() * 1000.0 / 2.0));
+            }
+        }
+        assert_eq!(shown.iter().filter(|s| s.1 == One::Real).count(), 80, "must never drop any real frame");
+        let bunched: Vec<_> = shown
+            .windows(2)
+            .skip(10)
+            .filter_map(|w| {
+                let gap = w[1].2 - w[0].2;
+                let floor_ms = w[1].3 * 0.375;
+                (w[0].1 != One::Real && w[1].1 == One::Real && gap + 0.15 < floor_ms).then_some((w[0].0, w[1].0, gap, floor_ms))
+            })
+            .collect();
+        assert!(bunched.is_empty(), "FG pace must produce zero <3/8-step Generated->Real double-taps: {bunched:?}");
+    }
+}

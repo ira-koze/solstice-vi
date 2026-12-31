@@ -10,12 +10,18 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For tests on this thread: [`VIEW_LIMIT`], whatever [`set_view_heap_limit`] said.
+    pub(crate) static TEST_VIEW_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
 pub const SAMPLER_SPACE: u32 = 0;
+/// First `SamplerDescriptorHeap` slot reserved for immediate console samplers under
+/// `DARNER_UNIFIED_BINDLESS=1` (64 slots `1984..2048` at the top of D3D12's 2,048-slot sampler
+/// heap, eliminating baked static samplers from Root Signatures).
+pub const UNIFIED_STATIC_SAMPLER_BASE: u32 = 1984;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
@@ -174,6 +180,21 @@ pub fn loop_report_entry(hash: u64, offset: u32) -> (u32, [u32; 4]) {
 }
 
 const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
+
+/// Compute shader `0x3e28ebd6128bd351` hangs RX 6000 (RDNA 2) GPUs unless its dynamic
+/// descriptor-heap handles keep `NonUniformResourceIndex = true`.
+/// Ported from Macko/hustler-amd Beta 5 (`ka1qux/clancy-larp d2050385`, GPL-3.0-or-later).
+pub(crate) const AMD_NONUNIFORM_HEAP_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
+
+/// Whether the current shader on this thread must force and preserve
+/// `NonUniformResourceIndex = true` on dynamic `createHandleFromHeap` calls.
+/// Scoped to RX 6000 (`Radeon::Rdna2`) per upstream `667a533f`: on later Radeon
+/// generations forcing non-uniform on `0x3e28ebd6128bd351` brings the driver down.
+#[inline]
+pub(crate) fn force_nonuniform_heap_for_current() -> bool {
+    super::radeon() == Some(super::Radeon::Rdna2)
+        && super::by_hash::current_hash() == AMD_NONUNIFORM_HEAP_PROGRAM
+}
 
 /// The program and loop offset of a loop report entry, if it is whole
 /// ([`loop_report_entry`]).
@@ -356,7 +377,7 @@ pub(crate) struct Tabled {
     pub register: u8,
     /// Properties of its handle ([`Shader::annotate`]): a view's shape and component type, a sampler's kind.
     props: (u32, u32),
-    handle: V,
+    pub(crate) handle: V,
 }
 
 /// The register classes of `dx.types.ResBind`.
@@ -381,6 +402,8 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// Console hardware VGPR allocation (`NativeProgram::vgprs`), used by AMD RDNA 2 Wave64 mesh fold.
+    pub vgprs: u16,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -404,6 +427,12 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV descriptor is globally coherent (`CoherentViews::All`).
+    pub coherent_views: bool,
+    /// Post-optimization per-UAV barrier-escape `globallycoherent` refinement (`CoherentViews::PerUav`).
+    pub coherent_views_per_uav: bool,
+    /// UAV handles accessed by explicit console non-atomic `glc` instructions.
+    pub glc_uav_handles: Vec<V>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -486,6 +515,7 @@ impl Shader {
             read_alone: false,
             prims: Vec::new(),
             mesh: None,
+            vgprs: 0,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -499,6 +529,9 @@ impl Shader {
             table_samplers: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
+            coherent_views_per_uav: false,
+            glc_uav_handles: Vec::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -737,7 +770,12 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        let props0 = if self.coherent_views {
+            11 | 0x1000 | 0x4000
+        } else {
+            11 | 0x1000
+        };
+        let h = self.annotate(block, h, props0, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
         h
@@ -768,7 +806,12 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let handle = self.annotate(block, h, props.0, props.1);
+        let props0 = if class == Class::Uav && self.coherent_views {
+            props.0 | 0x4000
+        } else {
+            props.0
+        };
+        let handle = self.annotate(block, h, props0, props.1);
         if class != Class::Sampler && props.0 & 0xff == 11 {
             self.flags |= flags::RAW_BUFFERS;
         }
@@ -812,6 +855,25 @@ impl Shader {
         (self.m.undef(p), Some(self.m.md_node(extra.to_vec())), false)
     }
 
+    /// The handle of global unified palette sampler `palette_idx` in
+    /// `SamplerDescriptorHeap[UNIFIED_STATIC_SAMPLER_BASE + palette_idx]`, emitted once in the
+    /// entry block and reused across blocks (`DARNER_UNIFIED_BINDLESS=1`).
+    pub fn unified_sampler_handle(&mut self, palette_idx: u32, is_cmp: bool) -> V {
+        let heap_slot = UNIFIED_STATIC_SAMPLER_BASE.saturating_add(palette_idx).min(2047);
+        if let Some(&(_, _, h)) = self
+            .sampler_handles
+            .iter()
+            .find(|&&(slot, c, _)| slot == heap_slot && c == is_cmp)
+        {
+            return h;
+        }
+        let cmp = if is_cmp { 0x8000 } else { 0 };
+        let idx = self.m.i32(heap_slot);
+        let h = self.heap_handle(self.entry, idx, true, false, (14 | cmp, 0));
+        self.sampler_handles.push((heap_slot, is_cmp, h));
+        h
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set), emitted once in the entry block and
     /// reused across blocks.
@@ -848,6 +910,12 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        // (bit 12: written; bit 14: coherent for the whole card)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
+        };
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
@@ -872,11 +940,27 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // (Asked before the index is one for all lanes: `set_radeon`.)
+        let nonuniform = nonuniform
+            || (!matches!(index, V::Const(_)) && force_nonuniform_heap_for_current());
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = {
+            #[cfg(test)]
+            {
+                TEST_VIEW_LIMIT
+                    .get()
+                    .unwrap_or_else(|| VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
+            }
+            #[cfg(not(test))]
+            {
+                VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        // (With [`super::lean`] as in the ready pack: the slots in the tables' lists are the host's own, and are not bounded there.)
-        let index = if !sampler && (limit == 0 || super::lean()) {
+        // (With [`super::lean`] as in the ready pack on NVIDIA: the slots in the tables' lists
+        // are the host's own, and are not bounded there. On AMD, always preserve the clamp so
+        // an out-of-bounds heap slot can never trigger a page fault / device removal.)
+        let index = if !sampler && (limit == 0 || (super::lean() && super::host_nvidia())) {
             index
         } else if !sampler {
             let null = self.m.i32(limit);
@@ -976,6 +1060,24 @@ impl Shader {
         }
     }
 
+    /// Wave 7C (`DARNER_AMD_FOLD_MESH=64`): folds high-VGPR (`vgprs > threshold`, default `64`)
+    /// 128-thread triangle mesh shaders into 2-pass 64-thread Wave64 groups on AMD, preserving
+    /// exact dynamic `meshexact` counts and hoisting group-uniform prefix loads outside the loop.
+    fn fold_mesh_amd(&mut self) {
+        let Some(vgpr_threshold) = super::amd_fold_mesh_threshold() else { return };
+        if vgpr_threshold > 0 && self.vgprs <= vgpr_threshold {
+            return;
+        }
+        let (Some(mesh), Some([128, 1, 1])) = (self.mesh, self.threads) else { return };
+        let alone = mesh.topology == 2
+            && self.lds_dwords == 0
+            && self.lds.is_none()
+            && self.wave_size.is_none_or(|w| w == 64);
+        if alone && self.m.lean_fold_mesh_with(2, 6, true, self.t.i32) {
+            self.threads = Some([64, 1, 1]);
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         if self.read_alone {
@@ -1002,8 +1104,19 @@ impl Shader {
         self.fix_user_data_size(ud_size);
         // `DARNER_FAST_FP` (`super::fast_fp`): `fast` where the writer may, the
         // position, depth, clip and cull outputs' cones kept strict (`bitcode::fastfp`).
-        if super::fast_fp() {
-            self.m.set_fast_fp(true);
+        // On AMD, use `safe_fast_fp` so zero LLVM `0x1f` fast-math flags are emitted
+        // (preventing RDNA 2 GI/RT NaN sparkles) while keeping NaN-safe hardware FP folds.
+        // Wave 8 (`amd_wave8_safe_fp`): also recover zero-NaN-risk `safe_fast_fp` (`FMad`
+        // contraction + strictly bounded folds, still zero `0x1f` flags) on non-`FINITE_PRODUCTS`
+        // AMD compute shaders under `DARNER_AMD_EXACT_CS=temporal`.
+        let fp_safe_alu = super::amd_finite_products_safe_alu();
+        if super::fast_fp() || super::amd_wave8_safe_fp() {
+            if super::host_amd() {
+                self.m.set_fast_fp(false);
+                self.m.set_safe_fast_fp(true);
+            } else {
+                self.m.set_fast_fp(true);
+            }
             let strict = self
                 .outputs
                 .iter()
@@ -1014,6 +1127,14 @@ impl Shader {
             if !super::lean() && super::class_cone() {
                 self.m.relax_products();
             }
+        } else if fp_safe_alu {
+            let strict = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| super::bitcode::strict_kind(u32::from(o.kind)))
+                .map(|(id, _)| id as u32);
+            self.m.set_strict_outputs(strict.collect());
         }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
@@ -1024,26 +1145,98 @@ impl Shader {
             let wave32 = self.threads.is_some() && self.mesh.is_none() && self.wave_size == Some(32);
             self.m.set_no_helper_lanes(!self.pixel);
             self.m.optimise_for(passes, wave32, super::host_amd());
-            if super::lean() {
+            // Honor `OPT_MORE_HELD` (`0xf0c91b4d2578f5bf`, `0xc1eee35dbc50a9ef`) on AMD: when
+            // `shader_opt()` stripped `MORE`, do not let `optimise_lean` or `optimise_amd_safe`
+            // rewrite values that those programs intentionally hold back from extra clean-up passes.
+            let run_lean = super::lean()
+                && (!super::host_amd() || passes & super::bitcode::opt::MORE != 0);
+            let run_amd_safe = !run_lean
+                && super::amd_safe_opt_enabled()
+                && passes & super::bitcode::opt::MORE != 0;
+            if run_lean {
                 self.m.optimise_lean(u32::MAX, self.threads.is_some() && self.mesh.is_none());
                 self.m.lean_divide();
             }
-            if super::lean() && passes & super::bitcode::opt::NARROW != 0 {
+            if run_lean && passes & super::bitcode::opt::NARROW != 0 {
                 self.m.drop_idle_wraps();
                 self.m.share_address_bounds();
                 self.m.lean_wraps_as_max();
             }
-            if super::lean() {
+            if run_lean {
                 self.fold_mesh();
+            }
+            let wave7 = super::amd_wave7_opt_enabled();
+            let wave8 = wave7 && super::amd_wave8_opt_enabled();
+            let wave10 = wave8 && super::amd_wave10_opt_enabled();
+            if run_amd_safe {
+                self.m.optimise_amd_safe(
+                    u32::MAX,
+                    passes & super::bitcode::opt::GUARDS != 0,
+                    wave7,
+                    wave8,
+                    wave10,
+                );
+                if fp_safe_alu {
+                    // Wave 19B (`CONVERTER = 10`): contract NaN-safe `FMad` (`v_fma_f32`, incl.
+                    // non-constant `fsub -> FMad`) on `FINITE_PRODUCTS` compute shaders WITHOUT
+                    // relaxing `v_mul_legacy_f32`, `zero_sign_ok`, or emitting LLVM `0x1f` flags.
+                    self.m.lean_contract_safe_fmad();
+                    self.m.lean_drop_dead();
+                }
+                if wave7 {
+                    self.m.lean_divide();
+                    if passes & super::bitcode::opt::NARROW != 0 {
+                        self.m.drop_idle_wraps();
+                        if super::lower::tables_active() {
+                            self.m.share_address_bounds();
+                        }
+                        self.m.lean_wraps_as_max();
+                    }
+                    if !self.pixel && passes & super::bitcode::opt::WAVE_UNIFORM != 0 {
+                        self.m.dedup_uniform_wave_first();
+                    }
+                    self.fold_mesh_amd();
+                }
+            }
+            if (run_lean || run_amd_safe)
+                && super::host_amd()
+                && passes & super::bitcode::opt::FOLD != 0
+                && self.m.branch_on_plain_conditions()
+                && passes & super::bitcode::opt::DEAD != 0
+            {
+                // Re-normalize any negated branch conditions introduced by lean/safe-opt passes
+                // on AMD (vodka #3969: AMD's compiler can invert branches on `xor i1 c, true`).
+                self.m.lean_drop_dead();
             }
             // Nothing but its colours comes of the program, so the tests before it leave what tests after it would: said to the host for
             // every such program of the pack, as the ready pack does. (Coverage, depth, the two bounded depths, stencil.)
-            if super::lean()
+            // Wave 7A Breakthrough B2: also unblock on pure color-only AMD pixel shaders (~7,672 PS).
+            let allow_early_depth = super::lean()
+                || (super::host_amd()
+                    && super::early_depth_on()
+                    && super::amd_early_depth_enabled());
+            if allow_early_depth
                 && self.pixel
                 && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
                 && self.m.lean_writes_outputs_alone()
             {
                 self.flags |= flags::EARLY_DEPTH;
+            }
+            // (Last: the clean-up knows such a read for one of a value all lanes have, and takes it out.)
+            if self.pixel && super::lower::heap_first_lane_enabled() {
+                let limit = {
+                    #[cfg(test)]
+                    {
+                        TEST_VIEW_LIMIT
+                            .get()
+                            .unwrap_or_else(|| VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
+                    }
+                    #[cfg(not(test))]
+                    {
+                        VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+                    }
+                };
+                self.m.views_of_the_first_lane(limit);
             }
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
@@ -1063,6 +1256,29 @@ impl Shader {
                 }
             }
         }
+        // Wave 7A Breakthrough A: run post-opt per-UAV barrier-escape `globallycoherent` analysis
+        // right before `dx.resources` metadata emission so `annotateHandle` and UAV metadata stay
+        // 100% in lockstep.
+        let (coh_roots, coh_tables) = if self.coherent_views {
+            (vec![true; self.root_uavs.len()], vec![true; self.table_uavs.len()])
+        } else if self.coherent_views_per_uav {
+            let table_handles: Vec<V> = self.table_uavs.iter().map(|t| t.handle).collect();
+            let (r, t, upgraded) = self.m.refine_uav_coherence(
+                &self.root_uavs,
+                &table_handles,
+                &self.glc_uav_handles,
+                self.t.props,
+            );
+            #[cfg(test)]
+            for (p0, p1) in upgraded {
+                record(|| format!("handle {p0:#x} {p1:#x}"));
+            }
+            #[cfg(not(test))]
+            let _ = upgraded;
+            (r, t)
+        } else {
+            (vec![false; self.root_uavs.len()], vec![false; self.table_uavs.len()])
+        };
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1202,8 +1418,17 @@ impl Shader {
                 let u = self.m.undef(p);
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                // (No second word of the same where it says no: every program for the other cards stays byte for byte what it was.)
+                let any_coherent = coh_roots.iter().any(|&c| c) || coh_tables.iter().any(|&c| c);
+                let yes = if any_coherent {
+                    let yes = self.m.bool(true);
+                    self.m.md_value(yes)
+                } else {
+                    no
+                };
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                    let coherent = if coh_roots[n] { yes } else { no };
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,
                     // rasterizer ordered, no extra properties.
@@ -1215,7 +1440,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         None,
@@ -1228,7 +1453,8 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
-                for t in self.table_uavs.clone() {
+                for (k, t) in self.table_uavs.clone().into_iter().enumerate() {
+                    let coherent = if coh_tables[k] { yes } else { no };
                     let (u, extra, raw) = self.table_element(&t, true);
                     let shape = t.props.0 & 0xff;
                     let ops = vec![
@@ -1239,7 +1465,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(t.register))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, shape)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         extra,
@@ -1366,6 +1592,8 @@ impl Shader {
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
         }
+        #[cfg(test)]
+        LAST_FINISH_FLAGS.set(self.flags);
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         let mut props = Vec::new();
@@ -1441,6 +1669,10 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`DARNER_JOIN_EDGES`: one exit block for a loop whose exits all lead to one join, as DXC writes them; before the latches are made one)
+        if super::join_edges_enabled() {
+            self.m.skip_empty_edges();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
@@ -1667,6 +1899,8 @@ thread_local! {
     /// While set ([`recording`]): the `dx.op` calls a translation on this
     /// thread emits, by name, and its handles' properties, in order.
     static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// Final `self.flags` emitted into `dx.entryPoints` by the most recent [`Shader::finish`] on this thread.
+    pub(crate) static LAST_FINISH_FLAGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

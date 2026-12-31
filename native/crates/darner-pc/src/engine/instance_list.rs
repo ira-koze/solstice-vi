@@ -76,21 +76,37 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// The records in a list whose next one goes to `next`, starting at `start`
+/// with room for `most`. A pointer that is not one of the list's (its memory
+/// was written over) counts as full.
+fn records_in(start: usize, most: usize, next: usize) -> usize {
+    match next.checked_sub(start) {
+        Some(bytes) if bytes.is_multiple_of(InstanceList::RECORD) => bytes / InstanceList::RECORD,
+        _ => most,
+    }
+}
+
+/// Active `(start, most)` for the visible-object list: `scene_queue`'s relocated
+/// 32 MiB block when active, otherwise the stock 47,500-entry array at `base + t.records`.
+fn active_records(t: &InstanceList, base: usize) -> (usize, usize) {
+    super::scene_queue::range().unwrap_or((base + t.records, t.most_records()))
+}
+
 /// The records in a list whose next one goes to `next`. A pointer that is
 /// not one of the list's (its memory was written over) counts as full.
+#[cfg(test)]
 fn records(t: &InstanceList, base: usize, next: usize) -> usize {
-    match next.checked_sub(base + t.records) {
-        Some(bytes) if bytes.is_multiple_of(InstanceList::RECORD) => bytes / InstanceList::RECORD,
-        _ => t.most_records(),
-    }
+    let (start, most) = active_records(t, base);
+    records_in(start, most, next)
 }
 
 /// Up to `wanted` records of the title's list.
 fn claim_records(t: &InstanceList, base: usize, wanted: usize) -> Option<Claim<'static>> {
-    Claim::take(&RECORDS, t.most_records(), wanted, || {
+    let (start, most) = active_records(t, base);
+    Claim::take(&RECORDS, most, wanted, || {
         // SAFETY: the title's pointer, in the mapped image and aligned; the
         // title changes it with whole stores and locked instructions.
-        records(t, base, unsafe { AtomicUsize::from_ptr((base + t.next) as *mut usize) }.load(SeqCst))
+        records_in(start, most, unsafe { AtomicUsize::from_ptr((base + t.next) as *mut usize) }.load(SeqCst))
     })
 }
 
@@ -179,7 +195,14 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
             return;
         }
     }
-    tracing::info!("hook: instance list guard on: room for {} records in {} batches", t.most_records(), t.most_batches());
+    let (start, most) = active_records(&t, base);
+    let relocated = super::scene_queue::range().is_some();
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        relocated,
+        "hook: instance list guard on: room for {most} records in {} batches",
+        t.most_batches()
+    );
 }
 
 #[cfg(test)]
@@ -352,5 +375,41 @@ mod tests {
         while batch(320) != 0 {}
         assert_eq!(next.load(SeqCst), end);
         assert_eq!((RECORDS.load(SeqCst), BATCHES.load(SeqCst)), (0, 0));
+    }
+
+    #[test]
+    fn wave13_1_relocated_scene_queue_counts_from_new_home_and_allows_past_stock_47500() {
+        let t = table();
+        const BASE: usize = 0x7ffd_1ea4_0000;
+        const HOLDS: usize = 1_048_448;
+        // Exercise both a heap relocated BELOW `base + t.records` and one relocated ABOVE it.
+        for home in [BASE - 0x1000_0000, BASE + 0x2000_0000] {
+            assert_eq!(records_in(home, HOLDS, home), 0);
+            assert_eq!(records_in(home, HOLDS, home + InstanceList::RECORD), 1);
+            assert_eq!(records_in(home, HOLDS, home + 50_000 * InstanceList::RECORD), 50_000);
+            assert_eq!(records_in(home, HOLDS, home + HOLDS * InstanceList::RECORD), HOLDS);
+            // Unrelated pointers (including the old stock array address) still clamp to `HOLDS` (never underflow).
+            assert!(records_in(home, HOLDS, 0) >= HOLDS);
+            assert!(records_in(home, HOLDS, home - InstanceList::RECORD) >= HOLDS);
+            assert!(records_in(home, HOLDS, home + 1) >= HOLDS);
+            assert!(records_in(home, HOLDS, BASE + t.records) >= HOLDS);
+
+            // Claiming records against the relocated range succeeds past stock 47,500 and stops cleanly at `HOLDS`.
+            let under_way = AtomicUsize::new(0);
+            let next_at_0 = Claim::take(&under_way, HOLDS, 320, || records_in(home, HOLDS, home)).unwrap();
+            assert_eq!(next_at_0.places, 320);
+            drop(next_at_0);
+
+            let past_stock = Claim::take(&under_way, HOLDS, 320, || records_in(home, HOLDS, home + 50_000 * InstanceList::RECORD)).unwrap();
+            assert_eq!(past_stock.places, 320);
+            drop(past_stock);
+
+            let near_end = Claim::take(&under_way, HOLDS, 320, || records_in(home, HOLDS, home + (HOLDS - 10) * InstanceList::RECORD)).unwrap();
+            assert_eq!(near_end.places, 10);
+            drop(near_end);
+
+            assert!(Claim::take(&under_way, HOLDS, 1, || records_in(home, HOLDS, home + HOLDS * InstanceList::RECORD)).is_none());
+            assert_eq!(under_way.load(Relaxed), 0);
+        }
     }
 }

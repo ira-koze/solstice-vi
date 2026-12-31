@@ -1349,12 +1349,18 @@ pub(crate) fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
     Some(storage.with_file_name("settings.ini"))
 }
 
-/// No output size chosen: the monitor's, where it is smaller than the title's 3840x2160. As a classic start does it, for one of the native program,
-/// which reads the same file.
+/// Fits `settings.ini` to the connected monitor (and heals oversized resolutions or legacy
+/// `texture_detail` aliases even when `resolution_fitted = 1` is already recorded), before the
+/// native program starts and reads the same file.
 #[cfg(windows)]
 pub(crate) fn fit_native_to_monitor(settings: &Path) {
     let small = darner_hle::settings::chosen_console(settings).unwrap_or_else(|| matches!(console_by_card(), Console::SeriesS));
-    darner_hle::settings::fit_resolution_to_monitor(settings, small, monitor_size());
+    fit_native_to_monitor_size(settings, small, monitor_size());
+}
+
+#[cfg(any(windows, test))]
+fn fit_native_to_monitor_size(settings: &Path, series_s: bool, monitor: Option<(u32, u32)>) {
+    darner_hle::settings::fit_resolution_to_monitor(settings, series_s, monitor);
 }
 
 /// Apply the title settings used by the preload before selecting a device or
@@ -1647,7 +1653,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
 /// texture size; the base drops every streamed texture alike).
 fn texture_quality_levels(value: Option<&str>) -> Option<&'static str> {
     match value?.trim().to_ascii_lowercase().as_str() {
-        "full" => Some("0"),
+        "full" | "max" => Some("0"),
         "high" | "medium" | "half" => Some("1"),
         "low" => Some("2"),
         _ => None,
@@ -1660,9 +1666,40 @@ fn darners_texture_quality_maps_to_levels_down() {
     assert_eq!(texture_quality_levels(None), None);
     assert_eq!(texture_quality_levels(Some("")), None);
     assert_eq!(texture_quality_levels(Some("Full")), Some("0"));
+    assert_eq!(texture_quality_levels(Some("max")), Some("0"));
     assert_eq!(texture_quality_levels(Some("high")), Some("1"));
     assert_eq!(texture_quality_levels(Some("half")), Some("1"));
     assert_eq!(texture_quality_levels(Some(" low ")), Some("2"));
+}
+
+#[cfg(test)]
+#[test]
+fn native_monitor_fit_heals_stale_oversized_resolution_and_legacy_texture_detail() {
+    if std::env::var_os("DARNER_RESOLUTION").is_some() || std::env::var_os("DARNER_ALLOW_SUPERSAMPLE").is_some() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("darner-run-fit-native-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.ini");
+    std::fs::write(dir.join("menu_style.ini"), "resolution_fitted = 1\n").unwrap();
+    std::fs::write(&settings, "[picture]\nresolution = 2560x1440\ntexture_detail = max\n").unwrap();
+
+    fit_native_to_monitor_size(&settings, false, Some((1920, 1080)));
+
+    assert_eq!(darner_hle::settings::layer_value(&settings, "resolution").as_deref(), Some("1920x1080"));
+    assert_eq!(darner_hle::settings::layer_value(&settings, "texture_detail").as_deref(), Some("full"));
+
+    // Respect DARNER_ALLOW_SUPERSAMPLE = 1 in menu_style.ini while still normalizing texture_detail = high.
+    std::fs::write(dir.join("menu_style.ini"), "resolution_fitted = 1\nDARNER_ALLOW_SUPERSAMPLE = 1\n").unwrap();
+    std::fs::write(&settings, "[picture]\nresolution = 2560x1440\ntexture_detail = high\n").unwrap();
+
+    fit_native_to_monitor_size(&settings, false, Some((1920, 1080)));
+
+    assert_eq!(darner_hle::settings::layer_value(&settings, "resolution").as_deref(), Some("2560x1440"));
+    assert_eq!(darner_hle::settings::layer_value(&settings, "texture_detail").as_deref(), Some("1 level down"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every value a row of F1 can keep reaches the start, and the row's default sets nothing: a

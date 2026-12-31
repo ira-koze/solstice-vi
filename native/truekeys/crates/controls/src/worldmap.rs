@@ -82,6 +82,13 @@ static ZOOM_PENDING: AtomicU32 = AtomicU32::new(0);
 static ZOOM_OUT: AtomicU32 = AtomicU32::new(0);
 /// When the map update last eased the zoom (ms; 0: not yet).
 static ZOOM_AT: AtomicU64 = AtomicU64::new(0);
+/// Locked screen-space pivot (0..1) captured when a scroll notch arrives so moving the mouse while
+/// the 60 ms zoom ease settles never drifts the map sideways.
+static ZOOM_PIVOT_X: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ZOOM_PIVOT_Y: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ZOOM_PIVOT_ON: AtomicU32 = AtomicU32::new(0);
+/// Whether the map camera is currently showing an interior view (`camera + 0x3CC != 0`).
+static INTERIOR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The mouse's point on the map (0..1 each way), f32 bits; and whether the mouse moved since the
 /// map opened (until then the map keeps its own centred cursor).
 static CURSOR_X: AtomicU32 = AtomicU32::new(0x3F00_0000); // 0.5
@@ -144,10 +151,30 @@ pub fn pan(x: f32, y: f32) {
 }
 
 /// Zooms by `notches` wheel notches (+ in; a fraction for a high-resolution wheel), eased in by the
-/// next map updates.
+/// next map updates about the current cursor or center.
 pub fn zoom(notches: f32) {
     if !notches.is_finite() || notches == 0.0 {
         return;
+    }
+    ZOOM_PIVOT_ON.store(0, Ordering::Release);
+    if notches < 0.0 {
+        ZOOM_OUT.store(1, Ordering::Release);
+    }
+    let _ = ZOOM_PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+        Some((f32::from_bits(bits) + notches).clamp(-12.0, 12.0).to_bits())
+    });
+}
+
+/// Zooms by `notches` while locking the zoom pivot to screen share `(x, y)` (0..1 each way) across
+/// the full ease-out curve so subsequent mouse motion never warps the target sideways.
+pub fn zoom_at(notches: f32, x: f32, y: f32) {
+    if !notches.is_finite() || notches == 0.0 {
+        return;
+    }
+    if x.is_finite() && y.is_finite() {
+        ZOOM_PIVOT_X.store(x.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        ZOOM_PIVOT_Y.store(y.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        ZOOM_PIVOT_ON.store(1, Ordering::Release);
     }
     if notches < 0.0 {
         ZOOM_OUT.store(1, Ordering::Release);
@@ -155,6 +182,33 @@ pub fn zoom(notches: f32) {
     let _ = ZOOM_PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
         Some((f32::from_bits(bits) + notches).clamp(-12.0, 12.0).to_bits())
     });
+}
+
+/// Current locked zoom pivot, if a cursor-anchored scroll ease is in progress.
+fn zoom_pivot() -> Option<Vec4> {
+    (ZOOM_PIVOT_ON.load(Ordering::Acquire) != 0).then(|| {
+        Vec4([
+            f32::from_bits(ZOOM_PIVOT_X.load(Ordering::Relaxed)),
+            f32::from_bits(ZOOM_PIVOT_Y.load(Ordering::Relaxed)),
+            0.0,
+            0.0,
+        ])
+    })
+}
+
+/// Current map cursor in normalized screen shares (0..1), once active on the open map.
+pub fn cursor_pos_norm() -> Option<(f32, f32)> {
+    (CURSOR_ON.load(Ordering::Acquire) != 0).then(|| {
+        (
+            f32::from_bits(CURSOR_X.load(Ordering::Relaxed)),
+            f32::from_bits(CURSOR_Y.load(Ordering::Relaxed)),
+        )
+    })
+}
+
+/// Whether the map is currently in an interior view (edge panning is suppressed there).
+pub fn interior_open() -> bool {
+    INTERIOR.load(Ordering::Relaxed)
 }
 
 /// The part of `pending` notches to zoom now, `dt_ms` after the last step: an ease-out with
@@ -243,6 +297,7 @@ pub fn reset_cursor() {
     CURSOR_X.store(0.5f32.to_bits(), Ordering::Relaxed);
     CURSOR_Y.store(0.5f32.to_bits(), Ordering::Relaxed);
     CURSOR_ON.store(0, Ordering::Release);
+    ZOOM_PIVOT_ON.store(0, Ordering::Release);
 }
 
 fn cursor() -> Option<Vec4> {
@@ -260,6 +315,7 @@ pub fn clear() {
     ZOOM_PENDING.store(0, Ordering::Relaxed);
     ZOOM_OUT.store(0, Ordering::Relaxed);
     ZOOM_AT.store(0, Ordering::Relaxed);
+    INTERIOR.store(false, Ordering::Relaxed);
 }
 
 /// A view move of (`right`, `down`) screen pixels as a change of the camera's target: screen right
@@ -335,10 +391,12 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
     let last = ZOOM_AT.swap(now, Ordering::AcqRel);
     let dt = if last == 0 { 16 } else { now.saturating_sub(last).min(100) };
     let mut step = 0.0f32;
+    let mut remaining = 0.0f32;
     let _ = ZOOM_PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
         let pending = f32::from_bits(bits);
         step = zoom_step(pending, dt);
-        Some((pending - step).to_bits())
+        remaining = pending - step;
+        Some(remaining.to_bits())
     });
     let backing_out = ZOOM_OUT.swap(0, Ordering::AcqRel) != 0;
     let mut moved = false;
@@ -381,6 +439,7 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
         set(handler, &at);
     }
     let interior = ((camera + 0x3CC) as *const u8).read() != 0;
+    INTERIOR.store(interior, Ordering::Relaxed);
     if backing_out && interior {
         // Wheel down in an interior's view: back out to the world map, as the pad does.
         let manager = ((base + MANAGER) as *const usize).read_unaligned();
@@ -398,12 +457,16 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
     if interior {
         // The interior's view has its own zoom: nothing queued carries over.
         ZOOM_PENDING.store(0, Ordering::Relaxed);
+        ZOOM_PIVOT_ON.store(0, Ordering::Release);
     } else if step != 0.0 {
         stop_easing(camera);
         let factor = exp(step * NOTCH_LN);
-        let about = cursor().unwrap_or(Vec4([0.5, 0.5, 0.0, 0.0]));
+        let about = zoom_pivot().or_else(cursor).unwrap_or(Vec4([0.5, 0.5, 0.0, 0.0]));
         let zoom_about: unsafe extern "system" fn(usize, f32, *const Vec4) -> u8 = core::mem::transmute(base + ZOOM_ABOUT);
         zoom_about(camera, factor, &about);
+        if remaining == 0.0 {
+            ZOOM_PIVOT_ON.store(0, Ordering::Release);
+        }
         moved = true;
     }
     if moved {
@@ -475,6 +538,135 @@ pub fn keyboard_pan_step(x: i32, y: i32, elapsed_ms: u64, dt_ms: u64, speed: f32
     let diagonal = if x != 0 && y != 0 { core::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
     let distance = speed * dt_ms as f32 / 1000.0 * (0.25 + 0.75 * ramp) * diagonal;
     (x as f32 * distance, y as f32 * distance)
+}
+
+/// Pausing longer than this before releasing a map drag cancels flick momentum cleanly.
+const MOMENTUM_PAUSE_CUTOFF_MS: u64 = 75;
+/// Exponential damping rate (1/s) for map drag flick glide (~95% settled in ~460 ms).
+const MOMENTUM_DECAY_PER_SEC: f32 = 6.5;
+const MOMENTUM_MAX_SPEED: f32 = 3.2;
+const MOMENTUM_STOP_SPEED_SQ: f32 = 0.0004;
+const MOMENTUM_SMOOTH: f32 = 0.45;
+
+/// Framerate-independent map drag flick inertia (in normalized screen shares/sec).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MapMomentum {
+    vx: f32,
+    vy: f32,
+    active: bool,
+    last_move_ms: u64,
+}
+
+impl MapMomentum {
+    pub fn record(&mut self, dx_norm: f32, dy_norm: f32, dt_ms: u64, now_ms: u64) {
+        self.active = false;
+        if dt_ms == 0 || !dx_norm.is_finite() || !dy_norm.is_finite() || (dx_norm == 0.0 && dy_norm == 0.0) {
+            return;
+        }
+        let dt_s = (dt_ms as f32 / 1000.0).clamp(0.001, 0.1);
+        let ivx = (dx_norm / dt_s).clamp(-MOMENTUM_MAX_SPEED, MOMENTUM_MAX_SPEED);
+        let ivy = (dy_norm / dt_s).clamp(-MOMENTUM_MAX_SPEED, MOMENTUM_MAX_SPEED);
+        if self.last_move_ms == 0 || now_ms.saturating_sub(self.last_move_ms) > MOMENTUM_PAUSE_CUTOFF_MS {
+            self.vx = ivx;
+            self.vy = ivy;
+        } else {
+            self.vx += (ivx - self.vx) * MOMENTUM_SMOOTH;
+            self.vy += (ivy - self.vy) * MOMENTUM_SMOOTH;
+        }
+        self.last_move_ms = now_ms;
+    }
+
+    pub fn release(&mut self, now_ms: u64) {
+        if self.last_move_ms != 0
+            && now_ms.saturating_sub(self.last_move_ms) <= MOMENTUM_PAUSE_CUTOFF_MS
+            && (self.vx * self.vx + self.vy * self.vy) >= MOMENTUM_STOP_SPEED_SQ
+        {
+            self.active = true;
+        } else {
+            self.stop();
+        }
+    }
+
+    pub fn step(&mut self, dt_ms: u64) -> Option<(f32, f32)> {
+        if !self.active || dt_ms == 0 {
+            return None;
+        }
+        let dt_s = (dt_ms as f32 / 1000.0).min(0.1);
+        let step = (self.vx * dt_s, self.vy * dt_s);
+        let decay = exp(-MOMENTUM_DECAY_PER_SEC * dt_s);
+        self.vx *= decay;
+        self.vy *= decay;
+        if self.vx * self.vx + self.vy * self.vy < MOMENTUM_STOP_SPEED_SQ {
+            self.stop();
+        }
+        Some(step)
+    }
+
+    pub fn stop(&mut self) {
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.active = false;
+        self.last_move_ms = 0;
+    }
+
+    #[cfg(test)]
+    pub fn active(&self) -> bool {
+        self.active
+    }
+}
+
+/// Converts a normalized screen-share flick step into camera-target pan pixels (1920x1080 space).
+/// Dragging mouse right (+x) moves the map surface right, so the camera target pans left (-x)
+/// unless `drag_invert` flips the direction.
+pub fn momentum_pan_pixels(dx_norm: f32, dy_norm: f32, drag_invert: bool) -> (f32, f32) {
+    let sign = if drag_invert { 1.0 } else { -1.0 };
+    (dx_norm * 1920.0 * sign, dy_norm * 1080.0 * sign)
+}
+
+/// Screen-edge band (share of client width/height) that activates smooth RTS-style map edge panning.
+pub const EDGE_PAN_MARGIN: f32 = 0.025;
+
+/// Computes one smooth quadratic edge-pan step (in screen pixels) when cursor `(nx, ny)` in `0..=1`
+/// sits inside [`EDGE_PAN_MARGIN`] of a screen border. Diagonals are normalized so corners pan at
+/// the same speed as edges.
+pub fn edge_pan_step(nx: f32, ny: f32, dt_ms: u64, speed: f32) -> (f32, f32) {
+    if !nx.is_finite() || !ny.is_finite() || !speed.is_finite() || speed <= 0.0 || dt_ms == 0 {
+        return (0.0, 0.0);
+    }
+    let axis = |v: f32| -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v < EDGE_PAN_MARGIN {
+            let t = ((EDGE_PAN_MARGIN - v) / EDGE_PAN_MARGIN).clamp(0.0, 1.0);
+            -(0.20 + 0.80 * t * t)
+        } else if v > 1.0 - EDGE_PAN_MARGIN {
+            let t = ((v - (1.0 - EDGE_PAN_MARGIN)) / EDGE_PAN_MARGIN).clamp(0.0, 1.0);
+            0.20 + 0.80 * t * t
+        } else {
+            0.0
+        }
+    };
+    let (mut ex, mut ey) = (axis(nx), axis(ny));
+    if ex == 0.0 && ey == 0.0 {
+        return (0.0, 0.0);
+    }
+    let len2 = ex * ex + ey * ey;
+    if len2 > 1.0 {
+        // Newton sqrt (no_std).
+        let mut r = f32::from_bits((len2.to_bits() >> 1) + 0x1FBD_1DF5);
+        for _ in 0..3 {
+            r = 0.5 * (r + len2 / r);
+        }
+        ex /= r;
+        ey /= r;
+    }
+    let dist = speed * (dt_ms.min(100) as f32 / 1000.0);
+    (ex * dist, ey * dist)
+}
+
+/// DPI-safe click-vs-drag threshold measured in 1920x1080-normalized screen pixels.
+pub fn exceeds_click_slop(anchor: (f32, f32), current: (f32, f32), slop_px: i32) -> bool {
+    let moved = (current.0 - anchor.0).abs() * 1920.0 + (current.1 - anchor.1).abs() * 1080.0;
+    moved > slop_px.max(0) as f32
 }
 
 #[cfg(test)]
@@ -553,5 +745,74 @@ mod tests {
     fn heading_turns_the_move() {
         let (x, y) = world_delta(10.0, 0.0, 90.0, 1.0, 1.0);
         assert!(x.abs() < 1e-3 && (y - 10.0).abs() < 1e-3, "{x} {y}");
+    }
+
+    #[test]
+    fn map_momentum_glides_on_flick_and_cancels_on_pause() {
+        let mut m = super::MapMomentum::default();
+        m.record(0.02, -0.01, 16, 1000);
+        m.record(0.02, -0.01, 16, 1016);
+        m.release(1020);
+        assert!(m.active());
+        let first = m.step(16).expect("first glide step");
+        assert!(first.0 > 0.0 && first.1 < 0.0);
+        let second = m.step(16).expect("second glide step");
+        assert!(second.0 < first.0, "velocity decays smoothly");
+        for _ in 0..80 {
+            let _ = m.step(16);
+        }
+        assert!(!m.active(), "momentum settles cleanly to zero");
+
+        // Pausing > 75 ms before release disables inertia.
+        let mut paused = super::MapMomentum::default();
+        paused.record(0.03, 0.0, 16, 2000);
+        paused.release(2080);
+        assert!(!paused.active());
+        assert_eq!(paused.step(16), None);
+    }
+
+    #[test]
+    fn momentum_pan_sign_and_dpi_safe_click_slop() {
+        assert_eq!(super::momentum_pan_pixels(0.1, -0.1, false), (-192.0, 108.0));
+        assert_eq!(super::momentum_pan_pixels(0.1, -0.1, true), (192.0, -108.0));
+        // 10 px move on 1080p stays below 30 px slop regardless of mouse DPI.
+        assert!(!super::exceeds_click_slop((0.5, 0.5), (0.5 + 10.0 / 1920.0, 0.5), 30));
+        // 35 px move triggers drag.
+        assert!(super::exceeds_click_slop((0.5, 0.5), (0.5 + 35.0 / 1920.0, 0.5), 30));
+    }
+
+    #[test]
+    fn edge_pan_ramps_quadratically_and_normalizes_corners() {
+        // Interior of screen produces zero edge pan.
+        assert_eq!(super::edge_pan_step(0.5, 0.5, 20, 450.0), (0.0, 0.0));
+        assert_eq!(super::edge_pan_step(0.05, 0.5, 20, 450.0), (0.0, 0.0));
+        // Off speed or zero dt produces zero pan.
+        assert_eq!(super::edge_pan_step(0.0, 0.5, 20, 0.0), (0.0, 0.0));
+        assert_eq!(super::edge_pan_step(0.0, 0.5, 0, 450.0), (0.0, 0.0));
+        // Right at outer edge: 100% speed (450 px/s * 0.02 s = 9.0 px).
+        let (rx, ry) = super::edge_pan_step(1.0, 0.5, 20, 450.0);
+        assert!((rx - 9.0).abs() < 1e-3 && ry.abs() < 1e-3, "{rx} {ry}");
+        // Halfway into left edge band: 0.20 + 0.80 * 0.25 = 0.40 -> -3.6 px.
+        let (lx, ly) = super::edge_pan_step(super::EDGE_PAN_MARGIN * 0.5, 0.5, 20, 450.0);
+        assert!((lx + 3.6).abs() < 1e-3 && ly.abs() < 1e-3, "{lx} {ly}");
+        // Top-left corner: diagonal normalized to exact 9.0 px magnitude.
+        let (cx, cy) = super::edge_pan_step(0.0, 0.0, 20, 450.0);
+        assert!(cx < 0.0 && cy < 0.0 && (cx.hypot(cy) - 9.0).abs() < 1e-2, "{cx} {cy}");
+    }
+
+    #[test]
+    fn zoom_at_locks_pivot_independently_of_subsequent_cursor_moves() {
+        super::clear();
+        super::cursor_to(0.75, 0.25, false);
+        assert_eq!(super::cursor_pos_norm(), Some((0.75, 0.25)));
+        super::zoom_at(1.0, 0.75, 0.25);
+        // Moving cursor right after scrolling must not move the locked zoom pivot.
+        super::cursor_to(0.20, 0.80, false);
+        let p = super::zoom_pivot().expect("locked pivot");
+        assert!((p.0[0] - 0.75).abs() < 1e-5 && (p.0[1] - 0.25).abs() < 1e-5);
+        // Touchpad/center zoom clears the locked cursor pivot.
+        super::zoom(1.0);
+        assert!(super::zoom_pivot().is_none());
+        super::clear();
     }
 }

@@ -30,6 +30,7 @@ use super::fast::Map;
 use super::files_card::{Card, Done, Job, Made, Tex, Upload, Worker};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
+use super::lend::Ranks;
 
 /// Whether the engine has a handle where it had an address.
 pub(crate) use super::handles::is_handle;
@@ -38,8 +39,21 @@ pub(crate) use super::handles::is_handle;
 const FRAMES: u64 = 6;
 /// Of the card's memory, what textures nobody shows leave to everybody else.
 const RESERVE: u64 = 1 << 30;
+/// Maximum reserve left for driver, RT, FG, and desktop when trimming unused textures (`recompdev/tequila` `f0890fd9`).
+const KEPT_RESERVE_MAX: u64 = 2 << 30;
+/// Tiered default caps on unused textures kept for reuse (`DARNER_PC_RENDER_KEPT_MIB` overrides):
+/// `256 MiB` on `< 10 GiB`, `768 MiB` on `10..15 GiB`, `1280 MiB` on `15..18 GiB` (16 GB RX 6950 XT), `1536 MiB` on `>= 18 GiB`.
+const KEPT_CAP_SMALL: u64 = 256 << 20;
+const KEPT_CAP_MIDDLE: u64 = 768 << 20;
+const KEPT_CAP_16G: u64 = 1280 << 20;
+const KEPT_CAP_LARGE: u64 = 1536 << 20;
+/// Minimum idle-texture cache floor (`192 MiB`) preserved on `>= 10 GiB` cards when zero textures are spilled (`beside == 0 && strayed == 0`)
+/// and at least `512 MiB` of real DXGI budget headroom remains, preventing `0 MiB` cache collapse (`373k` re-streams).
+const KEPT_FLOOR_16G: u64 = 192 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
+/// Seconds after which a texture nobody has shown again goes, whatever room there is.
+const LONG: u64 = 180;
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
 const STAGED: usize = 256 << 20;
 /// Memory for reads that is kept for the next ones, in blocks of two to the power of so much and more.
@@ -56,6 +70,100 @@ const ALONE: u64 = 600;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How much is kept of textures nobody shows, so that they need not be read again when they are shown again.
+///
+/// Caps idle texture retention by VRAM budget tier (`256 / 768 / 1536 MiB`, reserve `(budget / 7).clamp(1 GiB, 2 GiB)`)
+/// and evicts entries idle for 180 s so unused textures cannot crowd out active rendering or trigger system-RAM spillover.
+/// Ported from Macko/hustler-amd Beta 3 (`90accc0`) and `recompdev/tequila` v0.7.0 (`f0890fd9`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Keep {
+    /// The most bytes. None: tiered default cap by budget ([`kept_ceiling`]).
+    most: Option<u64>,
+    /// For so long. None: until there is no room.
+    long: Option<Duration>,
+}
+
+fn kept_reserve(budget: u64) -> u64 {
+    (budget / 7).clamp(RESERVE, KEPT_RESERVE_MAX)
+}
+
+fn kept_ceiling(budget: Option<u64>, manual: Option<u64>) -> u64 {
+    if let Some(cap) = manual {
+        return cap;
+    }
+    match budget {
+        Some(b) if b < (10 << 30) => KEPT_CAP_SMALL,
+        Some(b) if b < (15 << 30) => KEPT_CAP_MIDDLE,
+        Some(b) if b < (18 << 30) => KEPT_CAP_16G,
+        Some(_) => KEPT_CAP_LARGE,
+        None => UNTOLD,
+    }
+}
+
+impl Keep {
+    /// Of `DARNER_PC_RENDER_KEPT_MIB` and `DARNER_PC_RENDER_KEPT_SECONDS`; nought is no limit, for either.
+    fn told(mib: Option<&str>, seconds: Option<&str>) -> Keep {
+        let number = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok());
+        let most = number(mib).map(|n| if n == 0 { u64::MAX } else { n.saturating_mul(1 << 20) });
+        Keep { most, long: Some(number(seconds).unwrap_or(LONG)).filter(|&n| n > 0).map(Duration::from_secs) }
+    }
+
+    fn get() -> Keep {
+        static KEEP: OnceLock<Keep> = OnceLock::new();
+        *KEEP.get_or_init(|| {
+            let [mib, seconds] = ["DARNER_PC_RENDER_KEPT_MIB", "DARNER_PC_RENDER_KEPT_SECONDS"].map(|name| std::env::var(name).ok());
+            let keep = Keep::told(mib.as_deref(), seconds.as_deref());
+            tracing::info!(?keep, "PC renderer: files: textures nobody shows are kept (DARNER_PC_RENDER_KEPT_MIB, DARNER_PC_RENDER_KEPT_SECONDS)");
+            keep
+        })
+    }
+
+    /// The most bytes of them now. `card`: what Windows lets us have of its memory, and what we have; of that `spare` is nobody's,
+    /// `kept` theirs, and `beside` textures currently spilled beside the card.
+    #[cfg(test)]
+    fn bytes(self, card: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64) -> u64 {
+        self.bytes_with_strayed(card, spare, kept, beside, 0)
+    }
+
+    fn bytes_with_strayed(self, card: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, strayed: u64) -> u64 {
+        let cap = kept_ceiling(card.map(|(b, _)| b), self.most);
+        let Some((budget, used)) = card else { return cap };
+        let others = used.saturating_sub(spare + kept);
+        let mut room = budget.saturating_sub(kept_reserve(budget)).saturating_sub(others).saturating_sub(beside);
+        if self.most.is_none()
+            && beside == 0
+            && strayed == 0
+            && budget >= (10 << 30)
+            && others.saturating_add(RESERVE / 2).saturating_add(KEPT_FLOOR_16G) <= budget
+        {
+            room = room.max(KEPT_FLOOR_16G);
+        }
+        room.min(cap)
+    }
+}
+
+/// Default per-frame non-urgent mip residency/upload CPU recording budget in microseconds (`DARNER_MIPS_FRAME_BUDGET_US`; `0` disables).
+const DEFAULT_MIPS_FRAME_BUDGET_US: u64 = 3000;
+
+/// Parses `DARNER_MIPS_FRAME_BUDGET_US` (`0` = unlimited, unset/invalid = `3000` us).
+pub(super) fn parse_mips_frame_budget_us(val: Option<&str>) -> u64 {
+    match val.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => 0,
+        Some(us) => us,
+        None => DEFAULT_MIPS_FRAME_BUDGET_US,
+    }
+}
+
+/// Per-frame non-urgent mip residency budget in microseconds (`0` disables the cap).
+pub(super) fn mips_frame_budget_us() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let us = parse_mips_frame_budget_us(std::env::var("DARNER_MIPS_FRAME_BUDGET_US").ok().as_deref());
+        tracing::info!(budget_us = us, "PC renderer: files: per-frame mip residency budget (DARNER_MIPS_FRAME_BUDGET_US)");
+        us
+    })
 }
 
 /// Tests: the card is through with a texture so long after its first bytes at the soonest (`DARNER_PC_RENDER_LATE_FILES`, milliseconds).
@@ -226,6 +334,8 @@ struct Stored {
     /// Handles that have it, or are about to. With none it is kept since then ([`Store::kept`]).
     users: u32,
     since: u64,
+    /// When the last one let go of it.
+    left: Instant,
     bytes: u64,
 }
 
@@ -259,7 +369,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, left: Instant::now(), bytes: 0 });
         true
     }
 
@@ -269,24 +379,36 @@ impl Store {
         s.users -= 1;
         if s.users == 0 {
             self.times += 1;
-            (s.since, s.bytes) = (self.times, tex.bytes());
+            (s.since, s.left, s.bytes) = (self.times, Instant::now(), tex.bytes());
             self.kept.insert(s.since, name);
             self.kept_bytes += s.bytes;
         }
     }
 
     /// Lets go of those nobody has, but for so many bytes. How many went.
+    #[cfg(test)]
     fn trim(&mut self, bytes: u64) -> u64 {
+        self.trim_aged(bytes, None).0
+    }
+
+    /// Lets go of those nobody has, but for so many bytes of those let go since `long` ago.
+    /// Returns `(evicted_count, evicted_textures)` so callers drop `Arc<Tex>` outside `books` (`clancy-larp` `ab5d27f`).
+    fn trim_aged(&mut self, bytes: u64, long: Option<Duration>) -> (u64, Vec<Arc<Tex>>) {
         let mut n = 0;
-        while self.kept_bytes > bytes
+        let mut dropped = Vec::new();
+        // (The first in front is the oldest.)
+        let old = |s: &Stored| long.is_some_and(|long| s.left.elapsed() >= long);
+        while let Some((_, name)) = self.kept.first_key_value()
+            && (self.kept_bytes > bytes || self.named.get(name).is_none_or(old))
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
                 self.kept_bytes -= s.bytes;
+                dropped.push(s.tex);
                 n += 1;
             }
         }
-        n
+        (n, dropped)
     }
 }
 
@@ -326,7 +448,9 @@ struct Plain {
     /// The [`sum`] of what it was made from the last time, and another one that was seen in its memory since.
     sum: Option<u64>,
     seen: Option<u64>,
-    /// It was written while the one before was on its way.
+    /// The one on its way has begun to be read: what is written from now on may not be in it (`TrustNo1/Darner` `e7775464`).
+    begun: bool,
+    /// It was written since then: it comes once more.
     again: bool,
     /// The object it belonged to is gone: what lies in the memory now may be anything.
     left: bool,
@@ -551,6 +675,8 @@ pub(crate) struct Files {
     /// Goes up with every texture the card is through with.
     done: (Mutex<u64>, Condvar),
     loads: (Mutex<VecDeque<Load>>, Condvar),
+    /// The threads that bring textures ([`Files::work`], [`Files::work_loads`]); waiting callers lend them higher priority (`TrustNo1/Darner` `75e27bf5`).
+    ranks: Ranks,
     staged: AtomicUsize,
     /// When somebody looked after the textures in the title's memory, and where he stopped.
     round: Mutex<(Instant, usize)>,
@@ -644,6 +770,7 @@ impl Files {
             tell: OnceLock::new(),
             done: Default::default(),
             loads: Default::default(),
+            ranks: Ranks::default(),
             staged: AtomicUsize::new(0),
             round: Mutex::new((Instant::now(), 0)),
             frame: AtomicU64::new(0),
@@ -695,10 +822,14 @@ impl Files {
     // ---- What the engine wants.
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+        self.open_with_fresh(store, r, first, new, None);
+    }
+
+    fn open_with_fresh(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), fresh: Option<Arc<Tex>>) {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
         let found = name.and_then(|n| store.find(n, &r.key));
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
-        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        let tex = found.clone().or(fresh).or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -918,7 +1049,7 @@ impl Files {
             Some(&handle) => handle,
             None => {
                 let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None });
+                r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None });
                 let handle = books.insert(r)?;
                 books.plain.insert((address, key), handle);
                 handle
@@ -938,14 +1069,15 @@ impl Files {
         self.books().plain.get(&(address, tiles::key(desc))).copied()
     }
 
-    /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is.
+    /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is. (One nobody has begun to read yet takes
+    /// it along: whoever waits for the last write waits for one less then.)
     fn read_again(&self, handle: u64, r: &mut Record) {
         let (Some(p), Some(layout)) = (&mut r.own, &r.layout) else { return };
-        p.again = r.flying > 0;
-        if p.again {
+        p.again = r.flying > 0 && p.begun;
+        if r.flying > 0 {
             return;
         }
-        r.flying = 1;
+        (r.flying, p.begun) = (1, false);
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
         self.loads.1.notify_one();
@@ -954,6 +1086,10 @@ impl Files {
     /// Lays out what lies in the title's memory, if it is not what is shown already.
     fn load_plain(&self, l: &Load, address: u64) {
         self.counts.plain.fetch_add(1, Relaxed);
+        // (Before a byte of it is read.)
+        if let Some(p) = self.books().get(l.handle).and_then(|r| r.own.as_mut()) {
+            p.begun = true;
+        }
         with_copy(address, l.layout.size as usize, |copy| {
             let new = {
                 let mut books = self.books();
@@ -1107,6 +1243,8 @@ impl Files {
 
     /// Sends textures to the card and shows them when they are there, until the process ends.
     pub(crate) fn work(&self) {
+        self.ranks.join();
+        super::strayed::begin(self.card.luid());
         let mut worker = Worker::default();
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {
@@ -1166,6 +1304,7 @@ impl Files {
 
     /// Lays loaded textures and those in the title's memory out, and looks after the latter, until the process ends.
     pub(crate) fn work_loads(&self) {
+        self.ranks.join();
         loop {
             let load = {
                 let mut all = lock(&self.loads.0);
@@ -1185,19 +1324,24 @@ impl Files {
         }
     }
 
-    /// Textures nobody shows go when the card has no room for them.
+    /// Textures nobody shows go when there is no room for them ([`Keep`]), or after a while.
     fn trim(&self) {
+        let keep = Keep::get();
         let budget = self.card.budget();
+        let strayed = super::strayed::bytes();
+        if let Some((room, used)) = budget {
+            self.card.fetch_back(strayed, used, room);
+        }
         let (_, spare) = self.card.memory();
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();
-        let mut books = self.books();
-        let kept = books.store.kept_bytes;
-        let most = budget.map_or(UNTOLD, |(budget, used)| {
-            let others = used.saturating_sub(spare + kept);
-            budget.saturating_sub(RESERVE).saturating_sub(others).saturating_sub(beside)
-        });
-        let gone = books.store.trim(most);
+        let (gone, evicted) = {
+            let mut books = self.books();
+            let most = keep.bytes_with_strayed(budget, spare, books.store.kept_bytes, beside, strayed);
+            books.store.trim_aged(most, keep.long)
+        };
+        // Drop evicted `Arc<Tex>` / `Made` outside `self.books` so `card.graves` never nests under `books` (`clancy-larp` `ab5d27f`).
+        drop(evicted);
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }
 
@@ -1266,16 +1410,23 @@ impl Files {
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
         };
         if !ready() {
+            let _now = self.card.hurry(handle);
             self.wait(limit, ready);
         }
         let tex = self.books().get(handle)?.shown.clone()?;
         shown(&tex, words)
     }
 
-    /// Waits until something is so that textures which arrive make so. Whether it is.
+    /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]).
+    pub(super) fn hurry(&self, handle: u64) -> super::files_card::Hurry<'_> {
+        self.card.hurry(handle)
+    }
+
+    /// Waits until something is so that textures which arrive make so. Whether it is. Lends priority to texture threads while waiting.
     pub(crate) fn wait(&self, limit: Duration, mut so: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + limit;
         let mut done = lock(&self.done.0);
+        let mut lent = None;
         loop {
             if so() {
                 return true;
@@ -1284,11 +1435,15 @@ impl Files {
             if left.is_zero() {
                 return false;
             }
+            if lent.is_none() {
+                lent = Some(self.ranks.lend());
+            }
             done = self.done.1.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
     pub(crate) fn frame(&self) {
+        self.card.begins();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut gone = Vec::new();
         {
@@ -1386,11 +1541,17 @@ impl Files {
         }
         .fetch_add(1, Relaxed);
         let key = tiles::key(&range.desc);
-        let mut r = Record::new(key, self.layout(&key), range.kind);
+        let layout = self.layout(&key);
+        let prebuilt = if range.content.is_none() || range.cpu_read {
+            layout.as_deref().map(|l| Tex::new(&self.card, &key, l, range.first))
+        } else {
+            None
+        };
+        let mut r = Record::new(key, layout, range.kind);
         (r.cpu_read, r.shifted, r.content) = (range.cpu_read, range.shifted, range.content);
         let new = (range.first, r.mips().max(range.first));
         let mut books = self.books();
-        self.open(&mut books.store, &mut r, range.first, new);
+        self.open_with_fresh(&mut books.store, &mut r, range.first, new, prebuilt);
         books.insert(r).unwrap_or(HANDLE)
     }
 
@@ -1513,7 +1674,10 @@ impl Files {
 
     pub(super) fn level_image(&self, handle: u64, level: u32) -> Option<CpuImage> {
         self.counts.images.fetch_add(1, Relaxed);
-        self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
+        {
+            let _now = self.card.hurry(handle);
+            self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
+        }
         let (tex, layout) = {
             let mut books = self.books();
             // (One with an object may be another by now: the title draws and copies into those.)
@@ -1601,3 +1765,86 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod keep_tests {
+    use super::*;
+
+    #[test]
+    fn idle_texture_keep_limits_are_parsed_and_bounded() {
+        let def = Keep::told(None, None);
+        assert_eq!(def, Keep { most: None, long: Some(Duration::from_secs(LONG)) });
+        assert_eq!(Keep::told(Some(" 0 "), Some("0")), Keep { most: Some(u64::MAX), long: None });
+        assert_eq!(Keep::told(Some("512"), Some("90")), Keep { most: Some(512 << 20), long: Some(Duration::from_secs(90)) });
+        assert_eq!(Keep::told(Some("bad"), Some("bad")), def);
+
+        // Tiered VRAM caps: <10 GiB -> 256 MiB, 10..15 GiB -> 768 MiB, 15..18 GiB (16 GB RX 6950 XT) -> 1280 MiB, >=18 GiB -> 1536 MiB.
+        let gb = 1u64 << 30;
+        assert_eq!(def.bytes(Some((8 * gb, 4 * gb)), 0, 0, 0), KEPT_CAP_SMALL);
+        assert_eq!(def.bytes(Some((13 * gb, 8 * gb)), 0, 0, 0), KEPT_CAP_MIDDLE);
+        assert_eq!(def.bytes(Some((15 * gb, 8 * gb)), 0, 0, 0), KEPT_CAP_16G);
+        assert_eq!(def.bytes(Some((16 * gb, 8 * gb)), 0, 0, 0), KEPT_CAP_16G);
+        assert_eq!(def.bytes(Some((24 * gb, 8 * gb)), 0, 0, 0), KEPT_CAP_LARGE);
+        // Dynamic reserve `(budget / 7).clamp(1 GiB, 2 GiB)` clamps room when VRAM gets tight and respects `beside`.
+        assert_eq!(kept_reserve(7 * gb), RESERVE);
+        assert_eq!(kept_reserve(14 * gb), KEPT_RESERVE_MAX);
+        assert_eq!(kept_reserve(24 * gb), KEPT_RESERVE_MAX);
+        assert_eq!(def.bytes(Some((14 * gb, 11 * gb)), 0, 0, 512 << 20), 512 << 20);
+        // Explicit `DARNER_PC_RENDER_KEPT_MIB` overrides tier cap.
+        assert_eq!(Keep::told(Some("1024"), None).bytes(Some((14 * gb, 8 * gb)), 0, 0, 0), 1024 << 20);
+        // No budget reported falls back to UNTOLD or explicit MiB cap.
+        assert_eq!(def.bytes(None, 0, 0, 0), UNTOLD);
+        assert_eq!(Keep::told(Some("256"), None).bytes(None, 0, 0, 0), 256 << 20);
+        // Smart 192 MiB floor prevents 0 MiB cache collapse on 16 GB RX 6950 XT (`11,578 MiB` budget / `10,101 MiB` used, `0` beside/strayed),
+        // while dropping back to `0` immediately when VRAM headroom falls below `512 MiB` or when `strayed > 0` / `beside > 0`.
+        let mb = 1u64 << 20;
+        assert_eq!(def.bytes_with_strayed(Some((11_578 * mb, 10_101 * mb)), 0, 0, 0, 0), KEPT_FLOOR_16G);
+        assert_eq!(def.bytes_with_strayed(Some((11_578 * mb, 10_101 * mb)), 0, 0, 0, 64 * mb), 0);
+        assert_eq!(def.bytes_with_strayed(Some((11_578 * mb, 11_100 * mb)), 0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn plain_write_coalesces_before_read_begins_and_requeues_after() {
+        use super::super::files_tiles::tests::{described, painted};
+        use super::super::testgpu::Gpu;
+        let Some(gpu) = Gpu::get() else { return };
+        let f = Files::new(&gpu.device).expect("files");
+        let key = described(3, 64, 64, 1, 9, 28);
+        let layout = tiles::layout(&key).expect("layout");
+        let (tiled0, _) = painted(&layout, 10);
+        let (tiled1, _) = painted(&layout, 11);
+        let (tiled2, _) = painted(&layout, 12);
+        let mut memory = tiled0.clone();
+        let at = memory.as_ptr() as u64;
+        let _handle = f.plain(at, &key).expect("handle");
+        f.settle();
+        assert_eq!(f.counts.plain.load(Relaxed), 1);
+
+        // Two writes before anyone begins reading the first queued load -> coalesced into ONE read (`e7775464`).
+        memory.copy_from_slice(&tiled1);
+        f.memory_written(at);
+        memory.copy_from_slice(&tiled2);
+        f.memory_written(at);
+        f.settle();
+        assert_eq!(f.counts.plain.load(Relaxed), 2, "unstarted load must coalesce back-to-back writes");
+
+        // A write that arrives AFTER `load_plain` has begun reading (`begun == true`) MUST schedule a follow-up read.
+        memory.copy_from_slice(&tiled0);
+        f.memory_written(at);
+        let load = lock(&f.loads.0).pop_front().expect("one queued");
+        f.lay(&load);
+        memory.copy_from_slice(&tiled1);
+        f.memory_written(at);
+        f.settle();
+        assert_eq!(f.counts.plain.load(Relaxed), 4, "write after read began must trigger a second read");
+    }
+
+    #[test]
+    fn wave13_mips_frame_budget_parses_default_override_and_zero_disable() {
+        assert_eq!(parse_mips_frame_budget_us(None), 3000);
+        assert_eq!(parse_mips_frame_budget_us(Some("")), 3000);
+        assert_eq!(parse_mips_frame_budget_us(Some("bad")), 3000);
+        assert_eq!(parse_mips_frame_budget_us(Some("0")), 0);
+        assert_eq!(parse_mips_frame_budget_us(Some(" 4500 ")), 4500);
+    }
+}

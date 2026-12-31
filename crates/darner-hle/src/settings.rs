@@ -293,16 +293,32 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+fn texture_detail_alias(text: &str) -> &str {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("max") {
+        "full"
+    } else if t.eq_ignore_ascii_case("high")
+        || t.eq_ignore_ascii_case("medium")
+        || t.eq_ignore_ascii_case("half")
+    {
+        "1 level down"
+    } else if t.eq_ignore_ascii_case("low") {
+        "2 levels down"
+    } else {
+        t
+    }
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
-    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
-        output_size_alias(value)
-    } else {
-        value
+    let lookup = match s.target {
+        Target::OutputSize { .. } => output_size_alias(value),
+        Target::TextureDetail => texture_detail_alias(value),
+        _ => value,
     };
     if let Some(i) = s
         .choices
@@ -396,12 +412,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
-        // option's own values.
+        // option's own values (including legacy texture quality aliases).
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+            t => {
+                let lookup = if s.target == Target::TextureDetail {
+                    texture_detail_alias(t)
+                } else {
+                    t
+                };
+                s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(lookup)).map(|c| c.value)
+            }
         },
         // Degrees, by the option's text or as a number (held to 0.5 to 15).
         Target::FrameWarpReach => s
@@ -532,7 +555,125 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use tools::{first_start_auto_detect, fit_resolution_to_monitor};
+pub use tools::first_start_auto_detect;
+
+/// Parses a resolution choice (`2560x1440`, `1440p`, `4k`, ...) into `(width, height)`.
+fn parse_output_dimensions(text: &str) -> Option<(u32, u32)> {
+    let normalized = output_size_alias(text);
+    let (w, h) = normalized.split_once(['x', 'X'])?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// The largest supported resolution choice that fits inside `monitor` (and `3840x2160` on a 4K+
+/// display).
+fn clamped_resolution_for_monitor(monitor: (u32, u32)) -> &'static str {
+    tools::resolution_for_monitor(monitor).unwrap_or("3840x2160")
+}
+
+fn parse_env_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn allow_supersample(settings: &Path) -> bool {
+    if let Ok(env_val) = std::env::var("DARNER_ALLOW_SUPERSAMPLE")
+        && let Some(flag) = parse_env_bool(&env_val)
+    {
+        return flag;
+    }
+    menu_value(settings, "DARNER_ALLOW_SUPERSAMPLE")
+        .as_deref()
+        .and_then(parse_env_bool)
+        .unwrap_or(false)
+}
+
+/// Fits a first-time `settings.ini` to `monitor`, and always heals oversized `resolution` entries
+/// (`> monitor`, unless `DARNER_ALLOW_SUPERSAMPLE=1` or `DARNER_RESOLUTION` is set) and legacy
+/// `texture_detail` aliases (`max`/`high`/`medium`/`half`/`low`) in-place even when
+/// `menu_style.ini` already records `resolution_fitted = 1`.
+pub fn fit_resolution_to_monitor(settings: &Path, series_s: bool, monitor: Option<(u32, u32)>) {
+    let resolution_overridden = std::env::var_os("DARNER_RESOLUTION").is_some_and(|v| !v.is_empty());
+    let supersample = allow_supersample(settings);
+    fit_and_heal_settings(settings, series_s, monitor, supersample, resolution_overridden);
+}
+
+fn fit_and_heal_settings(
+    settings: &Path,
+    series_s: bool,
+    monitor: Option<(u32, u32)>,
+    allow_supersample: bool,
+    resolution_overridden: bool,
+) {
+    tools::fit_resolution_to_monitor(settings, series_s, monitor);
+    heal_settings_in_place(settings, monitor, allow_supersample, resolution_overridden);
+}
+
+fn heal_settings_in_place(
+    settings: &Path,
+    monitor: Option<(u32, u32)>,
+    allow_supersample: bool,
+    resolution_overridden: bool,
+) {
+    let Ok(text) = read_text(settings) else { return };
+    let mut file = file::File::parse(&text);
+    let mut changes: Vec<String> = Vec::new();
+
+    if !allow_supersample
+        && !resolution_overridden
+        && let Some((mon_w, mon_h)) = monitor
+        && let Some(raw) = file
+            .entries()
+            .filter(|e| e.key == "resolution")
+            .last()
+            .map(|e| e.value.to_owned())
+        && let Some((w, h)) = parse_output_dimensions(&raw)
+        && (w > mon_w || h > mon_h)
+    {
+        let fit = clamped_resolution_for_monitor((mon_w, mon_h));
+        if !raw.eq_ignore_ascii_case(fit)
+            && let Some(def) = SETTINGS.iter().find(|d| d.key == "resolution")
+        {
+            file.set("resolution", fit, def.page);
+            changes.push(format!(
+                "resolution healed {raw} -> {fit}: exceeds the {mon_w}x{mon_h} monitor (set DARNER_ALLOW_SUPERSAMPLE=1 to allow larger sizes)"
+            ));
+        }
+    }
+
+    if let Some(raw) = file
+        .entries()
+        .filter(|e| e.key == "texture_detail")
+        .last()
+        .map(|e| e.value.to_owned())
+    {
+        let healed = texture_detail_alias(&raw);
+        if !raw.eq_ignore_ascii_case(healed)
+            && let Some(def) = SETTINGS.iter().find(|d| d.key == "texture_detail")
+        {
+            file.set("texture_detail", healed, def.page);
+            changes.push(format!("texture_detail healed {raw} -> {healed}"));
+        }
+    }
+
+    if changes.is_empty() {
+        return;
+    }
+    match save(settings, &file.text()) {
+        Ok(()) => {
+            for line in changes {
+                println!("settings       {line}");
+            }
+        }
+        Err(e) => {
+            println!("settings       healed settings not written to {} ({e})", settings.display());
+        }
+    }
+}
 pub use lighting::{lighting_choices, variable_for as lighting_variable};
 pub use extra::{PRELOAD_WORKERS, by_menu, env_chooses, restart_to_clear_shaders, restart_to_preload, set_by_controller, set_by_menu, shader_heap_is};
 /// F1 > Advanced: the variables its rows ask of the next start (`advanced`).
@@ -1516,6 +1657,83 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn texture_detail_parses_canonical_and_legacy_aliases() {
+        let tex = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::TextureDetail)
+            .expect("texture_detail setting exists");
+        let parsed_text = |raw: &str| {
+            parse(tex, raw)
+                .flatten()
+                .map(|idx| tex.choices[idx].text)
+        };
+        assert_eq!(parsed_text("full"), Some("full"));
+        assert_eq!(parsed_text("max"), Some("full"));
+        assert_eq!(parsed_text("MAX"), Some("full"));
+        assert_eq!(parsed_text("high"), Some("1 level down"));
+        assert_eq!(parsed_text("medium"), Some("1 level down"));
+        assert_eq!(parsed_text("half"), Some("1 level down"));
+        assert_eq!(parsed_text("low"), Some("2 levels down"));
+        assert_eq!(parsed_text("1 level down"), Some("1 level down"));
+        assert_eq!(parsed_text("2 levels down"), Some("2 levels down"));
+        assert_eq!(parse(tex, "default"), Some(None));
+        assert_eq!(parse(tex, "ultra-garbage"), None);
+    }
+
+    #[test]
+    fn monitor_healer_clamps_oversized_resolution_and_normalizes_texture_detail_even_when_already_fitted() {
+        let dir = std::env::temp_dir().join(format!("darner-settings-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let menu = dir.join("menu_style.ini");
+
+        // Exact live user regression: resolution_fitted=1 is already present, while settings.ini
+        // holds 2560x1440 and texture_detail = max on a 1920x1080 monitor.
+        std::fs::write(&menu, "resolution_fitted = 1\n").unwrap();
+        std::fs::write(&settings, "[picture]\nresolution = 2560x1440 ; stale\ntexture_detail = max\n").unwrap();
+
+        super::fit_and_heal_settings(&settings, false, Some((1920, 1080)), false, false);
+
+        assert_eq!(super::layer_value(&settings, "resolution").as_deref(), Some("1920x1080"));
+        assert_eq!(super::layer_value(&settings, "texture_detail").as_deref(), Some("full"));
+        let saved = std::fs::read_to_string(&settings).unwrap();
+        assert!(saved.contains("resolution = 1920x1080 ; stale"), "{saved}");
+
+        // Legacy texture_detail = high / medium / low and shorthand 1440p also heal cleanly,
+        // even on Series S.
+        std::fs::write(&settings, "[picture]\nresolution = 1440p\ntexture_detail = high\n").unwrap();
+        super::fit_and_heal_settings(&settings, true, Some((1920, 1080)), false, false);
+        assert_eq!(super::layer_value(&settings, "resolution").as_deref(), Some("1920x1080"));
+        assert_eq!(super::layer_value(&settings, "texture_detail").as_deref(), Some("1 level down"));
+
+        // Explicit supersampling opt-in keeps 2560x1440 on 1080p, while still healing texture_detail.
+        std::fs::write(&settings, "[picture]\nresolution = 2560x1440\ntexture_detail = low\n").unwrap();
+        super::fit_and_heal_settings(&settings, false, Some((1920, 1080)), true, false);
+        assert_eq!(super::layer_value(&settings, "resolution").as_deref(), Some("2560x1440"));
+        assert_eq!(super::layer_value(&settings, "texture_detail").as_deref(), Some("2 levels down"));
+
+        // On a 2560x1440 monitor, 2560x1440 is untouched.
+        std::fs::write(&settings, "[picture]\nresolution = 2560x1440\ntexture_detail = full\n").unwrap();
+        super::fit_and_heal_settings(&settings, false, Some((2560, 1440)), false, false);
+        assert_eq!(super::layer_value(&settings, "resolution").as_deref(), Some("2560x1440"));
+        assert_eq!(super::layer_value(&settings, "texture_detail").as_deref(), Some("full"));
+
+        // Ultrawide 5120x1440 on a 3840x2160 monitor clamps to 3840x2160.
+        std::fs::write(&settings, "[picture]\nresolution = 5120x1440\n").unwrap();
+        super::fit_and_heal_settings(&settings, false, Some((3840, 2160)), false, false);
+        assert_eq!(super::layer_value(&settings, "resolution").as_deref(), Some("3840x2160"));
+
+        // menu_style.ini DARNER_ALLOW_SUPERSAMPLE=1 is honored when env does not override it.
+        std::fs::write(&menu, "resolution_fitted = 1\nDARNER_ALLOW_SUPERSAMPLE = 1\n").unwrap();
+        if std::env::var_os("DARNER_ALLOW_SUPERSAMPLE").is_none() {
+            assert!(super::allow_supersample(&settings));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1016: where the frame reset can lock up the PC, no option asks for one during play; the

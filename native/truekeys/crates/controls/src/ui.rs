@@ -162,6 +162,11 @@ fn prologues_match(base: usize) -> Option<usize> {
     PROLOGUES.iter().position(|(rva, bytes)| {
         // SAFETY: the supported image's code, mapped at `base`.
         let have = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if *rva == LOCK_ENTER && have[0] == 0xE9 {
+            // Wave 33: `engine::spins` replaces `sysCriticalSectionToken::Lock` (`+0x4B40`) with a
+            // byte-verified ABI-identical TTAS `jmp rel32` (`0xE9`); keep TrueKeys's meter working too.
+            return false;
+        }
         have != bytes
     })
 }

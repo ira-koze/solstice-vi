@@ -56,6 +56,7 @@ const MAKING: Look = Look {
     play_about: "native.make.play_about",
     check: false,
     controls: false,
+    defer_until_missing: 0,
 };
 static MAKING_KNOWN: Look = MAKING;
 /// The same where no list of pipelines is there yet.
@@ -67,6 +68,7 @@ static PREPARING: Look = Look {
     play_about: "native.prepare.play_about",
     check: true,
     controls: false,
+    defer_until_missing: prepare::SMALL_DELTA_PSOS as u64,
 };
 
 /// Starts the game's Windows program. `log`: this start's; the program's own lies beside it.
@@ -80,18 +82,33 @@ pub(crate) fn start(game: &Path, log: Option<&Path>) -> Start {
     prepare::stop_later(&folder);
     let settings = crate::run::settings_file(game);
     let kept = |key: &str| settings.as_deref().and_then(|s| darner_hle::settings::menu_value(s, key));
-    if !is_native(std::env::var("DARNER_ENGINE").ok().as_deref(), kept("engine").as_deref()) {
+    let asked_engine = std::env::var("DARNER_ENGINE").ok();
+    let kept_engine = kept("engine");
+    if !is_native(asked_engine.as_deref(), kept_engine.as_deref()) {
         return Start::Classic(Some(CHOSEN.into()));
     }
+    let no_classic_fallback = block_classic_fallback(
+        asked_engine.as_deref(),
+        kept_engine.as_deref(),
+        folder.join("render.pack").is_file(),
+        std::env::var("DARNER_ALLOW_CLASSIC_FALLBACK").ok().as_deref(),
+    );
     // (What is shown before the game is there speaks the menu's language too.)
     darner_core::i18n::initialize(kept("language").as_deref());
     let threads = threads(std::env::var("DARNER_PRELOAD_JOBS").ok().or_else(|| kept("preload_workers")).as_deref());
     let cvv = cvv(std::env::var("DARNER_CVV").ok().as_deref(), settings.as_deref().and_then(|s| darner_hle::settings::layer_value(s, "nvapi_cvv")).as_deref());
-    match native(game, &beside, &folder, log, threads, cvv) {
+    match native(game, &beside, &folder, log, threads, cvv, no_classic_fallback) {
         Ok(start) => start,
         // (Two games would write over each other's saves.)
         Err(why) if runs(&folder.join(PROGRAM)) => {
             println!("native         the game is running already ({why:#})");
+            Start::Over
+        }
+        Err(why) if no_classic_fallback => {
+            eprintln!("native         cannot start: {why:#}");
+            println!(
+                "native         cannot start: {why:#} (classic fallback blocked; set engine=classic or DARNER_ALLOW_CLASSIC_FALLBACK=1 to use classic)"
+            );
             Start::Over
         }
         Err(why) => Start::Classic(Some(format!("{why:#}"))),
@@ -126,6 +143,17 @@ fn is_native(asked: Option<&str>, kept: Option<&str>) -> bool {
     chosen(asked).or_else(|| chosen(kept)).unwrap_or(true)
 }
 
+/// Prevents silent downgrade from native mode into legacy Classic `darner_gpu` whenever native was
+/// explicitly requested (`engine=native` / `DARNER_ENGINE=native`) or a native `render.pack` is
+/// already staged, unless the user explicitly opts in via `DARNER_ALLOW_CLASSIC_FALLBACK=1`.
+fn block_classic_fallback(asked_engine: Option<&str>, kept_engine: Option<&str>, has_render_pack: bool, allow_fallback: Option<&str>) -> bool {
+    if is_on(allow_fallback, None) {
+        return false;
+    }
+    let eq_native = |s: Option<&str>| s.is_some_and(|v| v.trim().eq_ignore_ascii_case("native"));
+    eq_native(asked_engine) || eq_native(kept_engine) || has_render_pack
+}
+
 /// The preload's workers as the program that compiles takes them, for which 1 is all of the processor's threads but two.
 fn threads(asked: Option<&str>) -> usize {
     match asked.and_then(|n| n.trim().parse::<usize>().ok()) {
@@ -150,35 +178,108 @@ fn is_on(asked: Option<&str>, kept: Option<&str>) -> bool {
     chosen(asked).or_else(|| chosen(kept)).unwrap_or(false)
 }
 
-fn native(game: &Path, beside: &Path, folder: &Path, log: Option<&Path>, threads: usize, cvv: bool) -> Result<Start> {
+/// Fast `(path, len, mtime_ns)` BLAKE3 cache for the 120 MB retail title executable.
+fn game_blake3_cached(game: &Path, stamp_dir: &Path) -> Result<String> {
+    let stamp_file = stamp_dir.join("game-hash.stamp");
+    let key = parts::file_stamp(game).map(|(len, mtime)| format!("{}\t{len}:{mtime}", game.to_string_lossy().to_ascii_lowercase()));
+    if let Some(key) = &key
+        && let Ok(text) = std::fs::read_to_string(&stamp_file)
+        && let Some((cached_key, cached_hash)) = text.split_once('\n')
+        && cached_key == key
+        && cached_hash.trim().len() == 64
+        && cached_hash.trim().bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(cached_hash.trim().to_owned());
+    }
+    let hash = blake3::hash(&std::fs::read(game).with_context(|| format!("reading {}", game.display()))?).to_hex().to_string();
+    if let Some(key) = &key
+        && std::fs::create_dir_all(stamp_dir).is_ok()
+    {
+        let _ = put(&stamp_file, format!("{key}\n{hash}\n").as_bytes());
+    }
+    Ok(hash)
+}
+
+fn program_stamp_key(game: &Path, maker: &Path, program: &Path, build_name: &str) -> Option<String> {
+    let (gl, gt) = parts::file_stamp(game)?;
+    let (ml, mt) = parts::file_stamp(maker)?;
+    let (pl, pt) = parts::file_stamp(program)?;
+    Some(format!(
+        "v1\t{}\t{gl}:{gt}\t{ml}:{mt}\t{}\t{pl}:{pt}\t{build_name}",
+        game.to_string_lossy().to_ascii_lowercase(),
+        program.to_string_lossy().to_ascii_lowercase()
+    ))
+}
+
+fn ensure_program_cached(game: &Path, folder: &Path, program: &Path, stamp_dir: &Path) -> Result<()> {
+    let maker = folder.join(parts::MAKER);
+    let build_name = crate::header::build_name();
+    let stamp_file = stamp_dir.join("program.stamp");
+    if let Some(expected) = program_stamp_key(game, &maker, program, build_name)
+        && std::fs::read_to_string(&stamp_file).ok().is_some_and(|have| have.trim() == expected)
+    {
+        return Ok(());
+    }
+    let made = Command::new(&maker)
+        .arg("pc-program")
+        .args([game, program])
+        .arg(build_name)
+        .output()
+        .context("making the game's Windows program")?;
+    if !made.status.success() {
+        bail!("the game's Windows program was not made: {}", String::from_utf8_lossy(&made.stderr).trim());
+    }
+    if let Some(expected) = program_stamp_key(game, &maker, program, build_name)
+        && std::fs::create_dir_all(stamp_dir).is_ok()
+    {
+        let _ = put(&stamp_file, expected.as_bytes());
+    }
+    Ok(())
+}
+
+/// Value for `DARNER_PC_RENDER_PREPARE` passed to the launched native game process. Always uses
+/// `darner_native.dll`'s `later: <why>` format so it skips a redundant second `compile_everything`
+/// scan while still allowing F1's `begins_again` rebuild action to clear it when requested.
+fn prepare_env_value(reason: &str) -> String {
+    format!("later: {}", reason.replace('\0', " "))
+}
+
+fn native(game: &Path, beside: &Path, folder: &Path, log: Option<&Path>, threads: usize, cvv: bool, no_classic_fallback: bool) -> Result<Start> {
     let program = folder.join(PROGRAM);
-    let build = blake3::hash(&std::fs::read(game).with_context(|| format!("reading {}", game.display()))?).to_hex();
+    let config = darner_core::Config::load()?;
+    let stamp_dir = config.cache_dir.join("native-warm");
+    let build = game_blake3_cached(game, &stamp_dir)?;
     if build.as_str() != BUILD {
         bail!("this is another version of the game than the native program is for (its BLAKE3 is {build})");
     }
-    let card = card::ask(cvv)?;
-    // (Its programs are made for one kind of card, and again when another is put in.)
-    let made_for = format!("{build} {}", card::kind(&card));
-    let config = darner_core::Config::load()?;
-    let named = |what: &str| log.map(|log| log.with_file_name(format!("{}-{what}.log", log.file_stem().unwrap_or_default().to_string_lossy())));
-    let job = prepare::Job { program: program.clone(), threads, log: named("native-pipelines"), card, cache: config.cache_dir.clone() };
-    if !runs(&program) {
+    let already_running = runs(&program);
+    if !already_running {
         // (Before the long work, so that nobody has to wait for the question.)
         if let Some(data) = crate::run::settings_file(game).as_deref().and_then(Path::parent)
             && !crate::profile_pick::before_native(data)
         {
             return Ok(Start::Over);
         }
-        let written = parts::write(folder, parts::PARTS)?;
+        // Extract/verify native parts and D3D12Core.dll before `card::ask_cached` so `card.stamp`
+        // always keys against the exact final `D3D12Core.dll` on both first and warm runs.
+        let written = parts::write_cached(folder, parts::PARTS, &stamp_dir)?;
         if !written.is_empty() {
             println!("native         wrote {} to {}", written.join(", "), folder.display());
         }
-        parts::runtime(folder, beside)?;
+        parts::runtime_cached(folder, beside, &stamp_dir)?;
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
         let put = parts::cpp_runtime(folder, game.parent().context("the game's folder")?, &system)?;
         if !put.is_empty() {
             println!("native         Windows lacks {}: the game's own go beside its program", put.join(", "));
         }
+    }
+    let d3d12_core = card::resolve_d3d12_core(folder, beside);
+    let card = card::ask_cached(cvv, &d3d12_core, &stamp_dir, no_classic_fallback)?;
+    // (Its programs are made for one kind of card, and again when another is put in.)
+    let made_for = format!("{build} {}", card::kind(&card));
+    let named = |what: &str| log.map(|log| log.with_file_name(format!("{}-{what}.log", log.file_stem().unwrap_or_default().to_string_lossy())));
+    let job = prepare::Job { program: program.clone(), threads, log: named("native-pipelines"), card, cache: config.cache_dir.clone() };
+    if !already_running {
         // NVIDIA's and AMD's files this start would use and lacks: asked for before the long work, as before a classic start.
         crate::sdk_offer::at_start(game);
         // (The player may keep Darner's pipelines elsewhere than in the cache.)
@@ -201,15 +302,7 @@ fn native(game: &Path, beside: &Path, folder: &Path, log: Option<&Path>, threads
                 making::forget_raw(folder);
             });
         }
-        let made = Command::new(folder.join(parts::MAKER))
-            .arg("pc-program")
-            .args([game, &program])
-            .arg(crate::header::build_name())
-            .output()
-            .context("making the game's Windows program")?;
-        if !made.status.success() {
-            bail!("the game's Windows program was not made: {}", String::from_utf8_lossy(&made.stderr).trim());
-        }
+        ensure_program_cached(game, folder, &program, &stamp_dir)?;
     }
     // (A game that runs already has read its settings, and may write them.)
     if !runs(&program)
@@ -227,42 +320,55 @@ fn native(game: &Path, beside: &Path, folder: &Path, log: Option<&Path>, threads
         }
         Ok(())
     };
-    // What is not compiled before play: whether it is made behind the game.
-    let (mut later, mut skipped) = (None, String::new());
-    if !runs(&program) && !job.is_done() {
-        // (Before a first session only what needs no list is made.)
-        let first = !job.has_list();
-        later = Some(first);
-        if first {
-            println!("native         no list of the game's pipelines yet: those of compute are made before play, the rest when the game is closed; this first session may stutter");
-        }
-        if let Some(why) = job.no_room() {
-            println!("native         pipelines are not made before play: {why}");
-            skipped = why;
+    // What is not compiled before play: whether it is made behind the game, and the reason
+    // handed to `DARNER_PC_RENDER_PREPARE` so `darner_native.dll` never runs a second scan.
+    let (mut later, mut prepare_reason) = (None, None::<String>);
+    if !runs(&program) {
+        if job.is_done() {
+            prepare_reason = Some("already prepared".to_owned());
         } else {
-            let mut other = job.command("native-prepare")?;
-            around(&mut other)?;
-            match preload_ui::show(other, &PREPARING) {
-                Outcome::Finished(Ok(ended)) if ended.success() => later = first.then_some(true),
-                Outcome::Finished(ended) => {
-                    let why = preload_ui::why().unwrap_or_else(|| ended.map_or_else(|e| e.to_string(), |ended| ended.to_string()));
-                    println!("native         not every pipeline was made before play: {why}");
-                    skipped = format!("not all were made: {why}");
+            // (Before a first session only what needs no list is made.)
+            let first = !job.has_list();
+            later = Some(first);
+            if first {
+                println!("native         no list of the game's pipelines yet: those of compute are made before play, the rest when the game is closed; this first session may stutter");
+            }
+            if let Some(why) = job.no_room() {
+                println!("native         pipelines are not made before play: {why}");
+                prepare_reason = Some(why);
+            } else {
+                let mut other = job.command("native-prepare")?;
+                around(&mut other)?;
+                match preload_ui::show(other, &PREPARING) {
+                    Outcome::Finished(Ok(ended)) if ended.success() => {
+                        later = first.then_some(true);
+                        prepare_reason = Some(if first { "what needs no list was made" } else { "prepared before play" }.to_owned());
+                    }
+                    Outcome::Finished(Ok(ended)) if ended.code() == Some(prepare::SMALL_DELTA_EXIT) => {
+                        later = Some(true);
+                        prepare_reason = Some("small delta compiled in background".to_owned());
+                    }
+                    Outcome::Finished(ended) => {
+                        let why = preload_ui::why().unwrap_or_else(|| ended.map_or_else(|e| e.to_string(), |ended| ended.to_string()));
+                        println!("native         not every pipeline was made before play: {why}");
+                        prepare_reason = Some(format!("not all were made: {why}"));
+                    }
+                    Outcome::PlayNow => {
+                        later = Some(true);
+                        prepare_reason = Some("the player did not want to wait".to_owned());
+                    }
+                    Outcome::Quit => return Ok(Start::Over),
                 }
-                Outcome::PlayNow => {
-                    later = Some(true);
-                    skipped = "the player did not want to wait".to_owned();
-                }
-                Outcome::Quit => return Ok(Start::Over),
             }
         }
     }
     let mut run = Command::new(&program);
     around(&mut run)?;
-    if later.is_some() && std::env::var_os("DARNER_PC_RENDER_PREPARE").is_none() {
-        // (It would open the same window once more. The game's log says why, and a start the menu asks for to have them made does not heed it.)
-        let why = if skipped.is_empty() { "what needs no list was made" } else { &skipped };
-        run.env("DARNER_PC_RENDER_PREPARE", format!("later: {}", why.replace('\0', " ")));
+    if let Some(reason) = &prepare_reason
+        && std::env::var_os("DARNER_PC_RENDER_PREPARE").is_none()
+    {
+        // (Skips redundant second `compile_everything` in `darner_native.dll` while keeping F1's rebuild action working.)
+        run.env("DARNER_PC_RENDER_PREPARE", prepare_env_value(reason));
     }
     let its = named("native");
     if let Some(its) = &its {
@@ -404,7 +510,16 @@ pub(crate) fn helper() -> Option<i32> {
             crate::agility::choose();
             // (As the native program does before its device, or a card would be sent away here that has them there.)
             crate::agility::ask_for_upload_heaps();
-            println!("{}", card::look());
+            let line = card::look();
+            if let (Ok(config), Ok(exe)) = (darner_core::Config::load(), std::env::current_exe())
+                && let Some(beside) = exe.parent()
+            {
+                let folder = beside.join("native");
+                let d3d12 = card::resolve_d3d12_core(&folder, beside);
+                let cvv = std::env::var("DARNER_CVV").is_ok_and(|v| v == "1");
+                card::warm_cache_from_helper(cvv, &d3d12, &config.cache_dir.join("native-warm"), &line);
+            }
+            println!("{line}");
             Ok(0)
         }
         ("native-make", [game, folder, build]) => making::all(game, folder, &build.to_string_lossy(), &making::STEPS).map(|()| 0),
@@ -494,6 +609,12 @@ mod tests {
         assert!(is_native(Some("native"), Some("classic")));
         assert!(!is_native(Some(" Classic "), Some("native")));
         assert!(!is_native(Some("what"), Some("classic")));
+        // Silent classic fallback is blocked whenever native is chosen or staged unless explicitly allowed.
+        assert!(block_classic_fallback(Some("native"), None, false, None));
+        assert!(block_classic_fallback(None, Some("native"), false, None));
+        assert!(block_classic_fallback(None, None, true, None));
+        assert!(!block_classic_fallback(None, None, false, None));
+        assert!(!block_classic_fallback(Some("native"), Some("native"), true, Some("1")));
     }
 
     #[test]
@@ -532,5 +653,40 @@ mod tests {
         assert!(why.starts_with("the game ended while starting: there is no card (its log: "), "{why}");
         watch(ends("0"), Some(&log)).unwrap();
         assert!(watch(ends("3"), None).unwrap_err().to_string().contains('3'));
+    }
+
+    #[test]
+    fn game_hash_cache_reuses_matching_stamp_and_rehashes_on_change() {
+        let at = Scratch::new("game-hash");
+        let (game, stamps) = (at.0.join("game.exe"), at.0.join("stamps"));
+        std::fs::write(&game, b"retail-v1").unwrap();
+        let h1 = game_blake3_cached(&game, &stamps).unwrap();
+        assert_eq!(h1, blake3::hash(b"retail-v1").to_hex().as_str());
+        assert!(stamps.join("game-hash.stamp").is_file());
+        // Cached hit returns identical hash.
+        assert_eq!(game_blake3_cached(&game, &stamps).unwrap(), h1);
+        // Modifying file length/content immediately invalidates stamp and re-hashes.
+        std::fs::write(&game, b"retail-v2-changed").unwrap();
+        let h2 = game_blake3_cached(&game, &stamps).unwrap();
+        assert_eq!(h2, blake3::hash(b"retail-v2-changed").to_hex().as_str());
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn program_stamp_and_prepare_env_prevent_redundant_work() {
+        let at = Scratch::new("prog-stamp");
+        let (game, maker, prog) = (at.0.join("game.exe"), at.0.join("maker.exe"), at.0.join("darner.exe"));
+        std::fs::write(&game, b"g").unwrap();
+        std::fs::write(&maker, b"m").unwrap();
+        assert!(program_stamp_key(&game, &maker, &prog, "solstice").is_none());
+        std::fs::write(&prog, b"p").unwrap();
+        let k1 = program_stamp_key(&game, &maker, &prog, "solstice").unwrap();
+        assert_eq!(k1, program_stamp_key(&game, &maker, &prog, "solstice").unwrap());
+        assert_ne!(k1, program_stamp_key(&game, &maker, &prog, "solstice-v2").unwrap());
+        std::fs::write(&prog, b"p-rebuilt").unwrap();
+        assert_ne!(k1, program_stamp_key(&game, &maker, &prog, "solstice").unwrap());
+        // `DARNER_PC_RENDER_PREPARE` always carries `later:` prefix matched by `darner_native.dll`'s `not_now`.
+        assert_eq!(prepare_env_value("prepared before play"), "later: prepared before play");
+        assert_eq!(prepare_env_value("a\0b"), "later: a b");
     }
 }

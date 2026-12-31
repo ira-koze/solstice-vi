@@ -56,7 +56,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), traces: false, touch: None })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -579,7 +579,7 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     assert_eq!(d.results(want.len()), want);
     assert_eq!((d.count(|c| &c.beside), d.r.kept.numbers().0), (1, 1));
     // The engine's own record for no constants, copied into a slot: nought, and nothing is said about it.
-    let none = [u32::from_le_bytes(*b"vVIE"), 0x17ae, 1, 0, 0, 0, 0, 0];
+    let none = constant_record(0, 0);
     let engines = d.m.of(none);
     put(d.r.engine.nulls[2], engines);
     put(d.record(25), none);
@@ -1322,6 +1322,407 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     drop(d);
     // SAFETY: our own allocation, which nothing uses any more.
     unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
+}
+
+/// Wave 26 (`Clancy 63ea79b` + `VCRR 3fc6a13`): transient null-constant records `(0, 0)` never map or read
+/// arena byte 0, and repeated unaligned/null CBV binds within one list deduplicate indexed-ring CBV descriptors.
+#[test]
+fn wave26_null_cbv_guard_and_ring_cbv_dedup() {
+    let source = format!(
+        "{FINDS}
+        cbuffer W : register(b0) {{ uint4 w[1]; }};
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() {{
+            ConstantBuffer<Rows> a = ResourceDescriptorHeap[entry(w[0].x, 0)];
+            ConstantBuffer<Rows> b = ResourceDescriptorHeap[entry(w[0].x, 1)];
+            o.Store2(0, uint2(a.row[0].x, b.row[0].x));
+        }}"
+    );
+    let Some(code) = compiled("cs_6_6", &source) else { return };
+    let a = u32::from(TABLE_A);
+    let data = Data {
+        stage: COMPUTE,
+        words: vec![[0, a, TABLE, 0]],
+        roots: [vec![], vec![252, 253], vec![ROOT_UAV]],
+        slot_views: vec![[a, 0], [a, 1]],
+        ..Data::default()
+    };
+    let Some(mut d) = Desk::new("wave26-cbv", &[(0x91, 3, 0, data.written(), code)], &[Object { programs: vec![(5, 0x91)], parts: vec![] }]) else { return };
+    let layout = d.layout(2, &[], &[], &[(1, 0), (2, 1)]);
+    let program = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, 0xff].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+    put(program + 0xe8 + 16, layout);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    let (_, _, _, unordered) = Pipe::Compute.values();
+    d.set(unordered, RESULTS);
+
+    // 1) Transient null-constant record `(0, 0)` + engine null sentinel: must read 0 and never fault or warn.
+    let zero_rec = d.m.of(constant_record(0, 0));
+    put(d.r.engine.nulls[2], zero_rec);
+    d.bind(2, 1, zero_rec);
+    d.bind(2, 2, zero_rec);
+    d.raise(engine::table_bits(2));
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!(d.results(2), vec![0, 0]);
+    // 2) Dispatch with an unaligned 16-byte constant block bound to BOTH entries 0 and 1 in the same list.
+    let unaligned = HIGH + 0x2010;
+    d.write(unaligned, &[0xDEAD_BEEF, 0xCAFE_BABE, 3, 4]);
+    d.constants(1, unaligned, 64);
+    d.constants(2, unaligned, 64);
+    d.raise(engine::table_bits(2));
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!(d.results(2), vec![0xDEAD_BEEF, 0xDEAD_BEEF]);
+    d.rec.tell();
+    // Both entries of the first dispatch (null sentinel) AND both entries of the second dispatch (unaligned CBV)
+    // share deduplicated indexed-ring CBV slots (`cbv_views_reused >= 2`).
+    assert!(
+        d.count(|c| &c.cbv_views_reused) >= 2,
+        "expected indexed-ring CBV slot dedup hits >= 2, got {}",
+        d.count(|c| &c.cbv_views_reused)
+    );
+    d.rec.segment();
+    d.quiet();
+}
+
+/// Wave 26.2: ready tables (`run != NONE`) containing the engine's Xbox null-constants sentinel (`Views::null(_, 4)`,
+/// `short == 0, va == 0`) or off-256B persistent constant records (both `short != 0` and `short == 0`) must mark
+/// `special = true` in `Recorder::words` so `nothing_cbv_slot()` and `beside() + ring_cbv_slot()` are never bypassed
+/// on AMD RDNA 2 (`cbufferLoadLegacy` on `Views::null(_, 4)` otherwise reads `[0x08082f2f, ..., 0x3f800000]`), and
+/// intra-frame `blocks.over` ring wrap must invalidate cached per-frame ring slots (`nothing_cbv_slot`).
+#[test]
+fn wave26_2_ready_table_null_and_off256_cbv_and_ring_wrap_live_gpu() {
+    let source = format!(
+        "{FINDS}
+        cbuffer W : register(b0) {{ uint4 w[1]; }};
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() {{
+            ConstantBuffer<Rows> c0 = ResourceDescriptorHeap[entry(w[0].x, 0)];
+            ConstantBuffer<Rows> c1 = ResourceDescriptorHeap[entry(w[0].x, 1)];
+            ConstantBuffer<Rows> c2 = ResourceDescriptorHeap[entry(w[0].x, 2)];
+            o.Store2(0, uint2(c0.row[0].x, c0.row[1].y));
+            o.Store2(8, uint2(c1.row[0].x, c1.row[1].y));
+            o.Store2(16, uint2(c2.row[0].x, c2.row[1].y));
+        }}"
+    );
+    let Some(code) = compiled("cs_6_6", &source) else { return };
+    let b = u32::from(TABLE_B);
+    let data = Data {
+        stage: COMPUTE,
+        words: vec![[0, b, TABLE, 0]],
+        roots: [vec![], vec![252, 253], vec![ROOT_UAV]],
+        slot_views: vec![[b, 0], [b, 1], [b, 2]],
+        ..Data::default()
+    };
+    let Some(mut d) = Desk::new(
+        "wave26-2-ready-cbv",
+        &[(0x92, 3, 0, data.written(), code)],
+        &[Object { programs: vec![(5, 0x92)], parts: vec![] }],
+    ) else {
+        return;
+    };
+    let layout = d.layout(3, &[], &[], &[(1, 0), (2, 1), (3, 2)]);
+    let program = d.m.take(0x130);
+    [0xffu8, 0xff, 0xff, TABLE_B].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+    put(program + 0xe8 + 24, layout);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    let (ready, _, _, unordered) = Pipe::Compute.values();
+    d.set(unordered, RESULTS);
+
+    // Entry 0 (persistent slot 50): non-decodable Xbox null-constants sentinel -> `own_view` writes `Views::null(50, 4)`
+    // (`Texture2D` null SRV `0xd0000000` with `short == 0, va == 0`), which returns `[0x08082f2f, ..., 0x3f800000]` on
+    // AMD RDNA 2 if `Recorder::words` (`run != NONE`) fails to route through `nothing_cbv_slot()`.
+    let xbox_null_sentinel = [0xDEAD_0001u32, 0, 0, 0, 0, 0, 0, 0];
+    let sentinel_ptr = d.m.of(xbox_null_sentinel);
+    put(d.r.engine.nulls[2], sentinel_ptr);
+    put(d.record(50), xbox_null_sentinel);
+    // SAFETY: valid 32-byte persistent record slot 50 in test memory.
+    unsafe { d.r.views.record(50, d.record(50) as u64) };
+    assert!(!d.r.views.is_short(50) && d.r.views.va(50) == 0);
+
+    // Entry 1 (persistent slot 51): off-256B constant block with `short != 0` (2 rows).
+    let off_short = HIGH + 0x2110;
+    d.write(off_short, &[0x1111_2222, 0, 0, 0, 0, 0x3333_4444, 0, 0]);
+    put(d.record(51), constant_record(off_short, 64));
+    d.r.views.describe(51, &Says::Constant { address: off_short, size: 64 });
+    assert!(d.r.views.is_short(51) && d.r.views.va(51) % 256 != 0);
+
+    // Entry 2 (persistent slot 52): off-256B constant block with `short == 0` (long/unshorted address path).
+    let off_noshort = HIGH + 0x2230;
+    d.write(off_noshort, &[0x5555_6666, 0, 0, 0, 0, 0x7777_8888, 0, 0]);
+    put(d.record(52), constant_record(off_noshort, 64));
+    d.r.views.describe(52, &Says::Constant { address: off_noshort, size: 64 });
+    d.r.views.says(52, d.r.space.va(off_noshort), 0, 0, 0);
+    assert!(!d.r.views.is_short(52) && d.r.views.va(52) % 256 != 0);
+
+    // Bind persistent run `50..53` as a READY TABLE (`run = 50 != NONE`).
+    d.set(ready + 24, d.record(50) as u64 + 0x7000_0000_0000);
+    d.raise(engine::table_bits(3));
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    let want = vec![0, 0, 0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+    assert_eq!(d.results(6), want);
+    d.rec.tell();
+    assert!(d.count(|c| &c.ready) >= 1 && d.count(|c| &c.ready_copied) >= 1);
+
+    // Simulate an intra-frame `blocks.over` wrap WITHOUT advancing `d.r.frame()`, poisoning the previously cached
+    // `nothing_cbv_slot` with a `Texture2D` null SRV (`Views::null(_, 4)`): `sync_ring_wrap` must drop the stale slot
+    // and allocate a fresh zero-filled CBV so Entry 0 still reads `[0, 0]`.
+    let old_nothing = d.rec.nothing_cbv_slot;
+    assert_ne!(old_nothing, NONE);
+    d.r.views.null(old_nothing, 4);
+    d.r.views.blocks.over.fetch_add(1, Relaxed);
+    d.raise(engine::table_bits(3));
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!(d.results(6), want);
+    assert_ne!(d.rec.nothing_cbv_slot, old_nothing);
+
+    d.rec.segment();
+    d.r.frame();
+    d.quiet();
+}
+
+/// Wave 27.1: when a pipeline with `made.uses_any_table == false` (pure root constants + root UAV) runs right after a
+/// table-reading dispatch, `Recorder::arguments` must clear any dirty cached `self.tables[1][i]` so stale `run`/`cells`
+/// pointers from an earlier draw/frame never linger, and `Recorder::says` must lazily refresh dirty tables on demand.
+#[test]
+fn wave27_1_uses_any_table_false_clears_stale_tables_and_lazily_refreshes_says() {
+    let table_src = format!(
+        "{FINDS}
+        cbuffer W : register(b0) {{ uint4 w[1]; }};
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() {{
+            ConstantBuffer<Rows> c = ResourceDescriptorHeap[entry(w[0].x, 0)];
+            o.Store(0, c.row[0].x);
+        }}"
+    );
+    let root_only_src = "
+        cbuffer W : register(b0) { uint4 w[1]; };
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() {
+            o.Store(4, w[0].x);
+        }";
+    let (Some(table_code), Some(root_code)) = (compiled("cs_6_6", &table_src), compiled("cs_6_6", root_only_src)) else { return };
+    let a = u32::from(TABLE_A);
+    let data_table = Data {
+        stage: COMPUTE,
+        words: vec![[0, a, TABLE, 0]],
+        roots: [vec![], vec![252, 253], vec![ROOT_UAV]],
+        slot_views: vec![[a, 0]],
+        ..Data::default()
+    };
+    let data_root = Data {
+        stage: COMPUTE,
+        words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]],
+        roots: [vec![], vec![], vec![ROOT_UAV]],
+        ..Data::default()
+    };
+    let Some(mut d) = Desk::new(
+        "wave27-1-tables",
+        &[(0xA1, 3, 0, data_table.written(), table_code), (0xA2, 3, 0, data_root.written(), root_code)],
+        &[Object { programs: vec![(5, 0xA1)], parts: vec![] }, Object { programs: vec![(5, 0xA2)], parts: vec![] }],
+    ) else {
+        return;
+    };
+    let layout = d.layout(1, &[], &[], &[(1, 0)]);
+    let prog_table = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, 0xff].iter().enumerate().for_each(|(i, s)| put(prog_table + 0x108 + i, *s));
+    put(prog_table + 0xe8 + 16, layout);
+    put(prog_table + 0x112, [ROOT_UAV, 1]);
+    put(prog_table + 0x120, 1usize);
+
+    let prog_root = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, 0xff].iter().enumerate().for_each(|(i, s)| put(prog_root + 0x108 + i, *s));
+    put(prog_root + 0xe8 + 16, layout);
+    put(prog_root + 0x10e, [CONSTANTS, 4]);
+    put(prog_root + 0x112, [ROOT_UAV, 1]);
+    put(prog_root + 0x120, 2usize);
+
+    let (_, constants, _, unordered) = Pipe::Compute.values();
+    d.set(unordered, RESULTS);
+
+    // 1) Dispatch `prog_table` (`uses_any_table == true`) with constant buffer at `HIGH + 0x3000`.
+    d.write(HIGH + 0x3000, &[0xAAAA_1111, 0, 0, 0]);
+    d.constants(1, HIGH + 0x3000, 256);
+    d.set(at::PROGRAM, prog_table);
+    d.raise(engine::table_bits(2));
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+
+    // 2) Rebind constant slot 1 to `HIGH + 0x3100`, mark table dirty, and dispatch `prog_root` (`uses_any_table == false`).
+    d.write(HIGH + 0x3100, &[0xBBBB_2222, 0, 0, 0]);
+    d.constants(1, HIGH + 0x3100, 256);
+    d.raise(engine::table_bits(2));
+    d.set(constants, [0x7777_8888u32, 0, 0, 0]);
+    d.set(at::PROGRAM, prog_root);
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    // Stale `cells` from step (1) must have been cleared by `arguments` (`uses_any_table == false`),
+    // and `d.rec.says(Pipe::Compute, TABLE_A, 0)` must lazily refresh to `HIGH + 0x3100` (NOT `HIGH + 0x3000`!).
+    assert!(d.rec.tables[1][2].dirty && d.rec.tables[1][2].cells.is_empty());
+    // SAFETY: test context on current thread.
+    let said = unsafe { d.rec.says(Pipe::Compute, TABLE_A, 0) };
+    assert_eq!(said, Some(Says::Constant { address: HIGH + 0x3100, size: 256 }));
+    assert_eq!(d.results(2), vec![0xAAAA_1111, 0x7777_8888]);
+
+    d.rec.segment();
+    d.r.frame();
+    d.quiet();
+}
+
+#[test]
+fn wave27_3_texture_barriers_queue_specific_and_common_uav_and_12b_compute_indirect_at_granule_edge() {
+    let cs_hlsl = r#"
+        cbuffer C : register(b0) { uint tag; uint first_group_x; uint p2; uint p3; };
+        RWByteAddressBuffer Out : register(u4, space1);
+        [numthreads(1, 1, 1)]
+        void main(uint3 g : SV_GroupID) {
+            Out.Store((g.x + first_group_x) * 4, tag);
+        }
+    "#;
+    let Some(cs_code) = compiled("cs_6_6", cs_hlsl) else { return };
+    // `Source::FirstGroupX` (`6 + 0x104 = 266`) at `b0` dword 1 so `made.plan.in_parts() == true`!
+    let data_plain = Data {
+        stage: COMPUTE,
+        words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]],
+        roots: [vec![], vec![], vec![ROOT_UAV]],
+        ..Data::default()
+    };
+    let data_sun = Data {
+        stage: COMPUTE,
+        words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0], [1, 0, 6 + 0x104, 0]],
+        roots: [vec![], vec![], vec![ROOT_UAV]],
+        ..Data::default()
+    };
+    const SUN_TILED_2RPP: u64 = 0xffd9_788b_a9fe_c033;
+    let Some(mut d) = Desk::new(
+        "wave27-3-barriers-indirect",
+        &[(0xB1, 3, 0, data_plain.written(), cs_code.clone()), (SUN_TILED_2RPP, 3, 0, data_sun.written(), cs_code)],
+        &[Object { programs: vec![(5, 0xB1)], parts: vec![] }, Object { programs: vec![(5, SUN_TILED_2RPP)], parts: vec![] }],
+    ) else {
+        return;
+    };
+
+    let layout = d.layout(1, &[], &[], &[(1, 0)]);
+    let make_prog = |d: &mut Desk, idx: usize| {
+        let p = d.m.take(0x130);
+        [0xffu8, 0xff, TABLE_A, 0xff].iter().enumerate().for_each(|(i, s)| put(p + 0x108 + i, *s));
+        put(p + 0xe8 + 16, layout);
+        put(p + 0x10e, [CONSTANTS, 4]);
+        put(p + 0x112, [ROOT_UAV, 1]);
+        put(p + 0x120, idx);
+        p
+    };
+    let prog_plain = make_prog(&mut d, 1);
+    let prog_sun = make_prog(&mut d, 2);
+
+    // 1) Verify `waiting()` + `texture_barrier_scoped()` preserve `[SyncBefore, SyncAfter, AccessBefore, AccessAfter]`
+    //    and emit required barriers for queue-specific UAV/copy layouts (`14`, `20`, `17`, `22`) and `COMMON -> COMMON`
+    //    (`0 -> 0`) with `ACCESS_UNORDERED_ACCESS` / `ACCESS_DEPTH_STENCIL_WRITE`.
+    let (tex_obj, _, _) = d.texture(28, UNORDERED, 1, false, HIGH + 0x4000);
+    let push_tex_barrier = |d: &mut Desk, scopes: [u32; 4], layouts: [u32; 2], object: usize| {
+        let rec = d.m.take(64);
+        put(rec, scopes);
+        put(rec + 0x10, layouts);
+        put(rec + 0x18, object);
+        put(rec + 0x20, [u32::MAX, 0, 0, 0, 0, 0]);
+        let b = engine::GRAPHICS_BLOCK;
+        d.set(b + block::GROUPS, [1u32, 1]);
+        d.set(b + block::GROUPS + 8, rec);
+        d.set(b + block::GROUP_COUNT, 1u32);
+    };
+
+    let sb_cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let ab_uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let aa_srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    let sb_copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+    let ab_copy = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    let sb_ds = D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32;
+    let ab_dsw = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+
+    // Inspect raw `waiting()` capture first.
+    push_tex_barrier(&mut d, [sb_cs, sb_cs, ab_uav, aa_srv], [0, 0], tex_obj);
+    let mut captured = Vec::new();
+    // SAFETY: test context block on current thread.
+    unsafe { waiting(d.rec.block, &mut captured) };
+    assert_eq!(
+        captured,
+        vec![Said::Texture {
+            scopes: [sb_cs, sb_cs, ab_uav, aa_srv],
+            layouts: [0, 0],
+            object: tex_obj,
+            sub: [u32::MAX, 0, 0, 0, 0, 0],
+        }],
+        "waiting() must preserve full 16B [SyncBefore, SyncAfter, AccessBefore, AccessAfter] scopes on kind==1 texture barriers"
+    );
+
+    let (_, constants, _, unordered) = Pipe::Compute.values();
+    d.set(unordered, RESULTS);
+    d.set(at::PROGRAM, prog_plain);
+
+    // Exercise each previously dropped `D3D12_TEXTURE_BARRIER` pattern across real GPU command lists (must pass D3D12 validation!).
+    for (tag, scopes, layouts, obj) in [
+        // `14` (`DIRECT_QUEUE_UNORDERED_ACCESS`) -> `13` (`DIRECT_QUEUE_GENERIC_READ`) after entering `14`.
+        (0x1401u32, [sb_cs, sb_cs, 0, ab_uav], [0, 14], tex_obj),
+        (0x1402u32, [sb_cs, sb_cs, ab_uav, aa_srv], [14, 13], tex_obj),
+        // `20` (`COMPUTE_QUEUE_UNORDERED_ACCESS`) -> `19` (`COMPUTE_QUEUE_GENERIC_READ`).
+        (0x2001u32, [sb_cs, sb_cs, 0, ab_uav], [13, 20], tex_obj),
+        (0x2002u32, [sb_cs, sb_cs, ab_uav, aa_srv], [20, 19], tex_obj),
+        // `COMMON -> COMMON` (`0 -> 0`) UAV-to-SRV barrier (pure-UAV / common-home texture without layout change).
+        (0x0001u32, [sb_cs, sb_cs, ab_uav, aa_srv], [0, 0], tex_obj),
+        // `17` (`DIRECT_QUEUE_COPY_DEST`) & `22` (`COMPUTE_QUEUE_COPY_DEST`).
+        (0x1701u32, [sb_copy, sb_cs, ab_copy, aa_srv], [17, 16], tex_obj),
+        (0x2201u32, [sb_copy, sb_cs, ab_copy, aa_srv], [22, 19], tex_obj),
+        // `COMMON -> COMMON` with `ACCESS_DEPTH_STENCIL_WRITE` (must promote cleanly to `Wait::FULL` without `E_INVALIDARG` on `Close()`!).
+        (0x0401u32, [sb_ds, sb_cs, ab_dsw, aa_srv], [0, 0], 0usize),
+    ] {
+        push_tex_barrier(&mut d, scopes, layouts, obj);
+        d.set(constants, [tag, 0, 0, 0]);
+        // SAFETY: test context on current thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        assert_eq!(d.results(1), vec![tag]);
+    }
+
+    // 2) Verify 12-byte compute `ExecuteIndirect` at the exact tail of a 64 KiB granule (`+0xFFF4..+0x10000`, where
+    //    `+20` crosses into an unbacked granule!) succeeds with zero `r.why` error!
+    let edge_base = 0x5_8000_0000u64;
+    d.r.space.hold(edge_base, 0x1_0000).unwrap();
+    let edge_args = edge_base + 0xFFF4;
+    assert!(d.r.space.backed_place(edge_args, 12).is_some(), "last 12 B of granule is backed");
+    assert!(d.r.space.backed_place(edge_args, 20).is_none(), "20 B probe crosses into unbacked next granule");
+    let args = [2u32, 1, 1];
+    // SAFETY: `edge_args..edge_args + 12` is held in `d.r.space` and `args` is 12 bytes on stack.
+    unsafe { d.r.space.write(edge_args, args.as_ptr().cast(), 12).unwrap() };
+    d.set(at::PROGRAM, prog_plain);
+    d.set(constants, [0xED6E_1212u32, 0, 0, 0]);
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([0; 3], Some(edge_args)) };
+    assert_eq!(d.results(2), vec![0xED6E_1212, 0xED6E_1212]);
+
+    // 3) Verify `SUN_TILED_2RPP` (`ffd9788ba9fec033`, `parts == 1` at 1080p, `made.plan.in_parts() == true`,
+    //    `parts::always_guard == true`) routes through `self.cut` (clamping & recording `ASKED`) and `needs_amd_rt_isolation`!
+    d.write(HIGH + 0x3800, &[3u32, 1, 1]);
+    let cuts_before = d.rec.cuts.is_some();
+    let gather_before = d.count(|c| &c.gather_barriers);
+    d.set(at::PROGRAM, prog_sun);
+    d.set(constants, [0x504E_2222u32, 0, 0, 0]);
+    // SAFETY: test context on current thread.
+    unsafe { d.rec.dispatch([0; 3], Some(HIGH + 0x3800)) };
+    assert_eq!(d.results(3), vec![0x504E_2222, 0x504E_2222, 0x504E_2222]);
+    assert!(cuts_before || d.rec.cuts.is_some(), "always_guard must invoke self.cut even when parts == 1");
+    if bisect::amd_gather_barriers() && d.r.rays.on() {
+        assert_eq!(d.count(|c| &c.gather_barriers), gather_before + 1, "sun-shadow dispatch must emit AMD RT isolation barriers");
+    }
+
+    d.rec.segment();
+    d.r.frame();
+    d.quiet();
 }
 
 #[path = "device_tests.rs"]

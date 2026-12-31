@@ -28,6 +28,7 @@ use super::{
     WIDE, map_operands, mask, resolve,
 };
 
+mod histogram;
 mod lanes;
 mod scan;
 #[cfg(test)]
@@ -52,6 +53,9 @@ impl Module {
         }
         if passes & WATERFALL != 0 {
             changed |= self.collapse_invariant_wave_waterfalls();
+            if crate::emit::ray_bin_opt_enabled() {
+                changed |= self.rewrite_wave_histogram_loops(wave32);
+            }
         }
         if passes & SCAN != 0 && wave32 {
             changed |= self.rewrite_interval_scan_loops();
@@ -220,6 +224,641 @@ impl Module {
         let room = self.bin(b, Bin::Sub, limit, s);
         self.place_last(b, at);
         (s, room)
+    }
+
+    /// Every place of a pixel program in a heap that all its lanes have together, and that is not fixed in the code, is read from the first of them,
+    /// and bounded after that: a view's by `last_view` (nought: not at all), a sampler's by the last a heap can have. AMD's driver can else open a
+    /// place far outside the heap, and the card is lost (`emit::set_radeon`).
+    pub(crate) fn views_of_the_first_lane(&mut self, last_view: u32) {
+        const LAST_SAMPLER: u32 = 2047;
+        let i32t = self.int(32);
+        let mut any = false;
+        for b in 0..self.blocks.len() {
+            let mut read: Vec<(V, u32, V)> = Vec::new();
+            let mut at = 0;
+            while let Some(&i) = self.blocks[b].body.get(at) {
+                if let Some((index, sampler)) = self.common_place(i) {
+                    let last = if sampler { LAST_SAMPLER } else { last_view };
+                    // (Bounded already: by the least of both, and the first lane's comes before that.)
+                    let (from, last) = match self.op_of(index).and_then(|op| self.umin_limit(op)) {
+                        Some((from, limit)) => (from, if last == 0 { limit as u32 } else { last.min(limit as u32) }),
+                        None => (index, last),
+                    };
+                    if !matches!(from, V::Inst(_)) {
+                        at += 1;
+                        continue;
+                    }
+                    let there = read.iter().find(|r| (r.0, r.1) == (from, last)).map(|r| r.2);
+                    let place = there.unwrap_or_else(|| {
+                        let mut place = self.emit_dx_op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[from]);
+                        self.place_last(b, &mut at);
+                        if last != 0 {
+                            let last = self.i32(last);
+                            place = self.emit_dx_op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[place, last]);
+                            self.place_last(b, &mut at);
+                        }
+                        read.push((from, last, place));
+                        place
+                    });
+                    if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                        args[1] = place;
+                    }
+                    any = true;
+                }
+                at += 1;
+            }
+        }
+        if any {
+            let effects = self.effects();
+            self.drop_dead_insts(&effects);
+            self.drop_unused_functions();
+        }
+    }
+
+    /// Wave 7A Breakthrough A (hardened in Wave 11) — Per-UAV barrier-escape `globallycoherent` (`0x4000`) refinement.
+    ///
+    /// Runs post-optimization right before `dx.resources` metadata emission so dead handles and
+    /// ops are already gone. Promotes `0x4000` (`GLC=1`) on every UAV resource that can actually
+    /// observe cross-CU / cross-workgroup memory hazard on RDNA 2:
+    /// - Any UAV with an `atomic` op, or accessed by an explicit console non-atomic `glc` op.
+    /// - Any UAV that is BOTH written and read in a shader with a `dx.op.barrier`.
+    /// - Any UAV whose write can reach a `dx.op.barrier` followed by ANY title memory read
+    ///   (another UAV OR a non-host-metadata SRV load/sample/gather — covering cross-view
+    ///   `Table`/`Root` <-> `HeapDyn`, `Table` <-> `Table`, and Write-UAV -> Read-SRV aliasing
+    ///   across RDNA 2 WGP dual-CU L0 caches).
+    /// - Any UAV whose read is reachable after ANY UAV write followed by a `dx.op.barrier`.
+    /// - Any dynamically-indexed heap UAV (`HeapDyn` / `HeapConst`) when the shader has both
+    ///   heap-UAV writes/atomics and heap-UAV reads/atomics across a barrier.
+    /// - Any unknown/indirect UAV handle (fail-safe).
+    ///
+    /// Pure post-barrier write-only outputs (no barrier+read after the write) and pre-barrier
+    /// read-only non-aliased UAVs stay non-coherent (`0x4000` clear), keeping RDNA 2 L0/L1
+    /// write-combining and caching while closing cross-view L0 coherency gaps.
+    /// Returns `(coherent_roots, coherent_tables)` aligned 1:1 with `root_uavs` / `table_uavs`
+    /// plus the list of upgraded `(props0, props1)` pairs for diagnostics/tests.
+    pub(crate) fn refine_uav_coherence(
+        &mut self,
+        root_uavs: &[(u8, V)],
+        table_uavs: &[V],
+        glc_handles: &[V],
+        props_ty: Ty,
+    ) -> (Vec<bool>, Vec<bool>, Vec<(u32, u32)>) {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        enum UavId {
+            Root(usize),
+            Table(usize),
+            HeapConst(u64),
+            HeapDyn,
+            Unknown,
+        }
+        #[derive(Default, Clone, Copy)]
+        struct Access {
+            reads: bool,
+            writes: bool,
+            atomics: bool,
+            glc: bool,
+            write_before_barrier_read: bool,
+            read_after_write_barrier: bool,
+        }
+
+        let mut coh_root = vec![false; root_uavs.len()];
+        let mut coh_table = vec![false; table_uavs.len()];
+        if self.blocks.is_empty() {
+            return (coh_root, coh_table, Vec::new());
+        }
+
+        let reached = self.reached();
+        // Map known root/table UAV handles (and their underlying createHandleFromBinding values).
+        let mut handle_to_static: FxHashMap<V, UavId> = FxHashMap::default();
+        for (idx, &(_, h)) in root_uavs.iter().enumerate() {
+            handle_to_static.insert(h, UavId::Root(idx));
+            if let Some(Op::Call(_, args)) = self.op_of(h)
+                && let Some(&base) = args.get(1)
+            {
+                handle_to_static.insert(base, UavId::Root(idx));
+            }
+        }
+        for (idx, &h) in table_uavs.iter().enumerate() {
+            handle_to_static.insert(h, UavId::Table(idx));
+            if let Some(Op::Call(_, args)) = self.op_of(h)
+                && let Some(&base) = args.get(1)
+            {
+                handle_to_static.insert(base, UavId::Table(idx));
+            }
+        }
+
+        // First scan: find all reachable annotateHandle UAV instructions, immutable host-metadata
+        // root SRV handles (`t248..=255 space1`: RTAS, SLOT_TABLES, SLOT_SHIFTS, SLOT_MEMORY,
+        // SLOT_STRIDES), and whether any barrier exists.
+        let mut has_barrier = false;
+        let mut annot_uavs: Vec<(u32, u32, u32, UavId)> = Vec::new();
+        let mut inst_uav_id: FxHashMap<u32, UavId> = FxHashMap::default();
+        let mut host_meta_srvs: Vec<bool> = vec![false; self.insts.len()];
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.barrier" {
+                    has_barrier = true;
+                } else if name == "dx.op.createHandleFromBinding" && args.len() >= 2 {
+                    // ResBind aggregate: [lower, upper, space, class] (class 0 = SRV).
+                    if let V::Const(ci) = args[1]
+                        && let Const::Aggregate(elems) = &self.consts[ci as usize].1
+                        && elems.len() >= 4
+                        && let (Some(lo), Some(sp), Some(cls)) = (
+                            self.int_value(V::Const(elems[0])),
+                            self.int_value(V::Const(elems[2])),
+                            self.int_value(V::Const(elems[3])),
+                        )
+                        && cls == 0
+                        && sp == i64::from(crate::emit::shader::ROOT_CBV_SPACE)
+                        && lo >= 248
+                    {
+                        host_meta_srvs[i as usize] = true;
+                    }
+                } else if name == "dx.op.annotateHandle" && args.len() >= 3 {
+                    let base = args[1];
+                    let V::Const(ci) = args[2] else { continue };
+                    let Const::Aggregate(elems) = &self.consts[ci as usize].1 else { continue };
+                    if elems.len() < 2 {
+                        continue;
+                    }
+                    let (Some(p0), Some(p1)) = (
+                        self.int_value(V::Const(elems[0])),
+                        self.int_value(V::Const(elems[1])),
+                    ) else {
+                        continue;
+                    };
+                    let (p0, p1) = (p0 as u32, p1 as u32);
+                    if p0 & 0x1000 == 0 {
+                        if let V::Inst(bi) = base
+                            && host_meta_srvs[bi as usize]
+                        {
+                            host_meta_srvs[i as usize] = true;
+                        }
+                        continue;
+                    }
+                    let id = if let Some(&sid) = handle_to_static
+                        .get(&V::Inst(i))
+                        .or_else(|| handle_to_static.get(&base))
+                    {
+                        sid
+                    } else if let Some(Op::Call(bf, bargs)) = self.op_of(base)
+                        && self.funcs[*bf as usize].name == "dx.op.createHandleFromHeap"
+                        && bargs.len() >= 2
+                    {
+                        if let Some(k) = self.int_value(bargs[1]) {
+                            UavId::HeapConst(k as u64)
+                        } else {
+                            UavId::HeapDyn
+                        }
+                    } else {
+                        UavId::Unknown
+                    };
+                    annot_uavs.push((i, p0, p1, id));
+                    inst_uav_id.insert(i, id);
+                }
+            }
+        }
+
+        if annot_uavs.is_empty() {
+            return (coh_root, coh_table, Vec::new());
+        }
+
+        // Resolve a handle SSA value (following Phi/Select merges) to all candidate UavIds.
+        let resolve_ids = |start: V| -> Vec<UavId> {
+            let mut out = Vec::new();
+            let mut work = vec![start];
+            let mut seen = Vec::new();
+            while let Some(v) = work.pop() {
+                let V::Inst(idx) = v else { continue };
+                if seen.contains(&idx) {
+                    continue;
+                }
+                seen.push(idx);
+                if let Some(&id) = inst_uav_id.get(&idx) {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                    continue;
+                }
+                match &self.insts[idx as usize].op {
+                    Op::Select(_, t, f) => {
+                        work.push(*t);
+                        work.push(*f);
+                    }
+                    Op::Phi(arms) => {
+                        for &(a, _) in arms {
+                            work.push(a);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+
+        let is_host_meta_srv = |start: V| -> bool {
+            matches!(start, V::Inst(idx) if host_meta_srvs[idx as usize])
+        };
+
+        let classify_mem = |inst_id: u32| -> Option<(u8, V)> {
+            let Op::Call(f, args) = &self.insts[inst_id as usize].op else {
+                return None;
+            };
+            let name = self.funcs[*f as usize].name.as_str();
+            let kind = if name.starts_with("dx.op.textureLoad.")
+                || name.starts_with("dx.op.bufferLoad.")
+                || name.starts_with("dx.op.rawBufferLoad.")
+                || name.starts_with("dx.op.rawBufferVectorLoad.")
+                || name.starts_with("dx.op.sample")
+                || name.starts_with("dx.op.textureGather")
+            {
+                0u8 // read (UAV or SRV)
+            } else if name.starts_with("dx.op.textureStore.")
+                || name.starts_with("dx.op.bufferStore.")
+                || name.starts_with("dx.op.rawBufferStore.")
+                || name.starts_with("dx.op.rawBufferVectorStore.")
+            {
+                1u8 // UAV write
+            } else if name.starts_with("dx.op.atomicBinOp.")
+                || name.starts_with("dx.op.atomicCompareExchange.")
+                || name.starts_with("dx.op.bufferUpdateCounter")
+            {
+                2u8 // UAV atomic
+            } else {
+                return None;
+            };
+            let &hv = args.get(1)?;
+            Some((kind, hv))
+        };
+
+        let mut accesses: FxHashMap<UavId, Access> = FxHashMap::default();
+        let mut merged_groups: Vec<Vec<UavId>> = Vec::new();
+        // Per-instruction pre-classified tags for barrier-order CFG dataflow:
+        // bit 0 = barrier, bit 1 = UAV write/atomic, bit 2 = title memory read (UAV or non-host-meta SRV).
+        let mut op_flags: Vec<u8> = if has_barrier { vec![0u8; self.insts.len()] } else { Vec::new() };
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if has_barrier
+                    && let Op::Call(f, _) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.barrier"
+                {
+                    op_flags[i as usize] |= 1;
+                    continue;
+                }
+                let Some((kind, hv)) = classify_mem(i) else { continue };
+                let ids = resolve_ids(hv);
+                if has_barrier {
+                    if !ids.is_empty() && matches!(kind, 1 | 2) {
+                        op_flags[i as usize] |= 2;
+                    }
+                    if matches!(kind, 0 | 2) && (!ids.is_empty() || !is_host_meta_srv(hv)) {
+                        op_flags[i as usize] |= 4;
+                    }
+                }
+                if ids.len() > 1 {
+                    merged_groups.push(ids.clone());
+                }
+                for id in ids {
+                    let e = accesses.entry(id).or_default();
+                    match kind {
+                        0 => e.reads = true,
+                        1 => e.writes = true,
+                        _ => e.atomics = true,
+                    }
+                }
+            }
+        }
+
+        // Wave 11: exact barrier-order RAW reachability across all views (Table/Root/HeapDyn/SRV).
+        // If a UAV write can reach a `dx.op.barrier` followed by ANY title memory read (another
+        // UAV or any non-host-metadata SRV), mark that written UAV `0x4000` (`GLC=1`) so its store
+        // bypasses RDNA 2's per-CU L0 cache; symmetrically mark any UAV read reachable after a UAV
+        // write + `dx.op.barrier` so the reading CU never sees stale L0 data.
+        if has_barrier {
+            let nb = self.blocks.len();
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+            for b in (0..nb).filter(|&b| reached[b]) {
+                for &s in successors(self.blocks[b].term).iter() {
+                    if s < nb && reached[s] {
+                        preds[s].push(b);
+                    }
+                }
+            }
+
+            // Forward pass: `(in_w, in_wb)` — a UAV write (and subsequent barrier) happened earlier.
+            let mut in_w = vec![false; nb];
+            let mut in_wb = vec![false; nb];
+            loop {
+                let mut changed = false;
+                for b in (0..nb).filter(|&b| reached[b]) {
+                    let (mut w, mut wb) = (in_w[b], in_wb[b]);
+                    for &i in &self.blocks[b].body {
+                        let fl = op_flags[i as usize];
+                        if fl & 2 != 0 {
+                            w = true;
+                        }
+                        if fl & 1 != 0 && w {
+                            wb = true;
+                        }
+                    }
+                    for &s in successors(self.blocks[b].term).iter() {
+                        if s < nb && reached[s] {
+                            if w && !in_w[s] {
+                                in_w[s] = true;
+                                changed = true;
+                            }
+                            if wb && !in_wb[s] {
+                                in_wb[s] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for b in (0..nb).filter(|&b| reached[b]) {
+                let (mut w, mut wb) = (in_w[b], in_wb[b]);
+                for &i in &self.blocks[b].body {
+                    let fl = op_flags[i as usize];
+                    if wb
+                        && fl & 4 != 0
+                        && let Some((0, hv)) = classify_mem(i)
+                    {
+                        for id in resolve_ids(hv) {
+                            accesses.entry(id).or_default().read_after_write_barrier = true;
+                        }
+                    }
+                    if fl & 2 != 0 {
+                        w = true;
+                    }
+                    if fl & 1 != 0 && w {
+                        wb = true;
+                    }
+                }
+            }
+
+            // Backward pass: `(out_r, out_br)` — a barrier followed by a title memory read happens later.
+            let mut out_r = vec![false; nb];
+            let mut out_br = vec![false; nb];
+            loop {
+                let mut changed = false;
+                for b in (0..nb).rev().filter(|&b| reached[b]) {
+                    let (mut r, mut br) = (out_r[b], out_br[b]);
+                    for &i in self.blocks[b].body.iter().rev() {
+                        let fl = op_flags[i as usize];
+                        if fl & 4 != 0 {
+                            r = true;
+                        }
+                        if fl & 1 != 0 && r {
+                            br = true;
+                        }
+                    }
+                    for &p in &preds[b] {
+                        if r && !out_r[p] {
+                            out_r[p] = true;
+                            changed = true;
+                        }
+                        if br && !out_br[p] {
+                            out_br[p] = true;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for b in (0..nb).filter(|&b| reached[b]) {
+                let (mut r, mut br) = (out_r[b], out_br[b]);
+                for &i in self.blocks[b].body.iter().rev() {
+                    let fl = op_flags[i as usize];
+                    if br
+                        && fl & 2 != 0
+                        && let Some((1 | 2, hv)) = classify_mem(i)
+                    {
+                        for id in resolve_ids(hv) {
+                            accesses.entry(id).or_default().write_before_barrier_read = true;
+                        }
+                    }
+                    if fl & 4 != 0 {
+                        r = true;
+                    }
+                    if fl & 1 != 0 && r {
+                        br = true;
+                    }
+                }
+            }
+        }
+
+        for &gh in glc_handles {
+            for id in resolve_ids(gh) {
+                accesses.entry(id).or_default().glc = true;
+            }
+        }
+
+        // Dynamic heap aliasing: if any dynamic heap UAV exists and the shader has BOTH UAV
+        // writes/atomics AND UAV reads/atomics across a barrier (including promoted Table/Root
+        // views that originate from the same descriptor heap), any dynamic heap UAV could alias.
+        let mut any_heap_dyn = false;
+        let mut any_uav_reads_or_atomics = false;
+        let mut any_uav_writes_or_atomics = false;
+        for (&id, acc) in &accesses {
+            if matches!(id, UavId::HeapDyn) {
+                any_heap_dyn = true;
+            }
+            any_uav_reads_or_atomics |= acc.reads || acc.atomics;
+            any_uav_writes_or_atomics |= acc.writes || acc.atomics;
+        }
+        let heap_dyn_aliased =
+            has_barrier && any_heap_dyn && any_uav_reads_or_atomics && any_uav_writes_or_atomics;
+
+        let mut coherent_ids: FxHashMap<UavId, bool> = FxHashMap::default();
+        for &(_, _, _, id) in &annot_uavs {
+            let acc = accesses.get(&id).copied().unwrap_or_default();
+            let needs = match id {
+                UavId::Unknown => true,
+                UavId::HeapDyn => {
+                    acc.glc
+                        || acc.atomics
+                        || heap_dyn_aliased
+                        || acc.write_before_barrier_read
+                        || acc.read_after_write_barrier
+                }
+                UavId::HeapConst(_) => {
+                    acc.glc
+                        || acc.atomics
+                        || heap_dyn_aliased
+                        || (has_barrier && acc.reads && acc.writes)
+                        || acc.write_before_barrier_read
+                        || acc.read_after_write_barrier
+                }
+                UavId::Root(_) | UavId::Table(_) => {
+                    acc.glc
+                        || acc.atomics
+                        || (has_barrier && acc.reads && acc.writes)
+                        || acc.write_before_barrier_read
+                        || acc.read_after_write_barrier
+                }
+            };
+            if needs {
+                coherent_ids.insert(id, true);
+            }
+        }
+        // Propagate coherence across any Phi/Select-merged handle group.
+        loop {
+            let mut changed = false;
+            for grp in &merged_groups {
+                if grp.iter().any(|id| coherent_ids.get(id).copied().unwrap_or(false)) {
+                    for &id in grp {
+                        if !coherent_ids.get(&id).copied().unwrap_or(false) {
+                            coherent_ids.insert(id, true);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut upgraded = Vec::new();
+        for (inst_id, p0, p1, id) in annot_uavs {
+            if !coherent_ids.get(&id).copied().unwrap_or(false) {
+                continue;
+            }
+            let new_p0 = p0 | 0x4000;
+            if new_p0 != p0 {
+                let elems = [self.i32(new_p0), self.i32(p1)];
+                let agg = self.aggregate(props_ty, &elems);
+                if let Op::Call(_, args) = &mut self.insts[inst_id as usize].op
+                    && args.len() >= 3
+                {
+                    args[2] = agg;
+                }
+                upgraded.push((new_p0, p1));
+            }
+            match id {
+                UavId::Root(idx) => coh_root[idx] = true,
+                UavId::Table(idx) => coh_table[idx] = true,
+                _ => {}
+            }
+        }
+        (coh_root, coh_table, upgraded)
+    }
+
+    /// Wave 7A Breakthrough B3 — Safe cross-block `dx.op.waveReadLaneFirst.i32` deduplication.
+    ///
+    /// Deduplicates `waveReadLaneFirst.i32(x)` when strictly dominated by an earlier
+    /// `waveReadLaneFirst.i32(x)` whose active execution lane mask is PROVEN identical:
+    /// every block on the dominator chain from `def_blk` to `use_blk` has only predecessors in
+    /// the same active-lane equivalence class (reached solely via unconditional `Br` or a
+    /// wave-uniform `CondBr`). Never crosses a divergent branch, preserving exact lane-0
+    /// semantics on Wave64 and Wave32.
+    pub(crate) fn dedup_uniform_wave_first(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n < 2 || !self.no_helper_lanes {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let uniform = self.wave_uniform_set();
+        // Assign an active-lane equivalence class per block: a block inherits its immediate
+        // dominator's class iff every reachable predecessor is in that class and every incoming
+        // edge from a CondBr uses a wave-uniform condition.
+        let mut class = vec![usize::MAX; n];
+        for &b in &tree.order {
+            if b == 0 {
+                class[b] = 0;
+                continue;
+            }
+            let dom = tree.idom[b];
+            let dom_cls = if dom < n { class[dom] } else { usize::MAX };
+            let preds = &tree.preds[b];
+            let same_mask = dom_cls != usize::MAX
+                && !preds.is_empty()
+                && preds.iter().all(|&p| {
+                    class[p] == dom_cls
+                        && match self.blocks[p].term {
+                            Some(Term::Br(_)) => true,
+                            Some(Term::CondBr(c, _, _)) => matches!(c, V::Const(_))
+                                || matches!(c, V::Inst(ci) if uniform[ci as usize]),
+                            _ => false,
+                        }
+                });
+            class[b] = if same_mask { dom_cls } else { b };
+        }
+
+        // Walk dominator tree in preorder, maintaining active `(class, arg) -> first_call_v` map.
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        let mut seen: FxHashMap<(usize, V), V> = FxHashMap::default();
+        enum Step {
+            Enter(usize),
+            Leave(Vec<(usize, V)>),
+        }
+        let mut stack = vec![Step::Enter(0)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Leave(added) => {
+                    for k in added {
+                        seen.remove(&k);
+                    }
+                }
+                Step::Enter(b) => {
+                    let cls = class[b];
+                    let mut added = Vec::new();
+                    for &i in &self.blocks[b].body {
+                        let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                        if self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+                            && args.len() == 2
+                        {
+                            let arg = resolve(&repl, args[1]);
+                            let key = (cls, arg);
+                            if let Some(&first) = seen.get(&key) {
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                            } else {
+                                seen.insert(key, V::Inst(i));
+                                added.push(key);
+                            }
+                        }
+                    }
+                    stack.push(Step::Leave(added));
+                    for &ch in tree.children[b].iter().rev() {
+                        stack.push(Step::Enter(ch));
+                    }
+                }
+            }
+        }
+        if changed {
+            for b in &mut self.blocks {
+                b.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+            self.drop_unused_functions();
+        }
+        changed
+    }
+
+    /// The place an instruction opens in a heap, if all lanes have it together and the code does not fix it; and whether it is a sampler's.
+    fn common_place(&self, i: u32) -> Option<(V, bool)> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        let &[_, index, sampler, differs] = &args[..] else { return None };
+        let says = |v: V| self.int_value(v).is_some_and(|v| v != 0);
+        let ours = self.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && matches!(index, V::Inst(_)) && !says(differs);
+        ours.then(|| (index, says(sampler)))
     }
 
     /// Moves the last instruction of block `b` to place `at`, which is behind it then.
@@ -1092,7 +1731,7 @@ impl Module {
     /// Whether `i` may read or write a UAV: any call with an effect but a barrier, and any
     /// read of memory but through a view known to be read-only. (A pointer is to group memory
     /// or the lane's own: DXIL has none to a UAV.)
-    fn may_touch_uav(&self, effects: &[Effect], i: u32) -> bool {
+    pub(super) fn may_touch_uav(&self, effects: &[Effect], i: u32) -> bool {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return false;
         };

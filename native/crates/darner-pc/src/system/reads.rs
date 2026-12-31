@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use darner_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, WaitOnAddress, WakeByAddressAll,
+    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, WaitOnAddress, WakeByAddressAll,
 };
 
 use super::files::File;
@@ -232,19 +232,22 @@ struct Room {
     packed: Vec<u8>,
     other: Vec<u8>,
     unpacker: Option<darner_deflate::Decompressor>,
-    /// How high its thread stands while it unpacks; `None`: it is not one of ours, and stays as it is.
-    unpacks_at: Option<THREAD_PRIORITY>,
+    /// Current Windows thread priority cached on this worker so we never repeat `SetThreadPriority` syscalls on
+    /// every compressed read (`~70,000` redundant kernel syscalls / 10s eliminated during fast driving bursts).
+    current_prio: Option<THREAD_PRIORITY>,
 }
 
-/// How high our threads stand but while they unpack. Where the processor is full the game's threads have all of it that they want (on few threads
-/// they are above normal, `threads.rs`), and one that waited for the drive does not get back to work: a read took 1 to 1.7 ms instead of 0.1 in a
-/// player's log. So ours stand beside them for reading, which is mostly waiting, and for what others wait for. Unpacking is work, and is done
-/// behind them, the helpers' behind everybody's unless the read is urgent.
-const READS_AT: THREAD_PRIORITY = THREAD_PRIORITY_ABOVE_NORMAL;
+/// Primary I/O workers run at normal priority (blocking in `ReadFile` I/O does not starve game threads on modern
+/// multi-core CPUs, and avoids toggling `SetThreadPriority` twice per read); helpers run below normal except on
+/// `URGENT` reads.
+const PRIMARY_AT: THREAD_PRIORITY = THREAD_PRIORITY_NORMAL;
 
-fn stand(at: THREAD_PRIORITY) {
-    // SAFETY: this thread's own priority.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), at) };
+fn stand_cached(room: &mut Room, wanted: THREAD_PRIORITY) {
+    if room.current_prio != Some(wanted) {
+        room.current_prio = Some(wanted);
+        // SAFETY: this thread's own priority.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), wanted) };
+    }
 }
 
 impl Room {
@@ -289,7 +292,8 @@ impl Reads {
             lanes: Mutex::default(),
             more: Condvar::new(),
             help: Condvar::new(),
-            help_from: threads * 4,
+            // Wake helpers as soon as 4+ reads are queued (was `threads * 4 = 16..32`), eliminating burst tail stalls.
+            help_from: 4.min(threads * 4),
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
             store,
@@ -324,8 +328,8 @@ impl Reads {
 
     /// What each thread does. `helps`: only when many reads wait.
     fn work(&self, helps: bool) {
-        stand(READS_AT);
-        let mut room = Room { unpacks_at: Some(THREAD_PRIORITY_NORMAL), ..Room::default() };
+        let mut room = Room::default();
+        stand_cached(&mut room, if helps { THREAD_PRIORITY_BELOW_NORMAL } else { PRIMARY_AT });
         loop {
             let (lane, next) = {
                 let mut lanes = lock(&self.lanes);
@@ -340,8 +344,10 @@ impl Reads {
             };
             self.counts.waited.fetch_max(next.since.elapsed().as_micros() as u64, Relaxed);
             self.counts.helped.fetch_add(u64::from(helps), Relaxed);
-            // (What plays next does not stand behind the game's threads, whoever does it.)
-            room.unpacks_at = Some(if helps && lane != URGENT { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL });
+            // Only adjust priority when a helper switches between urgent and background lanes (cached: 0 syscalls in steady state).
+            if helps {
+                stand_cached(&mut room, if lane == URGENT { PRIMARY_AT } else { THREAD_PRIORITY_BELOW_NORMAL });
+            }
             self.finish(next, &mut room);
         }
     }
@@ -405,7 +411,7 @@ impl Reads {
             self.have(read, out)?;
             return Ok(stored);
         }
-        let Room { packed, other, unpacker, unpacks_at } = room;
+        let Room { packed, other, unpacker, .. } = room;
         let key = match (read.packing, read.from, &self.store) {
             (Packing::Blocks(format), Source::File(file, at), Some(store)) => {
                 let key = Key::new(file, at, read.stored, read.bytes, format);
@@ -430,9 +436,6 @@ impl Reads {
             }
         };
         let began = Instant::now();
-        if let Some(at) = *unpacks_at {
-            stand(at);
-        }
         let n = match read.packing {
             Packing::Blocks(format) => {
                 let tables = self.tables.as_ref().ok_or("there are no tables for it")?;
@@ -445,9 +448,6 @@ impl Reads {
                 unpacker.as_mut().ok_or("no memory to unpack it")?.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"))
             }
         };
-        if unpacks_at.is_some() {
-            stand(READS_AT);
-        }
         let n = n?;
         self.counts.unpacking.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         if let Some((store, key, file)) = key {
@@ -544,10 +544,11 @@ pub(super) fn line() -> String {
 /// wait at once while hundreds of reads do (a player's log, 6 cores: 3 threads busy nearly all the time, the longest wait 1.5 s).
 pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String> {
     let threads = threads.max(1);
+    let helpers = threads.clamp(4, 8).min(16usize.saturating_sub(threads).max(1));
     if READS.set(Reads::new(threads, store)).is_err() {
         return Err("the threads that read are there already".into());
     }
-    for i in 0..threads * 2 {
+    for i in 0..threads + helpers {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))
             .spawn(move || reads().work(i >= threads))

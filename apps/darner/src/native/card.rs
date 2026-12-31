@@ -3,6 +3,7 @@
 //! driver that fails here ends nobody else.
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use windows::core::Interface;
 const CAN: &str = "card: ";
 const CANNOT: &str = "no card: ";
 pub(super) const IN_PLACE: &str = "Resizable BAR (is it on in the BIOS?)";
-const PATIENCE: Duration = Duration::from_secs(30);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The card the native program would take, with its driver's version. `Err`: there is none, and what each lacks. `cvv`:
 /// the native program will ask NVIDIA's driver for the memory the processor writes, where Windows has none.
@@ -42,6 +43,117 @@ pub(super) fn ask(cvv: bool) -> Result<String> {
     read(&said).unwrap_or_else(|| bail!("the graphics card could not be asked ({ended})"))
 }
 
+/// Runs the out-of-process [`ask`] probe first; if it times out or fails (e.g. cold Defender MAPS
+/// stall on a freshly compiled exe) and `allow_in_process` is true (native launch that will not
+/// fall back to classic D3D12 in this process), immediately falls back to an in-process probe (<100 ms).
+pub(super) fn ask_or_in_process(cvv: bool, allow_in_process: bool) -> Result<String> {
+    match ask(cvv) {
+        Ok(card) => Ok(card),
+        Err(why) if allow_in_process => {
+            println!("native         out-of-process card probe failed ({why:#}); probing graphics card in-process");
+            let line = look_with_cvv(cvv);
+            read(&line).unwrap_or_else(|| Err(why))
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// Resolves the `D3D12Core.dll` path used for `card.stamp` keying: prefers `native/D3D12/D3D12Core.dll`,
+/// falling back to `beside/D3D12/D3D12Core.dll` before first extraction so helper pre-warms match.
+pub(super) fn resolve_d3d12_core(folder: &Path, beside: &Path) -> PathBuf {
+    let in_native = folder.join("D3D12/D3D12Core.dll");
+    if in_native.is_file() {
+        in_native
+    } else {
+        beside.join("D3D12/D3D12Core.dll")
+    }
+}
+
+/// Lightweight DXGI-only hardware & driver fingerprint (NO `D3D12CreateDevice`), keyed with the
+/// D3D12Core runtime, executable stamp, and `cvv` flag so warm launches skip spawning the
+/// `native-card` subprocess unless hardware, driver, runtime, binary, or `cvv` changed.
+fn dxgi_fingerprint() -> Option<String> {
+    windows_own_winmm();
+    // SAFETY: pure DXGI factory/adapter enumeration; creates no Direct3D 12 device.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut sig = String::new();
+        for i in 0.. {
+            let Ok(card) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) else {
+                break;
+            };
+            let Ok(desc) = card.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let driver = card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
+            sig.push_str(&format!(
+                "{:04x}:{:04x}:{:08x}:{:02x}:{:x}:{:x}:{driver:016x};",
+                desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision, desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart
+            ));
+        }
+        (!sig.is_empty()).then_some(sig)
+    }
+}
+
+fn card_cache_key(cvv: bool, dxgi: &str, d3d12_stamp: Option<(u64, u128)>, exe_stamp: Option<(u64, u128)>) -> String {
+    let fmt = |s: Option<(u64, u128)>| s.map_or_else(|| "none".to_owned(), |(l, t)| format!("{l}:{t}"));
+    format!("v1\t{}\t{dxgi}\t{}\t{}", u8::from(cvv), fmt(d3d12_stamp), fmt(exe_stamp))
+}
+
+fn current_cache_key(cvv: bool, d3d12_core: &Path) -> Option<String> {
+    let dxgi = dxgi_fingerprint()?;
+    let d3d12 = super::parts::file_stamp(d3d12_core);
+    let exe = std::env::current_exe().ok().and_then(|p| super::parts::file_stamp(&p));
+    Some(card_cache_key(cvv, &dxgi, d3d12, exe))
+}
+
+fn read_cached_card(stamp_file: &Path, expected_key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(stamp_file).ok()?;
+    let (key, value) = text.split_once('\n')?;
+    (key == expected_key && !value.trim().is_empty()).then(|| value.trim().to_owned())
+}
+
+fn write_cached_card(stamp_dir: &Path, key: &str, card: &str) {
+    if std::fs::create_dir_all(stamp_dir).is_ok() {
+        let _ = super::put(&stamp_dir.join("card.stamp"), format!("{key}\n{card}\n").as_bytes());
+    }
+}
+
+/// Pre-warms `card.stamp` from `darner.exe native-card` helper output (used by
+/// `Check-Native-Ready.cmd` and `Solstice-Studio`) so the first game launch hits cache in <10 ms.
+pub(super) fn warm_cache_from_helper(cvv: bool, d3d12_core: &Path, stamp_dir: &Path, look_line: &str) {
+    let cache_on = !std::env::var("DARNER_CARD_CACHE").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+    if !cache_on {
+        return;
+    }
+    if let Some(Ok(card)) = read(look_line)
+        && let Some(key) = current_cache_key(cvv, d3d12_core)
+    {
+        write_cached_card(stamp_dir, &key, &card);
+    }
+}
+
+/// Cached variant of [`ask`]: returns the cached adapter/driver string in <10 ms when the DXGI
+/// adapter/driver signature, `D3D12Core.dll` stamp, executable stamp, and `cvv` all match.
+/// Falls back to an in-process probe if `allow_in_process` is true and the child stalls or fails.
+/// Set `DARNER_CARD_CACHE=0` to always run the D3D12 probe.
+pub(super) fn ask_cached(cvv: bool, d3d12_core: &Path, stamp_dir: &Path, allow_in_process: bool) -> Result<String> {
+    let cache_on = !std::env::var("DARNER_CARD_CACHE").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+    let stamp_file = stamp_dir.join("card.stamp");
+    let key = cache_on.then(|| current_cache_key(cvv, d3d12_core)).flatten();
+    if let Some(key) = &key
+        && let Some(hit) = read_cached_card(&stamp_file, key)
+    {
+        return Ok(hit);
+    }
+    let card = ask_or_in_process(cvv, allow_in_process)?;
+    if let Some(key) = &key {
+        write_cached_card(stamp_dir, key, &card);
+    }
+    Ok(card)
+}
+
 /// What the answer ends with: the kind of card its programs are made for (`darner_pack::Card`).
 const KIND: &str = ", programs for ";
 
@@ -50,12 +162,13 @@ pub(super) fn kind(card: &str) -> &str {
     card.rsplit_once(KIND).map_or("", |c| c.1)
 }
 
-/// The kind of a card, by its maker's number and the most lanes of a wave it runs, as Darner tells its converter.
-fn kind_of(maker: u32, device: &ID3D12Device) -> darner_pack::Card {
+/// The kind of a card, by its maker's number and its own and the most lanes of a wave it runs, as Darner tells its converter.
+fn kind_of(maker: u32, number: u32, device: &ID3D12Device) -> darner_pack::Card {
     let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.is_ok();
-    darner_pack::Card { nvidia: maker == 0x10de, amd: maker == 0x1002, lanes: if known { waves.WaveLaneCountMax } else { 32 } }
+    let amd = maker == 0x1002;
+    darner_pack::Card { nvidia: maker == 0x10de, amd, rdna2: amd && darner_pack::is_rdna2(number), lanes: if known { waves.WaveLaneCountMax } else { 32 } }
 }
 
 fn read(said: &str) -> Option<Result<String>> {
@@ -77,8 +190,13 @@ fn windows_own_winmm() {
 
 /// The answer, as the line [`ask`] reads.
 pub(super) fn look() -> String {
+    let asked = std::env::var("DARNER_CVV").is_ok_and(|v| v == "1");
+    look_with_cvv(asked)
+}
+
+fn look_with_cvv(asked: bool) -> String {
     windows_own_winmm();
-    match find() {
+    match find_with_cvv(asked) {
         Ok(card) => format!("{CAN}{card}"),
         Err(why) => format!("{CANNOT}{why}"),
     }
@@ -151,9 +269,8 @@ fn advice(lacks: &[&str], vendor: u32, asked: bool) -> &'static str {
 }
 
 /// The first card that can do all of it, in the order the native program looks at them.
-fn find() -> Result<String, String> {
+fn find_with_cvv(asked: bool) -> Result<String, String> {
     let mut refused = Vec::new();
-    let asked = std::env::var("DARNER_CVV").is_ok_and(|v| v == "1");
     // SAFETY: plain creations and queries.
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("Windows lists no graphics cards: {e}"))?;
@@ -174,7 +291,7 @@ fn find() -> Result<String, String> {
             if lacks.is_empty() {
                 let driver = card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
                 let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
-                return Ok(format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(said.VendorId, &device)));
+                return Ok(format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(said.VendorId, said.DeviceId, &device)));
             }
             refused.push(format!("{name} lacks {}{}", lacks.join(", "), advice(&lacks, said.VendorId, asked)));
         }
@@ -210,8 +327,47 @@ mod tests {
         assert_eq!(read("D3D12 runtime: x\ncard: Card 1, driver 32.0\r\n").unwrap().unwrap(), "Card 1, driver 32.0");
         assert_eq!(read("no card: Card 1 lacks mesh shaders\n").unwrap().unwrap_err().to_string(), "Card 1 lacks mesh shaders");
         assert!(read("").is_none());
-        assert_eq!((kind("Card 1, driver 32.0, programs for amd-64"), kind("Card 1")), ("amd-64", ""));
+        assert_eq!((kind("Card 1, driver 32.0, programs for amd-64-rdna2"), kind("Card 1")), ("amd-64-rdna2", ""));
         // (Whatever this PC has: an answer, not a crash.)
         assert!(read(&look()).is_some());
+    }
+
+    #[test]
+    fn card_cache_hits_on_matching_key_and_invalidates_on_driver_or_runtime_change() {
+        let at = super::super::tests::Scratch::new("card-cache");
+        let stamp = at.0.join("card.stamp");
+        let k1 = card_cache_key(false, "1002:73a5:0:c0:0:1:00200000523588ba;", Some((3_000_000, 42)), Some((50_000_000, 99)));
+        let k_driver = card_cache_key(false, "1002:73a5:0:c0:0:1:00200000523588bb;", Some((3_000_000, 42)), Some((50_000_000, 99)));
+        let k_cvv = card_cache_key(true, "1002:73a5:0:c0:0:1:00200000523588ba;", Some((3_000_000, 42)), Some((50_000_000, 99)));
+        let k_d3d = card_cache_key(false, "1002:73a5:0:c0:0:1:00200000523588ba;", Some((3_000_001, 42)), Some((50_000_000, 99)));
+        std::fs::write(&stamp, format!("{k1}\nAMD Radeon RX 6950 XT, driver 32.0, programs for amd-64-rdna2\n")).unwrap();
+        assert_eq!(read_cached_card(&stamp, &k1).as_deref(), Some("AMD Radeon RX 6950 XT, driver 32.0, programs for amd-64-rdna2"));
+        assert_eq!(read_cached_card(&stamp, &k_driver), None);
+        assert_eq!(read_cached_card(&stamp, &k_cvv), None);
+        assert_eq!(read_cached_card(&stamp, &k_d3d), None);
+    }
+
+    #[test]
+    fn warm_cache_from_helper_caches_valid_card_and_skips_errors_and_resolves_d3d12() {
+        let at = super::super::tests::Scratch::new("card-helper-warm");
+        let (folder, beside, stamps) = (at.0.join("native"), at.0.join("beside"), at.0.join("stamps"));
+        std::fs::create_dir_all(beside.join("D3D12")).unwrap();
+        let beside_dll = beside.join("D3D12/D3D12Core.dll");
+        std::fs::write(&beside_dll, b"beside").unwrap();
+        assert_eq!(resolve_d3d12_core(&folder, &beside), beside_dll);
+        std::fs::create_dir_all(folder.join("D3D12")).unwrap();
+        let native_dll = folder.join("D3D12/D3D12Core.dll");
+        std::fs::write(&native_dll, b"native").unwrap();
+        assert_eq!(resolve_d3d12_core(&folder, &beside), native_dll);
+
+        // Error answer never pollutes card.stamp.
+        warm_cache_from_helper(false, &native_dll, &stamps, "no card: lacks ReBAR\n");
+        assert!(!stamps.join("card.stamp").exists());
+
+        // Valid answer writes card.stamp matching current_cache_key.
+        warm_cache_from_helper(false, &native_dll, &stamps, "card: Test GPU, driver 1.0, programs for amd-64-rdna2\n");
+        if let Some(key) = current_cache_key(false, &native_dll) {
+            assert_eq!(read_cached_card(&stamps.join("card.stamp"), &key).as_deref(), Some("Test GPU, driver 1.0, programs for amd-64-rdna2"));
+        }
     }
 }

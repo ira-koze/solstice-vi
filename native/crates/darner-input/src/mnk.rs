@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use crate::keys::{self, Keys};
 use crate::menumouse::UiMode;
 use crate::mouselook::Phone;
-use crate::native_actions::{PadLayout, StickContext};
+use crate::native_actions::{PadLayout, StickContext, TriggerContext};
 use crate::pad::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
 };
@@ -1964,6 +1964,8 @@ fn hides_cursor() -> bool {
 enum TriggerMode {
     #[default]
     Off,
+    /// A click is a whole press at once, but light holds and their trim keys count (61c8f6c).
+    Digital,
     Scripted,
     // RightStickMouse already routes vehicle controls as on foot. Keep the
     // actual seat here so changing seats starts a fresh pair of holds.
@@ -1971,16 +1973,23 @@ enum TriggerMode {
 }
 
 impl TriggerMode {
-    fn select(available: bool, seat: Seat, paired: bool, manual: bool) -> Self {
+    fn select(available: bool, seat: Seat, context: TriggerContext, manual: bool) -> Self {
         if !available {
             Self::Off
-        } else if seat == Seat::None && paired {
+        } else if seat == Seat::None && context == TriggerContext::Drill {
             Self::Scripted
+        } else if seat == Seat::None && context == TriggerContext::Digital {
+            Self::Digital
         } else if manual {
             Self::Manual(seat)
         } else {
             Self::Off
         }
+    }
+
+    /// The game asks for both triggers, by their own names.
+    fn paired(self) -> bool {
+        matches!(self, Self::Digital | Self::Scripted)
     }
 
     /// None releases this side. Some(0) holds its exact pressure.
@@ -2019,7 +2028,7 @@ impl AnalogTriggers {
             self.level = [0.0; 2];
             self.last = None;
         }
-        if mode != TriggerMode::Scripted {
+        if !mode.paired() {
             // A trigger still down when the drill finishes must be released
             // before it can become a full digital press in the world.
             for (over, down) in self.held_over.iter_mut().zip(held) {
@@ -2234,12 +2243,67 @@ const PAD_SOURCES: [u32; 16] = [
     RIGHT_SHOULDER, RT, RIGHT_STICK, VIEW, MENU,
 ];
 
+/// Latches the on-screen prompted pad buttons when the driver presses the handbrake key so
+/// a press keeps what it started as (ported from LMB `v0.9.0` `HandbrakePress`).
+struct HandbrakePress {
+    held: AtomicBool,
+    prompted: AtomicU32,
+}
+
+static HANDBRAKE_PRESS: HandbrakePress = HandbrakePress::new();
+
+impl HandbrakePress {
+    const fn new() -> Self {
+        Self { held: AtomicBool::new(false), prompted: AtomicU32::new(0) }
+    }
+
+    fn prompted_when_pressed(&self, held: bool, prompted: u32) -> u32 {
+        let was_held = self.held.swap(held, Relaxed);
+        if !held {
+            return 0;
+        }
+        if !was_held {
+            self.prompted.store(prompted, Relaxed);
+            if prompted != 0 {
+                tracing::info!(prompted, "vehicle controls: handbrake key pressed with a prompt on screen");
+            }
+        }
+        self.prompted.load(Relaxed)
+    }
+}
+
+/// Lets the driver's handbrake key (`Space`) answer an on-screen prompt that asks for its on-foot
+/// button (`X`) without losing handbrake, while suppressing duplicate `A` in partner menus where
+/// both `A` and `X` are prompted (`LMB v0.9.0` `answer_prompt`).
+fn answer_prompt(b: &Bindings, held: impl Fn(u8) -> bool, prompted: u32, buttons: u32, handbrake_bit: u32) -> u32 {
+    if prompted == 0 || b.handbrake == 0 {
+        return buttons;
+    }
+    let on_foot = b
+        .buttons
+        .iter()
+        .filter(|&&(vk, _)| vk == b.handbrake)
+        .fold(0, |all, &(_, bit)| all | bit);
+    let answer = on_foot & prompted;
+    if answer == 0 {
+        return buttons;
+    }
+    let a_from_another_key = b
+        .buttons
+        .iter()
+        .any(|&(vk, bit)| bit == handbrake_bit && vk != b.handbrake && vk != 0 && held(vk));
+    let handbrake_answers_too = prompted & handbrake_bit != 0 && !a_from_another_key;
+    let kept = if handbrake_answers_too { buttons & !handbrake_bit } else { buttons };
+    kept | answer
+}
+
 #[derive(Clone, Copy, Default)]
 struct GameplayControls {
     layout: PadLayout,
     shoulder_bound: bool,
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
+    prompted: u32,
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2449,6 +2513,10 @@ fn eval_pad(
                 f32::from(u8::from(gas)).max(move_up),
             );
             buttons |= mapped;
+            if handbrake_active && held(b.handbrake) {
+                let handbrake_bit = route_bits(gameplay_controls.layout, A) & !(LT | RT);
+                buttons = answer_prompt(b, &other_held, gameplay_controls.prompted, buttons, handbrake_bit);
+            }
             left_trigger = lt;
             right_trigger = rt;
         }
@@ -2765,13 +2833,30 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let mode = TriggerMode::select(
         gameplay && !unlocked && context != StickContext::Radio,
         actual_seat,
-        foot_gameplay && crate::native_actions::minigame_triggers_active(),
+        if foot_gameplay && !any_cinematic && !crate::ways::on("bindings_only") {
+            crate::native_actions::trigger_context()
+        } else {
+            TriggerContext::Idle
+        },
         rs_mouse_held,
     );
-    let analog = mode == TriggerMode::Scripted;
+    let paired = mode.paired();
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
-    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
+    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !paired;
     let mut gameplay_controls = GameplayControls::default();
+    let braking = in_world
+        && driving
+        && !radial_wheel
+        && !phone_up
+        && !cinematic
+        && !quick_nav
+        && seat == Seat::Driver
+        && b.handbrake != 0
+        && held(b.handbrake);
+    gameplay_controls.prompted = HANDBRAKE_PRESS.prompted_when_pressed(
+        braking,
+        crate::prompted::prompted_buttons(),
+    );
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
@@ -2796,7 +2881,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         darner_game::prompts::KeyCapLayout::default()
     };
     caps.show();
-    if gameplay && !analog {
+    if gameplay && !paired {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
     let mut pad = eval_pad(
@@ -3565,15 +3650,28 @@ mod tests {
         available: bool,
         vks: &[u8],
     ) -> Sample {
+        let context = if paired { TriggerContext::Drill } else { TriggerContext::Idle };
+        sample_triggers(mouse, b, now, actual_seat, context, available, vks)
+    }
+
+    fn sample_triggers(
+        mouse: &mut Mouse,
+        b: &Bindings,
+        now: Instant,
+        actual_seat: Seat,
+        context: TriggerContext,
+        available: bool,
+        vks: &[u8],
+    ) -> Sample {
         let keys = ks(vks);
         let held = |vk| key_held(keys, vk);
         let manual = manual_stick_held(b, false, held);
         let seat = control_seat(actual_seat, true, manual, StickContext::Idle);
-        let mode = TriggerMode::select(available, actual_seat, paired, manual);
+        let mode = TriggerMode::select(available, actual_seat, context, manual);
         let down = [0, 1].map(|i| b.axes[i].iter().copied().any(&held));
         mouse.triggers.step(now, mode, down, mode.trim(b, held));
         let mut controls = GameplayControls::default();
-        if mode != TriggerMode::Scripted {
+        if !mode.paired() {
             controls.blocked_triggers = mouse.triggers.held_over;
         }
         let pad = eval_pad(
@@ -3581,6 +3679,71 @@ mod tests {
         );
         // Exercise the final retention guard even if the caller would enable it.
         mouse.triggers.finish(pad, true)
+    }
+
+    #[test]
+    fn workout_clicks_press_and_release_independently_without_a_ramp_or_retained_taps() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let mut mouse = Mouse::default();
+        let at = Instant::now();
+        let mut press = |ms, keys: &[u8]| {
+            let sample = sample_triggers(
+                &mut mouse, &b, at + Duration::from_millis(ms), Seat::None, TriggerContext::Digital, true, keys,
+            );
+            assert!(!sample.retain_taps);
+            [sample.pad.left_trigger, sample.pad.right_trigger]
+        };
+        assert_eq!(press(0, &[1]), [0.0, 1.0]);
+        assert_eq!(press(1, &[1, 2]), [1.0; 2]);
+        assert_eq!(press(2, &[2]), [1.0, 0.0]);
+        assert_eq!(press(3, &[1]), [0.0, 1.0]);
+        assert_eq!(press(4, &[]), [0.0; 2]);
+        assert_eq!(press(5, b"UO"), [0.5; 2]);
+        assert_eq!(press(105, &[b'U', b'O', b'8', 1]), [0.625, 1.0]);
+        assert_eq!(press(106, &[]), [0.0; 2]);
+        assert_eq!(press(107, &[1]), [0.0, 1.0]);
+        // Carrying a held mouse button out of a workout must not fire in the world.
+        let mut world = |ms, keys: &[u8]| {
+            trigger_sample(&mut mouse, &b, at + Duration::from_millis(ms), false, keys)
+        };
+        assert_eq!(world(108, &[1, 2]), [1.0, 0.0]);
+        assert_eq!(world(109, &[]), [0.0; 2]);
+        assert_eq!(world(110, &[1]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn driver_space_answers_on_screen_prompts_and_latches_per_press() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let press = HandbrakePress::new();
+        let poll = |vks: &[u8], seat: Seat, cinematic: bool, radial: bool, prompted: u32| {
+            let keys = ks(vks);
+            let held = |vk| key_held(keys, vk);
+            let braking = seat == Seat::Driver && !cinematic && !radial && b.handbrake != 0 && held(b.handbrake);
+            let controls = GameplayControls {
+                prompted: press.prompted_when_pressed(braking, prompted),
+                ..Default::default()
+            };
+            eval_pad(&b, held, keys, seat, cinematic, radial, UiMode::None, PadState::default(), 0, [0.0; 2], controls).buttons
+        };
+        // Normal driving with no prompt -> handbrake (A) only.
+        assert_eq!(poll(&[0x20], Seat::Driver, false, false, 0), A);
+        // Prompt appears mid-hold -> latched press stays A until released.
+        assert_eq!(poll(&[0x20], Seat::Driver, false, false, X), A);
+        assert_eq!(poll(&[], Seat::Driver, false, false, X), 0);
+        // Fresh Space press while X prompt is visible -> handbrake (A) + prompt answer (X).
+        assert_eq!(poll(&[0x20], Seat::Driver, false, false, X), A | X);
+        // Keeps answering through release even if prompt clears mid-press.
+        assert_eq!(poll(&[0x20], Seat::Driver, false, false, 0), A | X);
+        assert_eq!(poll(&[], Seat::Driver, false, false, 0), 0);
+        // Partner menu prompting A | B | X | Y -> Space sends ONLY X (suppresses duplicate A).
+        assert_eq!(poll(&[0x20], Seat::Driver, false, false, A | B | X | Y), X);
+        assert_eq!(poll(&[], Seat::Driver, false, false, 0), 0);
+        // Another key holding A (Enter) keeps both A and X.
+        assert_eq!(poll(&[0x20, 0x0D], Seat::Driver, false, false, A | B | X | Y), A | X);
+        assert_eq!(poll(&[], Seat::Driver, false, false, 0), 0);
+        // Radial wheel / cinematic camera keep literal X without handbrake.
+        assert_eq!(poll(&[0x20], Seat::Driver, false, true, X), X);
+        assert_eq!(poll(&[0x20], Seat::Driver, true, false, X), X);
     }
 
     #[test]
@@ -5295,5 +5458,16 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(off_aim_x.buttons & X, X);
+    }
+
+    #[test]
+    fn non_drill_trigger_mode_never_ramps_digital_mouse_clicks() {
+        let mut mouse = Mouse::default();
+        let b = stock_bindings();
+        let at = Instant::now();
+        // When paired drill detection is false (combat, Fix Steps PULL, cinematic, or bindings_only),
+        // single or dual mouse clicks deliver immediate full 1.0 trigger pull (no 1.25 s ramp).
+        assert_eq!(trigger_sample(&mut mouse, &b, at, false, &[1]), [0.0, 1.0]);
+        assert_eq!(trigger_sample(&mut mouse, &b, at + Duration::from_millis(8), false, &[1, 2]), [1.0, 1.0]);
     }
 }

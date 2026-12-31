@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// Every translation's number. Raised, all are made again.
-pub const CONVERTER: u32 = 1;
+pub const CONVERTER: u32 = 11;
 
 /// The lowest [`CONVERTER`] whose finished translations a start may still run with while the new
 /// ones are made (`darner-gpu` `shader_cache::settled`). Raise it to [`CONVERTER`] when what a
@@ -86,6 +86,8 @@ pub const RULES: &[&str] = &[
     include_str!("emit/by_hash/cube_arrays.rs"),
     include_str!("emit/by_hash/defrag_scan.rs"),
     include_str!("emit/by_hash/exchanged_adds.rs"),
+    include_str!("emit/by_hash/few_rays.rs"),
+    include_str!("emit/by_hash/finite_products.rs"),
     include_str!("emit/by_hash/fog_tile_bounds.rs"),
     include_str!("emit/by_hash/half_wave_lds.rs"),
     include_str!("emit/by_hash/idle_lds_reads.rs"),
@@ -97,6 +99,7 @@ pub const RULES: &[&str] = &[
     include_str!("emit/by_hash/rules.rs"),
     include_str!("emit/by_hash/stripped_gone.rs"),
     include_str!("emit/by_hash/whole.rs"),
+    include_str!("emit/by_hash/young_light.rs"),
     include_str!("emit/sites/table.rs"),
 ];
 

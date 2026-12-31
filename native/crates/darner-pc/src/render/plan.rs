@@ -57,12 +57,13 @@ pub struct RootView {
     pub param: u32,
 }
 
-/// The constant view at an entry of a table, as a root constant view.
+/// The constant view at an entry of a table, as a root constant view, or (`bounded`) as a descriptor table of one CBV so hardware enforces the buffer end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableCbv {
     pub slot: u8,
     pub entry: u32,
     pub param: u32,
+    pub bounded: bool,
 }
 
 /// The raw buffer at an entry of a table, as a root shader view: the address on 16 bytes, the rest as two bits of the word
@@ -148,4 +149,25 @@ pub struct Plan {
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
+    /// True when built over one of the 3 canonical SM 6.6 Hybrid Bindless Unified Root Signatures (`rootsig::build_unified`).
+    pub unified: bool,
+}
+
+impl Plan {
+    /// Whether this pipeline uses a canonical Unified Root Signature (`0` `space2` tables, `0` baked static samplers).
+    #[inline]
+    pub fn is_unified(&self) -> bool {
+        self.unified
+    }
+
+    /// Whether any stage binds `space2` descriptor tables (`srvs`, `uavs`, or `samplers`).
+    #[inline]
+    pub fn has_space2_tables(&self) -> bool {
+        self.stages.iter().any(|s| !s.srvs.is_empty() || !s.uavs.is_empty() || !s.samplers.is_empty())
+    }
+
+    /// Whether a program of this pipeline accepts a group-X offset ([`Source::FirstGroupX`]) so large dispatches can be split into parts ([`super::parts`]).
+    pub fn in_parts(&self) -> bool {
+        self.stages.iter().any(|s| s.words.as_ref().is_some_and(|w| w.from.iter().any(|&(_, from)| from == Source::FirstGroupX)))
+    }
 }

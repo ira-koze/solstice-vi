@@ -88,8 +88,29 @@ impl Place {
         (crc32(0, &entry[..ENTRY - 4]) == word(ENTRY - 4)).then_some((Key(entry[..KEY].try_into().ok()?), place))
     }
 
+    #[cfg(test)]
     fn head(&self, key: &Key, name: &str) -> Vec<u8> {
-        [&MARK.to_le_bytes(), &self.name.to_le_bytes(), &key.0[..], name.as_bytes()].concat()
+        let mut buf = Vec::with_capacity(HEAD + name.len());
+        self.write_head(key, name, &mut buf);
+        buf
+    }
+
+    fn write_head(&self, key: &Key, name: &str, buf: &mut Vec<u8>) {
+        buf.clear();
+        buf.extend_from_slice(&MARK.to_le_bytes());
+        buf.extend_from_slice(&self.name.to_le_bytes());
+        buf.extend_from_slice(&key.0);
+        buf.extend_from_slice(name.as_bytes());
+    }
+
+    #[inline]
+    fn matches_head(&self, key: &Key, name: &str, head: &[u8]) -> bool {
+        let head_len = HEAD + name.len();
+        head.len() == head_len
+            && head[..4] == MARK.to_le_bytes()
+            && head[4..8] == self.name.to_le_bytes()
+            && head[8..HEAD] == key.0
+            && &head[HEAD..head_len] == name.as_bytes()
     }
 }
 
@@ -214,23 +235,35 @@ impl Store {
     }
 
     /// Puts what was kept for `key` into `out`, and says how many bytes it has.
+    /// Zero-copy hot path: validates the compact header on the stack (no `Vec` heap allocation), then reads the
+    /// texture payload directly into `out` (eliminating `room -> out` double-copy and multi-MiB scratch growth).
     pub(super) fn get(&self, key: &Key, name: &str, out: &mut [u8], room: &mut Vec<u8>) -> Option<usize> {
         let place = *self.known.read().unwrap_or_else(|e| e.into_inner()).get(key)?;
-        let (all, bytes) = (place.all(), place.bytes as usize);
-        if room.len() < all {
-            room.resize(all, 0);
+        let bytes = place.bytes as usize;
+        let head_len = HEAD + place.name as usize;
+        let mut right = bytes <= out.len() && place.name as usize == name.len();
+        if right {
+            let mut stack_head = [0u8; 256];
+            let head_buf: &mut [u8] = if head_len <= stack_head.len() {
+                &mut stack_head[..head_len]
+            } else {
+                if room.len() < head_len {
+                    room.resize(head_len, 0);
+                }
+                &mut room[..head_len]
+            };
+            right = self.data.read(place.at, head_buf).is_ok()
+                && place.matches_head(key, name, head_buf)
+                && (bytes == 0 || self.data.read(place.at + head_len as u64, &mut out[..bytes]).is_ok())
+                && crc32(0, &out[..bytes]) == place.sum;
         }
-        let there = &mut room[..all];
-        let right = bytes <= out.len()
-            && place.name as usize == name.len()
-            && self.data.read(place.at, there).is_ok()
-            && there[..all - bytes] == place.head(key, name)
-            && crc32(0, &there[all - bytes..]) == place.sum;
         if !right {
+            if bytes <= out.len() {
+                out[..bytes].fill(0);
+            }
             self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);
             return None;
         }
-        out[..bytes].copy_from_slice(&there[all - bytes..]);
         Some(bytes)
     }
 
@@ -278,13 +311,18 @@ impl Store {
         let mut files = lock(&self.files);
         let mut end = files.ends[0];
         let (mut entries, mut places, mut keys) = (Vec::new(), Vec::new(), HashSet::new());
+        let mut head_buf = Vec::with_capacity(HEAD + 128);
         for New { key, name, bytes } in new {
             let place = Place { at: end, name: name.len() as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
             let there = self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(key) || !keys.insert(*key);
             if there || end + place.all() as u64 > self.most {
                 continue;
             }
-            write_at(&files.data, &[&place.head(key, name)[..], bytes].concat(), end)?;
+            place.write_head(key, name, &mut head_buf);
+            write_at(&files.data, &head_buf, end)?;
+            if !bytes.is_empty() {
+                write_at(&files.data, bytes, end + head_buf.len() as u64)?;
+            }
             end += place.all() as u64;
             entries.extend_from_slice(&place.entry(key));
             places.push((*key, place));

@@ -2,7 +2,7 @@
 //! is drawn yet, and how fast they are shown.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{WaitOnAddress, WakeByAddressAll};
@@ -11,24 +11,86 @@ use super::slow::Slow;
 
 /// Films, menus and the pictures while the game loads have a few hundred draws; the world has thousands.
 const WORLD: u64 = 1000;
+/// Default loading-screen FPS cap before the world draws (`larp-more-better` `L425`; `DARNER_LOADING_FPS=0` disables).
+const DEFAULT_LOADING_FPS: u32 = 60;
 /// How often the log hears of the rate.
 const SAID: Duration = Duration::from_secs(5);
 
 /// Nought: as many as the engine likes.
 static MOST: AtomicU32 = AtomicU32::new(0);
+/// What it was before the last change, and when that was (`Macko/hustler-amd 09c504a`).
+static BEFORE: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
 
+fn parse_loading_fps(raw: Option<&str>) -> Option<u32> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_LOADING_FPS);
+    };
+    if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+        return None;
+    }
+    match s.parse::<u32>() {
+        Ok(0) => None,
+        Ok(n) => Some(n.clamp(10, 240)),
+        Err(_) => Some(DEFAULT_LOADING_FPS),
+    }
+}
+
+fn loading_cap() -> Option<u32> {
+    static CAP: OnceLock<Option<u32>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_loading_fps(std::env::var("DARNER_LOADING_FPS").ok().as_deref());
+        if cap != Some(DEFAULT_LOADING_FPS) {
+            tracing::info!("PC renderer: loading-screen FPS cap set to {cap:?} (DARNER_LOADING_FPS)");
+        }
+        cap
+    })
+}
+
+/// Effective frame-rate cap combining idle throttling, pre-world loading cap (`L425`), and player cap.
+fn effective_cap(idle: bool, world: bool, loading: Option<u32>, user: Option<u32>) -> Option<u32> {
+    if idle {
+        return Some(super::idle::RATE);
+    }
+    if !world
+        && let Some(cap) = loading
+    {
+        return Some(user.map_or(cap, |u| u.min(cap)));
+    }
+    user
+}
+
+/// True while the loading-screen cap is actively throttling pre-world frames (signals [`super::pace`] to skip spin-tail).
+pub(super) fn loading_capped() -> bool {
+    !world_drawn() && loading_cap().is_some()
+}
+
 /// At most so many frames a second from here on; none: as many as the engine likes.
 pub fn limit(most: Option<u32>) {
-    MOST.store(most.unwrap_or(0), Relaxed);
+    let most = most.unwrap_or(0);
+    let was = MOST.swap(most, Relaxed);
+    if was != most {
+        *BEFORE.lock().unwrap_or_else(PoisonError::into_inner) = Some((was, Instant::now()));
+    }
+}
+
+/// Whether the engine asks for frames as long as they were before the player's last change (`Macko/hustler-amd 09c504a`).
+/// Its settings change a moment after it has said how long a frame is, so just after lifting 30 FPS to higher/unlimited
+/// it echoes the old 33.333 ms length once more.
+pub(super) fn is_the_old_one(asked: Duration) -> bool {
+    let before = *BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+    before.is_some_and(|(most, at)| old(asked, most, at.elapsed()))
+}
+
+fn old(asked: Duration, most: u32, ago: Duration) -> bool {
+    const JUST: Duration = Duration::from_secs(2);
+    const NEAR: Duration = Duration::from_micros(100);
+    most > 0 && ago < JUST && asked.abs_diff(Duration::from_secs(1) / most) < NEAR
 }
 
 pub(crate) fn most() -> Option<u32> {
-    if super::idle::rests() {
-        return Some(super::idle::RATE);
-    }
-    Some(MOST.load(Relaxed)).filter(|&n| n > 0)
+    effective_cap(super::idle::rests(), world_drawn(), loading_cap(), Some(MOST.load(Relaxed)).filter(|&n| n > 0))
 }
 
 /// All draws since the start, up to the frame that ended last.
@@ -364,5 +426,38 @@ mod tests {
         assert_eq!(most(), Some(75));
         limit(None);
         assert_eq!(most(), None);
+    }
+
+    #[test]
+    fn loading_screen_cap_parses_and_releases_on_first_world_frame() {
+        assert_eq!(parse_loading_fps(None), Some(60));
+        assert_eq!(parse_loading_fps(Some("")), Some(60));
+        assert_eq!(parse_loading_fps(Some("0")), None);
+        assert_eq!(parse_loading_fps(Some("off")), None);
+        assert_eq!(parse_loading_fps(Some("45")), Some(45));
+        assert_eq!(parse_loading_fps(Some("5")), Some(10));
+        // Before world draws: caps uncapped and 120 FPS to 60, preserves stricter 30 FPS user cap.
+        assert_eq!(effective_cap(false, false, Some(60), None), Some(60));
+        assert_eq!(effective_cap(false, false, Some(60), Some(120)), Some(60));
+        assert_eq!(effective_cap(false, false, Some(60), Some(30)), Some(30));
+        assert_eq!(effective_cap(false, false, None, Some(120)), Some(120));
+        // Idle always wins; world_drawn releases loading cap immediately.
+        assert_eq!(effective_cap(true, false, Some(60), None), Some(super::super::idle::RATE));
+        assert_eq!(effective_cap(false, true, Some(60), None), None);
+        assert_eq!(effective_cap(false, true, Some(60), Some(120)), Some(120));
+    }
+
+    #[test]
+    fn just_after_a_change_the_engine_asks_for_the_old_length() {
+        let of = |us, most, ms| old(Duration::from_micros(us), most, Duration::from_millis(ms));
+        assert!(of(33_333, 30, 40) && of(50_000, 20, 500));
+        // A 30 FPS cutscene later on, or after another rate, is genuinely what the engine wants.
+        assert!(!of(33_333, 30, 5_000) && !of(33_333, 120, 40) && !of(33_333, 0, 40));
+
+        limit(Some(30));
+        limit(Some(120));
+        assert!(is_the_old_one(Duration::from_micros(33_333)));
+        assert!(!is_the_old_one(Duration::from_micros(16_667)));
+        limit(None);
     }
 }

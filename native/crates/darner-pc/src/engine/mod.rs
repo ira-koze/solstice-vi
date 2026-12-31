@@ -7,30 +7,100 @@ use std::sync::atomic::AtomicUsize;
 
 use darner_game::hooks::{Function, Hooks};
 
+mod aim;
 pub mod budget;
+pub(crate) mod buffer_deadline;
+pub mod car_detail;
+mod char_graph;
+mod child_guard;
 pub mod crowds;
 pub mod cutscene_bars;
+mod driver_threads;
 pub mod effects;
+pub(crate) mod fast_startup;
+pub mod finer;
 pub mod first_person;
+mod frag_sync;
+mod glass;
+mod gpu_suballoc_guard;
+mod hair;
 mod instance_list;
+pub(crate) mod job_room;
+mod job_share;
 pub(crate) mod jobs;
+mod join_wake;
+mod maptypes_guard;
+mod masked_stores;
+mod memmove_guard;
+mod near_far;
+pub(crate) mod object_room;
+mod occlusion;
+mod opensix_lite;
 pub(crate) mod order;
+mod phase_room;
+pub(crate) mod phone_exposure;
+pub mod postfx_purity;
+mod queue_put;
+mod query_sync;
 pub mod rain;
 mod rain_range;
 mod ranges;
 mod record_guard;
 mod record_room;
 mod reflection_tiles;
+pub(crate) mod reflections;
+mod release_lists;
+mod requests;
+pub mod rt_ultra;
+pub mod scene_queue;
+mod secondary_motion_guard;
+pub mod shadows_ultra;
+mod shape_test_sync;
 pub mod shapes;
+mod simple_alloc_guard;
 mod small;
+mod small_alloc_guard;
+mod spins;
+mod split;
+pub mod sun;
 mod tables;
+mod task_delete_sync;
 mod textures;
 pub mod threads;
+mod tree_fade;
+mod tree_keys;
+mod tree_quality;
+pub mod trees;
+mod uploads;
 pub mod view_angle;
+mod watchdog_diag;
+mod water_order;
 mod weather;
 mod weathers;
 
 pub use small::leave_out_levels;
+
+/// Optional retail fixes default to ON unless any alias env var is explicitly set to `0`/`off`/`false`/`no`.
+fn enabled_any(names: &[&str]) -> bool {
+    for &name in names {
+        if let Ok(raw) = std::env::var(name) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+            }
+        }
+    }
+    true
+}
+
+/// What has to come last of all, right before the title runs, because earlier modules compare the original
+/// entry bytes of the sites this replaces (`+0x4B40` critical section lock and `+0x4D9DA60` MPMC job-queue pop).
+///
+/// # Safety
+/// As [`install`], and nothing else patches those sites after it.
+pub unsafe fn finish(base: usize) {
+    spins::install(base);
+}
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -78,27 +148,92 @@ pub(crate) fn thread_block() -> usize {
 /// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet; the settings are loaded.
 pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
-    // SAFETY: by contract.
+    driver_threads::install();
+    // SAFETY: by contract. `join_wake::install` MUST precede `jobs::install` so `WAKE_WORKERS`
+    // (`0x04DA_4240`) is checksum-verified before `jobs` patches its internal wake call at `+0x71`.
     unsafe {
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
         small::install(base, hooks)?;
+        join_wake::install(crate::title::BUILD, base);
         jobs::install(base)?;
+        job_share::install(base);
+        occlusion::install(crate::title::BUILD, base);
         order::install(base, hooks)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
-        reflection_tiles::install(base, hooks)?;
         weathers::install(base)?;
     }
     cutscene_bars::install(base);
+    // SAFETY: by contract; `reflections::install` runs before `reflection_tiles::install` so the shared `+0x1eea9e0` detour knows `reflections::looks()`.
+    unsafe {
+        if let Err(why) = reflections::install(base) {
+            tracing::warn!(why, "the engine: full-size car paint reflections is left as it is");
+        }
+        reflection_tiles::install(base, hooks)?;
+        finer::install(base);
+        trees::install(base);
+        // `tree_quality` MUST follow `trees::install` so it sees `trees::available()` for shared `+0x04EC_70D1`.
+        if let Err(why) = tree_quality::install(crate::title::BUILD, base) {
+            tracing::warn!(why, "the engine: tree quality mesh extension is left as it is");
+        }
+        tree_fade::install(crate::title::BUILD, base);
+        car_detail::install(base);
+        rt_ultra::install(base);
+        postfx_purity::install(base);
+        shadows_ultra::install(base);
+        for (what, done) in [
+            ("the sun's shadows", sun::install(base)),
+            ("sunlit hair shadows", hair::install(base)),
+            ("water disturbers", water_order::install(base)),
+            ("the area of full detail", near_far::install(base)),
+            ("glass behind water", glass::install(base)),
+            ("aiming", aim::install(base)),
+            ("a queue's put", queue_put::install(base)),
+            ("the count of what is drawn", scene_queue::install(base)),
+            ("the room for recording jobs", phase_room::install(base)),
+            ("the upload list end check", uploads::install(base)),
+            ("small-alloc freelist guard", small_alloc_guard::install(base)),
+            ("main-heap free-list guard", simple_alloc_guard::install(base)),
+            ("fragType +0x40 sync", frag_sync::install(base)),
+            ("spatial-query queue sync", query_sync::install(base)),
+            ("task delete sync", task_delete_sync::install(base)),
+            ("emptied request guard", requests::install(base)),
+            ("async shape-test lifecycle sync", shape_test_sync::install(base)),
+            ("CMapTypes / ReleaseModelRef guard", maptypes_guard::install(base)),
+            ("secondary-motion guard", secondary_motion_guard::install(base)),
+            ("GPU sub-allocator SwissTable guard", gpu_suballoc_guard::install(base)),
+            ("memmove/memcpy runaway-copy guard", memmove_guard::install(base)),
+            ("OpenSix-Lite RPF9 TOC patcher", opensix_lite::install(base)),
+            ("watchdog stack diagnostics", watchdog_diag::install(base)),
+            ("world & named object pool room", object_room::install(base)),
+            ("job descriptor & waited pool room", job_room::install(base)),
+        ] {
+            if let Err(why) = done {
+                tracing::warn!(why, "the engine: {what} is left as it is");
+            }
+        }
+        release_lists::install(base);
+        masked_stores::install(base);
+    }
+    buffer_deadline::install(base);
+    phone_exposure::install(base);
+    char_graph::install(base);
     // (Ends of the game players met, kept from happening.)
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
     instance_list::install(crate::title::BUILD, base);
+    // SAFETY: mapped image at `base`, no title thread runs yet.
+    unsafe {
+        child_guard::install(crate::title::BUILD, base);
+        if let Err(why) = fast_startup::install(crate::title::BUILD, base) {
+            tracing::warn!(why, "the engine: fast startup is left as it is");
+        }
+    }
     // (These two only if they are asked for: `DARNER_WEATHER_FIX=1`, `DARNER_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());

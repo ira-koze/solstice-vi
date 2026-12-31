@@ -35,6 +35,11 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// Upper bound on `rayQuery_Proceed` iterations before aborting the query, preventing GPU hangs
+/// on AMD RDNA 2–4 when degenerate rays or overlapping geometry stall traversal
+/// (ported from Macko/hustler-amd Beta 5, GPL-3.0-or-later).
+const RAY_QUERY_PROCEED_CAP: u32 = 4095;
+
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `darner-gpu::rt` contain triangle geometry only (no procedural AABBs), so
 /// setting this static flag lets the GPU driver/RT cores take the hardware
@@ -116,8 +121,12 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let guard = self.guard(b, i)?;
         match s.kind {
-            Kind::Init | Kind::Trace | Kind::Commit => {}
-            Kind::Proceed => self.write_placed(inst, s.proceed(), zero, None),
+            Kind::Init | Kind::Commit => {}
+            Kind::Trace => self.write_placed(inst, s.proceed_count(), zero, None),
+            Kind::Proceed => {
+                self.write_placed(inst, s.proceed_count(), zero, None);
+                self.write_placed(inst, s.proceed(), zero, None);
+            }
             // Not reached (no candidate comes), but the loop's registers need a value.
             Kind::Candidate => {
                 let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
@@ -186,15 +195,27 @@ impl<'a> Lower<'a> {
         let mask = self.s.m.i32(site.mask);
         emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
+        // Cap Proceed iterations with Abort fallback so degenerate geometry/rays cannot hang the GPU.
+        let (step, next, abort) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let count = self.s.m.phi(walk, i32t);
+        let at_cap = proceed_at_cap(&mut self.s, walk, count);
+        self.s.m.terminate(walk, Term::CondBr(at_cap, abort, step));
+        abort_query(&mut self.s, abort, rq);
+        self.s.m.terminate(abort, Term::Br(done));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
-        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        self.s.m.terminate(step, Term::CondBr(more, next, done));
+        let one = self.s.m.i32(1);
+        let incremented = self.s.m.bin(next, Bin::Add, count, one);
+        self.s.m.terminate(next, Term::Br(walk));
+        let zero = self.s.m.i32(0);
+        self.s.m.set_phi(count, vec![(zero, trace), (incremented, next)]);
+        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 200, &[rq]));
         self.s.m.terminate(done, Term::Br(join));
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
@@ -296,6 +317,8 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
+        let zero = self.s.m.i32(0);
+        self.write_placed(inst, s.proceed_count(), zero, None);
         self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
         Ok(())
     }
@@ -313,24 +336,35 @@ impl<'a> Lower<'a> {
         let (rq, traced, _) = self.open_query(s)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
-        let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(traced, step, join));
+        let count = inst.read(s.proceed_count()).ok_or("an unread ray-query candidate count")?;
+        let count = self.i32_of(count)?;
+        let (check, abort, step, candidate, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(c, Term::CondBr(traced, check, join));
+        let at_cap = proceed_at_cap(&mut self.s, check, count);
+        self.s.m.terminate(check, Term::CondBr(at_cap, abort, step));
+        abort_query(&mut self.s, abort, rq);
+        self.s.m.terminate(abort, Term::Br(join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        let fls = self.s.m.bool(false);
-        let mut into = vec![(fls, c), (more, step)];
+        self.s.m.terminate(step, Term::CondBr(more, candidate, join));
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(candidate, Bin::Add, count, one);
         if sites::counted() {
-            let count = self.s.m.new_block();
-            self.s.m.terminate(step, Term::CondBr(more, count, join));
-            self.body_count(count, s, 1);
-            self.s.m.terminate(count, Term::Br(join));
-            into.push((more, count));
-        } else {
-            self.s.m.terminate(step, Term::Br(join));
+            self.body_count(candidate, s, 1);
         }
+        self.s.m.terminate(candidate, Term::Br(join));
         self.cur = join;
-        let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, into);
-        let flag = self.s.m.cast(join, Cast::ZExt, phi, i32t);
+        let count_phi = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(count_phi, vec![(count, c), (count, abort), (count, step), (next, candidate)]);
+        let flag = self.s.m.phi(join, i32t);
+        let zero = self.s.m.i32(0);
+        self.s.m.set_phi(flag, vec![(zero, c), (zero, abort), (zero, step), (one, candidate)]);
+        self.write_placed(inst, s.proceed_count(), count_phi, None);
         self.write_placed(inst, s.proceed(), flag, None);
         Ok(())
     }
@@ -345,7 +379,7 @@ impl<'a> Lower<'a> {
         let mut out = Vec::with_capacity(ops.len());
         for (slot, &(candidate, commit)) in ops.iter().enumerate() {
             let op = if committed { commit } else { candidate };
-            let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
+            let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, op, &[rq]);
             if slot == 3 {
                 // (the geometry's word holds its index from bit 8)
                 let eight = self.s.m.i32(8);
@@ -361,8 +395,8 @@ impl<'a> Lower<'a> {
         let f32t = self.s.t.f32;
         let op = if committed { 194 } else { 193 };
         let (i, j) = (self.s.m.i8(0), self.s.m.i8(1));
-        let bi = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, i]);
-        let bj = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, j]);
+        let bi = self.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, op, &[rq, i]);
+        let bj = self.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, op, &[rq, j]);
         [bi, bj]
     }
 
@@ -381,8 +415,8 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
-        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
+        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 199, &[rq]);
+        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::NoUnwind, i1, 191, &[rq]);
         let bary = body
             .candidates
             .iter()
@@ -461,11 +495,11 @@ impl<'a> Lower<'a> {
         };
         let gate = self.begin_guarded(Some(run));
         let d = self.cur;
-        let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 200, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
         // DXR defines the status and the ray's t on a miss, but the triangle and instance
@@ -473,11 +507,11 @@ impl<'a> Lower<'a> {
         // (a select on `hit` after the read is too late: RDNA 4 reads out of bounds there).
         let read = self.begin_guarded(Some(hit));
         let r = self.cur;
-        let front = self.s.op(r, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let front = self.s.op(r, "rayQuery_StateScalar.i1", Attr::NoUnwind, i1, 192, &[rq]);
         let bary = needs_bary.then(|| self.query_barycentrics(r, rq, true));
         let fields = self.query_fields(r, rq, true);
         // (for the samples: the geometry index itself)
-        let geometry = self.s.op(r, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let geometry = self.s.op(r, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 209, &[rq]);
         let mut of_hit = vec![(front, fls), (geometry, zero)];
         of_hit.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         of_hit.extend(fields.iter().map(|&v| (v, zero)));
@@ -590,6 +624,15 @@ impl<'a> Lower<'a> {
 thread_local! {
     static RECORDED_TRACE_TMIN: std::cell::RefCell<Option<(V, V, Vec<V>)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+fn proceed_at_cap(s: &mut crate::emit::shader::Shader, block: usize, count: V) -> V {
+    let cap = s.m.i32(RAY_QUERY_PROCEED_CAP);
+    s.m.cmp(block, pred::IUGE, count, cap)
+}
+
+fn abort_query(s: &mut crate::emit::shader::Shader, block: usize, rq: V) {
+    s.op(block, "rayQuery_Abort", Attr::NoUnwind, s.t.void, 181, &[rq]);
 }
 
 /// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block` with `(rq, handle, flags, mask,
@@ -1197,5 +1240,71 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    #[test]
+    fn proceed_cap_aborts_at_4095_and_validates_with_dxil_dll() {
+        let (mut container, ops) = recording(|| {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let (i1, i32t, void) = (s.t.i1, s.t.i32, s.t.void);
+            let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+            let rq = s.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+            let handle = s.rtas_handle(0);
+            let origin = [s.m.f32(0); 3];
+            let direction = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0f32.to_bits())];
+            let (tmin, tmax, mask) = (s.m.f32(0), s.m.f32(10.0f32.to_bits()), s.m.i32(0xFF));
+            emit_trace_ray_inline(&mut s, b, rq, handle, flags, mask, origin, tmin, direction, tmax);
+            let (walk, step, next, abort, done) = (
+                s.m.new_block(),
+                s.m.new_block(),
+                s.m.new_block(),
+                s.m.new_block(),
+                s.m.new_block(),
+            );
+            s.m.terminate(b, Term::Br(walk));
+            let count = s.m.phi(walk, i32t);
+            let at_cap = proceed_at_cap(&mut s, walk, count);
+            s.m.terminate(walk, Term::CondBr(at_cap, abort, step));
+            abort_query(&mut s, abort, rq);
+            s.m.terminate(abort, Term::Br(done));
+            let more = s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            s.m.terminate(step, Term::CondBr(more, next, done));
+            let one = s.m.i32(1);
+            let inc = s.m.bin(next, Bin::Add, count, one);
+            s.m.terminate(next, Term::Br(walk));
+            let zero = s.m.i32(0);
+            s.m.set_phi(count, vec![(zero, b), (inc, next)]);
+            let status = s.op(done, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[rq]);
+            let uav = s.root_uav_handle(0);
+            let (u, wmask, align) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+            s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, u, status, u, u, u, wmask, align]);
+            s.m.terminate(done, Term::Ret);
+            s.finish()
+        });
+        assert!(ops.iter().any(|o| o == "rayQuery_Abort"), "must emit rayQuery_Abort at cap: {ops:?}");
+        assert!(ops.iter().any(|o| o == "rayQuery_Proceed.i1"));
+        assert!(ops.iter().any(|o| o == "rayQuery_StateScalar.i32"));
+        #[cfg(windows)]
+        if let Some(p) = validator::Validator::default_path() {
+            let mut v = validator::Validator::load(Some(&p)).expect("load dxil.dll");
+            v.validate(&mut container).expect("dxil.dll must accept capped Proceed + Abort + NoUnwind StateScalar");
+        }
+    }
+
+    #[test]
+    fn synthetic_proceed_count_effects_are_disjoint_and_reset_on_trace() {
+        let trace = Synthetic { kind: Kind::Trace, site: 0, spare: 100, fields: 106 };
+        let proceed = Synthetic { kind: Kind::Proceed, site: 0, spare: 100, fields: 106 };
+        let init = Synthetic { kind: Kind::Init, site: 0, spare: 100, fields: 106 };
+        let pc = proceed.proceed_count();
+        assert_ne!(pc, proceed.proceed());
+        assert!(!proceed.candidate_fields().contains(&pc));
+        assert!(!proceed.committed_fields().contains(&pc));
+        assert!(init.effects(1).1.contains(&pc), "Init must zero proceed_count");
+        assert!(trace.effects(1).1.contains(&pc), "Trace must reset proceed_count");
+        assert!(proceed.operand_reads(1).contains(&pc), "Proceed must read proceed_count");
+        assert!(proceed.effects(1).1.contains(&pc), "Proceed must update proceed_count");
     }
 }

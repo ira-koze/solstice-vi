@@ -35,6 +35,7 @@ pub mod pads;
 pub mod pad_bindings;
 mod playstation;
 mod pointer;
+mod prompted;
 #[cfg(test)]
 mod program_tests;
 mod prompts;
@@ -62,7 +63,7 @@ pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_in
 pub use haptics::set_gain_db as set_haptics_gain_db;
 pub use speaker::{set_speaker, set_speaker_volume};
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
-pub use vehicle::{AutoCenterMode, auto_center_hook_active};
+pub use vehicle::{AutoCenterMode, Seat, auto_center_hook_active, seat_in_image};
 
 /// The one build of the game that this is made for (BLAKE3).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -196,6 +197,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         truekeys::install(base, &game);
         if !truekeys::on() {
             prompts::install(&image);
+            prompted::install(base);
         }
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base, image.info().size_of_image as usize);

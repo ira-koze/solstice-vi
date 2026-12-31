@@ -102,7 +102,13 @@ impl Lower<'_> {
                     x => x.strip_prefix('x')?.parse().ok()?,
                 };
                 match used.kind {
-                    ResourceType::Cbv => Some((Use::Constants, None)),
+                    ResourceType::Cbv => {
+                        let fixed = u32::try_from(*offset)
+                            .ok()
+                            .filter(|_| none(soffset))
+                            .map(|o| o.saturating_add(4 * count));
+                        Some((Use::Constants, fixed))
+                    }
                     ResourceType::Srv => {
                         let at = u32::try_from(*offset).ok().filter(|o| none(soffset) && o % 4 == 0);
                         Some((Use::Read(11, 0), at.and_then(|o| o.checked_add(4 * count))))
@@ -164,7 +170,17 @@ impl Lower<'_> {
                 if !matches!(shape, 1 | 2 | 4..=7) {
                     return None;
                 }
-                let component = if load && !*d16 && self.image_load_read_as_int(inst) { 0x405 } else { 0x409 };
+                let int_load = load
+                    && !*d16
+                    && (self.image_load_read_as_int(inst)
+                        || (shape == 2
+                            && !uav
+                            && *dmask == 1
+                            && super::super::by_hash::water_ray_load(
+                                super::super::by_hash::current_hash(),
+                                self.table_place(src),
+                            )));
+                let component = if int_load { 0x405 } else { 0x409 };
                 Some((if uav { Use::Unordered(shape, component) } else { Use::Read(shape, component) }, None))
             }
             _ => None,
@@ -204,7 +220,7 @@ impl Lower<'_> {
                     banned.extend(src.leaves().into_iter().filter_map(|leaf| self.table_place(leaf)).filter_map(entry));
                     continue;
                 };
-                let end = end.filter(|&end| end <= BY_ADDRESS);
+                let end = if matches!(kind, Use::Constants) { end } else { end.filter(|&end| end <= BY_ADDRESS) };
                 let u = uses.entry(place).or_insert(Uses { kind: Some(kind), weight: 0, end: Some(0) });
                 u.kind = u.kind.filter(|&k| k == kind);
                 u.weight = u.weight.saturating_add(weight);
@@ -214,10 +230,15 @@ impl Lower<'_> {
         let bounded = super::super::by_hash::current_lowering().bounded_scalar_reads;
         let stage = self.x.native.stage;
         let mut out = Vec::new();
+        let unified = super::super::unified_bindless_enabled();
         for (place, u) in uses.into_iter().filter(|(place, _)| !banned.contains(place)) {
             let Some(kind) = u.kind else { continue };
             // What a use is worth beside those of the others: constants are read from a cache of their own.
+            // Under `DARNER_UNIFIED_BINDLESS=1`, never promote dynamically-indexed CBVs (`u.end.is_none()`,
+            // i.e. `c.anywhere == true` in `darner-pc`) to unbounded root CBVs (`b128+`): on AMD RDNA 2
+            // (`ends = true`), those must stay bounds-checked in SM 6.6 `ResourceDescriptorHeap[]`.
             let (kind, worth) = match (kind, u.end) {
+                (Use::Constants, None) if unified => continue,
                 (Use::Constants, _) => (Kind::Cbv, 4),
                 _ if read.contains(&place) => continue,
                 (Use::Read(11, _) | Use::Unordered(11, _), _) if bounded => continue,
@@ -268,16 +289,24 @@ impl Lower<'_> {
         // (A compute program has the signature to itself and keeps a margin.)
         let most = most_words(stage) - if stage == HwStage::Cs { 4 } else { 0 };
         let (candidates, samplers) = self.candidates();
+        let unified = super::super::unified_bindless_enabled();
+        let (unified_cbvs, unified_raw_srvs) = abi::unified_caps(stage);
         // A view to write to elsewhere than in compute and pixel programs is a feature the code would have to declare, and a rasterizer
         // ordered one another kind of view.
         let title = self.x.native.layout.iter().filter(|e| e.root == RootType::Descriptor).count();
-        let uavs = if matches!(stage, HwStage::Cs | HwStage::Ps) && !self.s.ordered_views { abi::MOST_UAVS.saturating_sub(title) } else { 0 };
+        let uavs = if !unified && matches!(stage, HwStage::Cs | HwStage::Ps) && !self.s.ordered_views {
+            abi::MOST_UAVS.saturating_sub(title)
+        } else {
+            0
+        };
         let limits = abi::Limits {
             budget: most.saturating_sub(self.words_taken() + less),
-            raw_views: abi::RAW_VIEWS,
-            raw_tables: true,
-            allow_bundle_raw: matches!(stage, HwStage::Ps | HwStage::Cs),
+            raw_views: if unified { unified_raw_srvs } else { abi::RAW_VIEWS },
+            raw_tables: !unified,
+            allow_bundle_raw: !unified && matches!(stage, HwStage::Ps | HwStage::Cs),
             uavs,
+            max_cbvs: if unified { unified_cbvs } else { abi::MOST_CBVS },
+            unified_bindless: unified,
         };
         let plan = abi::plan(&candidates, limits);
         debug_assert!(plan.dwords() <= limits.budget);
@@ -321,6 +350,12 @@ impl Lower<'_> {
         let (class, of) = if props.0 & 0x1000 != 0 { (Class::Uav, &r.unordered) } else { (Class::Srv, &r.views) };
         let &(register, shown) = of.get(&place)?;
         (shown == props).then(|| self.s.table_handle(class, register, props))
+    }
+
+    /// The tabled SRV handle for a fixed `(slot, entry)` place when planned with exact `props`.
+    pub(super) fn view_register_handle(&mut self, place: Place, props: (u32, u32)) -> Option<V> {
+        let &(register, shown) = self.registers.as_ref()?.views.get(&place)?;
+        (shown == props).then(|| self.s.table_handle(Class::Srv, register, props))
     }
 
     /// The bytes by which the raw view begins early that a register shows for `src` ([`USER_RAW_SHIFTS`]), in the current block.

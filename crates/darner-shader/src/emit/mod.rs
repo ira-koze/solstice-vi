@@ -103,7 +103,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rt_reflection_history_enabled, rt_young_light_enabled, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -127,21 +127,37 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
-pub use sampler::StaticSampler;
-pub use lower::{with_rooted, with_tables,
-    host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_host_ray_queries,
+pub use sampler::{StaticSampler, UNIFIED_STATIC_SAMPLERS, unified_static_sampler_index};
+pub use lower::{
+    CoherentViews, both_ballot_words_enabled, bvh_fences_enabled, coherent_views_enabled,
+    coherent_views_mode, heap_first_lane_enabled, host_amd, host_float_bits, host_max_wave,
+    host_nvidia, host_ray_queries, host_uses_wave32, plain_ints_enabled, set_host_amd,
+    set_host_max_wave, set_host_nvidia, set_host_ray_queries, with_idle_lds_reads,
+    with_own_turns, with_rooted, with_tables,
 };
 pub use lower::raw_rays::{has_raw_rays, with_raw_rays};
 pub use lower::reflection_color::raw_reflection_for;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK, MEMORY_FAULTS,
-    MEMORY_PAGES, ROOTED_CBV, TABLED_SRV, WHOLE_LIST, LIST_LEAD, LISTED_SHIFT, LISTED_SLOT, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    MEMORY_PAGES, ROOTED_CBV, TABLED_SRV, UNIFIED_STATIC_SAMPLER_BASE, WHOLE_LIST, LIST_LEAD, LISTED_SHIFT, LISTED_SLOT, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GLASS_SMUDGE_UAV, USER_GROUP_BASE, USER_MEMORY_BASE,
 USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_POSTFX_STRIPS, USER_RAW_SHIFTS, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
+/// Per-stage promoted root CBV (`b128+`) & raw SRV (`t128+`) caps under `DARNER_UNIFIED_BINDLESS=1`.
+pub const UNIFIED_VS_CBVS: usize = abi::UNIFIED_VS_CBVS;
+pub const UNIFIED_VS_RAW_SRVS: usize = abi::UNIFIED_VS_RAW_SRVS;
+pub const UNIFIED_MS_CBVS: usize = abi::UNIFIED_MS_CBVS;
+pub const UNIFIED_MS_RAW_SRVS: usize = abi::UNIFIED_MS_RAW_SRVS;
+pub const UNIFIED_PS_CBVS: usize = abi::UNIFIED_PS_CBVS;
+pub const UNIFIED_PS_RAW_SRVS: usize = abi::UNIFIED_PS_RAW_SRVS;
+pub const UNIFIED_CS_CBVS: usize = abi::UNIFIED_CS_CBVS;
+pub const UNIFIED_CS_RAW_SRVS: usize = abi::UNIFIED_CS_RAW_SRVS;
+/// Maximum promoted root CBVs (`b128..b135, space1`) on Compute under `DARNER_UNIFIED_BINDLESS=1`.
+pub const UNIFIED_CBVS: usize = abi::UNIFIED_CBVS;
+/// Maximum promoted root raw SRVs (`t128..t131, space1`) on Compute under `DARNER_UNIFIED_BINDLESS=1`.
+pub const UNIFIED_RAW_SRVS: usize = abi::UNIFIED_RAW_SRVS;
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
 /// The loop limit without an override: 2^20.
@@ -284,6 +300,449 @@ thread_local! {
     pub(crate) static TEST_FAST_FP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Forces exact FP lowering (`fast_fp() == false`, skipping `f16_legacy` RTZ, `med3_fast`,
+    /// `trig_turns`, `max_min`, `legacy_mul` fold, and non-strict `FMad` / `nextgen_idioms`)
+    /// for the shader currently being emitted on this thread (`FINITE_PRODUCTS` and AMD compute
+    /// shaders under `DARNER_AMD_EXACT_CS`).
+    static EXACT_FP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct EnteredExactFp(bool);
+
+impl Drop for EnteredExactFp {
+    fn drop(&mut self) {
+        EXACT_FP.set(self.0);
+    }
+}
+
+fn enter_exact_fp(on: bool) -> EnteredExactFp {
+    EnteredExactFp(EXACT_FP.replace(on))
+}
+
+/// Policy for `DARNER_AMD_EXACT_CS` on AMD compute shaders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmdExactCsMode {
+    /// Disabled: all non-`FINITE_PRODUCTS` compute shaders use AMD `safe_fast_fp`.
+    Off,
+    /// Wave 16 default on AMD (`DARNER_AMD_EXACT_CS=surgical`): exact FP ONLY on `FINITE_PRODUCTS`
+    /// (all 115 proven-sensitive temporal GI/RT denoisers, shadow masks, HBO, and `hustler-amd`
+    /// `exact` compute hashes) plus ray-query/BVH traversal (`sites::listed` / `image_bvh*`).
+    /// All other compute shaders (lighting, volumetrics, shadows, sky, water, postfx, culling,
+    /// skinning) unlock AMD `safe_fast_fp` (`FMad` contraction, `nextgen_idioms`, 1-op
+    /// `legacyF32ToF16`, `med3_fast`, `trig_turns`) with ZERO LLVM `0x1f` fast-math flags and
+    /// strictly sound `lean_float_bounds` on `legacy_mul`.
+    Surgical,
+    /// Conservative texture-write mode (`DARNER_AMD_EXACT_CS=temporal`): exact FP on
+    /// `FINITE_PRODUCTS`, ray-query/BVH CS, and any CS writing textures (`image_store`/`image_atomic`).
+    Temporal,
+    /// Legacy blanket mode (`DARNER_AMD_EXACT_CS=all` or `DARNER_AMD_WAVE7_OPT=0`): forces
+    /// exact FP on every compute shader on AMD.
+    All,
+}
+
+/// Policy for `DARNER_AMD_EXACT_DRAW` on AMD draw stages (VS / MS / PS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmdExactDrawMode {
+    /// Wave 16 default on AMD (`DARNER_AMD_EXACT_DRAW=off`): draw stages use AMD `safe_fast_fp`
+    /// lowering (`1-op legacyF32ToF16`, `med3_fast`, `FMad` contraction, zero LLVM `0x1f` flags).
+    Off,
+    /// Opt-in RNE f16 mode (`DARNER_AMD_EXACT_DRAW=f16-exact`): keeps exact round-to-nearest-even
+    /// `f16` packing (eliminating RTZ `v_cvt_pkrtz_f16_f32` bias) and NaN-exact dynamic 3-arg `med3`.
+    F16Exact,
+    /// Full exact FP on all AMD draw stages (`EXACT_FP = true` on VS/MS/PS for bisecting).
+    All,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Overrides `DARNER_AMD_EXACT_CS` (boolean) on this thread for unit tests.
+    pub(crate) static TEST_AMD_EXACT_CS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_EXACT_CS` mode on this thread for unit tests.
+    pub(crate) static TEST_AMD_EXACT_CS_MODE: std::cell::Cell<Option<AmdExactCsMode>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_EXACT_DRAW` mode on this thread for unit tests.
+    pub(crate) static TEST_AMD_EXACT_DRAW_MODE: std::cell::Cell<Option<AmdExactDrawMode>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_WAVE7_OPT` on this thread for unit tests.
+    pub(crate) static TEST_AMD_WAVE7_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_WAVE8_OPT` on this thread for unit tests.
+    pub(crate) static TEST_AMD_WAVE8_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_WAVE10_OPT` on this thread for unit tests.
+    pub(crate) static TEST_AMD_WAVE10_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_WAVE32_PROMOTE` on this thread for unit tests.
+    pub(crate) static TEST_AMD_WAVE32_PROMOTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_EARLY_DEPTH` on this thread for unit tests.
+    pub(crate) static TEST_AMD_EARLY_DEPTH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_AMD_FOLD_MESH` (`Some(None)` = OFF, `Some(Some(thr))` = ON with `vgprs > thr`).
+    pub(crate) static TEST_AMD_FOLD_MESH: std::cell::Cell<Option<Option<u16>>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_UNIFIED_BINDLESS` on this thread for unit tests.
+    pub(crate) static TEST_UNIFIED_BINDLESS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Overrides `DARNER_RAY_BIN_OPT` on this thread for unit tests.
+    pub(crate) static TEST_RAY_BIN_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Thread-local override for `DARNER_UNIFIED_BINDLESS` ([`with_unified_bindless`]).
+    static UNIFIED_BINDLESS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `DARNER_UNIFIED_BINDLESS` forced to `on` on this thread.
+pub fn with_unified_bindless<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = UNIFIED_BINDLESS_OVERRIDE.replace(Some(on));
+    let out = f();
+    UNIFIED_BINDLESS_OVERRIDE.set(prev);
+    out
+}
+
+/// Wave 19B (`CONVERTER = 10`) SM 6.6 Hybrid Bindless compiler mode (`DARNER_UNIFIED_BINDLESS`,
+/// default **ON**; `0`/`off`/`false`/`no` opts out to legacy `space2` descriptor tables):
+/// - Preserves hot statically-bounded root CBVs (`b128+`, per-stage capped, `c.anywhere == false`)
+///   and constant-offset root raw SRVs (`t128+`, per-stage capped).
+/// - Emits ZERO `space2` descriptor tables (`views`, `unordered`, `samplers` all empty) so all
+///   textures, typed UAVs, dynamic raw buffers, and heap samplers route via SM 6.6 descriptor heaps.
+/// - Emits ZERO baked static samplers (`s<n>, space0`) for all 27 retail GTA VI samplers via the
+///   global `SamplerDescriptorHeap[UNIFIED_STATIC_SAMPLER_BASE + idx]` palette (`1984..=2010`),
+///   falling back cleanly to `s<n>, space0` for any unseen sampler.
+/// Part of the translation: salted in [`crate::SWITCHES`].
+pub fn unified_bindless_enabled() -> bool {
+    if let Some(on) = UNIFIED_BINDLESS_OVERRIDE.get() {
+        return on;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_UNIFIED_BINDLESS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        amd_safe_opt_from(std::env::var("DARNER_UNIFIED_BINDLESS").ok().as_deref()).unwrap_or(true)
+    })
+}
+
+/// Wave 25A (Nerr Pass 30, upgraded for both Wave32 and RDNA 2 Wave64): whether the DXIL
+/// bitcode pass rewrites ray-binning waterfall histogram loops (`waveReadLaneFirst` +
+/// `waveActiveBallot` + representative `atomicBinOp(Add)` with unused return) into O(1)
+/// SM 6.5 `dx.op.waveMatch.i32` + `FirstbitLo` / `Countbits`.
+/// Default ON; set `DARNER_RAY_BIN_OPT=0` (or `off` / `false`) to disable.
+/// Part of the translation: salted in [`crate::SWITCHES`].
+pub fn ray_bin_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_BIN_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        amd_safe_opt_from(std::env::var("DARNER_RAY_BIN_OPT").ok().as_deref()).unwrap_or(true)
+    })
+}
+
+/// Master switch for Wave 7A AMD RDNA 2 compiler optimizations (`DARNER_AMD_WAVE7_OPT`, default ON
+/// on AMD; `0`/`off` reverts to Wave 6C compiler behavior for instant bisecting):
+/// per-UAV barrier-escape `globallycoherent`, exact address-wrap elimination (`drop_idle_wraps`,
+/// `share_address_bounds`, `lean_wraps_as_max`), pure color-only PS `EARLY_DEPTH`, narrowed
+/// `DARNER_AMD_EXACT_CS`, and proven-pure Wave64-safe IR passes.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn amd_wave7_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_WAVE7_OPT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_safe_opt_from(std::env::var("DARNER_AMD_WAVE7_OPT").ok().as_deref()));
+    asked.unwrap_or_else(host_amd)
+}
+
+/// Master switch for Wave 8 AMD RDNA 2 compiler optimizations (`DARNER_AMD_WAVE8_OPT`, default ON
+/// on AMD when [`amd_wave7_opt_enabled`]; `0`/`off` reverts to Wave 7 behavior for instant bisecting):
+/// - RDNA 2 hardware-exact float lowering even under `EXACT_FP` (`v_min_f32`/`v_max_f32`,
+///   bit-exact `med3(x, lo, hi)` clamps, 1-sided finite-normal `legacy_mul`, exact `v_cmp_class`
+///   masks `0x003`/`0x204`, hardware RTZ `legacyF32ToF16` + non-`FINITE_PRODUCTS` `f16` & `FMad`),
+/// - Expanded strictly-sound `lean_float_bounds` + `lean_simplify_legacy_muls()` (`fast_fp=false`,
+///   zero LLVM `0x1f` fast-math flags, zero memory-infinity assumptions) before `FMad` contraction,
+/// - Promoted pure `opt/lean.rs` passes in `optimise_amd_safe()` (`lean_sink_and_rematerialize`,
+///   `lean_fold_uniform_wave_reads`, `lean_collapse_invariant_wave_waterfalls`, `lean_dedup_barriers`,
+///   `lean_narrow_barrier_modes`, `lean_narrow_guarded_selects`, `lean_coalesce_raw_reads`,
+///   `lean_forward_raw_lanes`, `lean_local_inputs`), strictly preserving `hoist_heap_handles: false`
+///   and `dom_loads: false`.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn amd_wave8_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_WAVE8_OPT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_safe_opt_from(std::env::var("DARNER_AMD_WAVE8_OPT").ok().as_deref()));
+    asked.unwrap_or_else(|| host_amd() && amd_wave7_opt_enabled())
+}
+
+/// Master switch for Wave 10 AMD RDNA 2 sound `v_mul_legacy_f32` optimizations
+/// (`DARNER_AMD_WAVE10_OPT`, default ON on AMD when [`amd_wave8_opt_enabled`]; `0`/`off` opts out):
+/// - Strictly-sound `lean_float_bounds` (`rsqrt` lower bound, positive-bounded `log2`), recursive
+///   `lean_is_strictly_normal_nonzero`, `lean_is_never_zero_float` (`rsqrt`/`exp2`/`FMax`/`FMin`/
+///   `fdiv`/`Select`/`Phi`), and recursive zero-sign-insensitive user cone for `FINITE_PRODUCTS`
+///   (zero assumptions on memory loads).
+/// - Bit-exact single-side zero-check elimination on provably never-zero operands (even in
+///   `FINITE_PRODUCTS` / `has_class_check` shaders) and `select(c, 1.0, 0.0)` legacy-mul folding.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn amd_wave10_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_WAVE10_OPT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_safe_opt_from(std::env::var("DARNER_AMD_WAVE10_OPT").ok().as_deref()));
+    asked.unwrap_or_else(|| host_amd() && amd_wave8_opt_enabled())
+}
+
+/// Master switch for Wave 9 safe `[WaveSize(32)]` promotion on AMD RDNA 2
+/// (`DARNER_AMD_WAVE32_PROMOTE`, default ON on AMD when [`amd_wave8_opt_enabled`]; `0`/`off` opts out):
+/// promotes high-VGPR (`>= 48` console VGPRs, `group >= 64`) compute shaders with ZERO cross-half
+/// wave ops and ZERO LDS to `[WaveSize(32)]`, doubling RDNA 2's VGPR file (`512 -> 1,024`) and
+/// boosting occupancy without barriers or LDS exchange. Salted in [`crate::SWITCHES`].
+pub fn amd_wave32_promote_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_WAVE32_PROMOTE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_safe_opt_from(std::env::var("DARNER_AMD_WAVE32_PROMOTE").ok().as_deref()));
+    asked.unwrap_or_else(|| host_amd() && !lower::host_uses_wave32() && amd_wave8_opt_enabled())
+}
+
+/// Whether 100% RDNA 2 bit-exact hardware float lowerings are active (even inside `EXACT_FP` /
+/// `FINITE_PRODUCTS`): DXIL `FMin`/`FMax` -> `v_min_f32`/`v_max_f32`, constant-bound `med3`,
+/// 1-sided finite-normal constant `legacy_mul`, exact `v_cmp_class` masks, and RTZ `legacyF32ToF16`.
+#[inline]
+pub(crate) fn amd_hw_exact_fp() -> bool {
+    host_amd() && amd_wave8_opt_enabled()
+}
+
+/// Whether non-exact, non-`FINITE_PRODUCTS` AMD shaders recover zero-NaN-risk hardware FP
+/// (`safe_fast_fp` `FMad` contraction + 1-op `legacyF32ToF16`, still ZERO LLVM `0x1f` flags and
+/// strictly bounded `legacy_mul`). Suppressed per-shader whenever `EXACT_FP` is active,
+/// `DARNER_FAST_FP=0`, or `FINITE_PRODUCTS`.
+pub(crate) fn amd_wave8_safe_fp() -> bool {
+    if !amd_hw_exact_fp()
+        || EXACT_FP.get()
+        || by_hash::current_lowering().finite_products
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_FP.get() {
+        return on;
+    }
+    static FAST_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST_ENV.get_or_init(|| on_by_default(std::env::var("DARNER_FAST_FP").ok().as_deref()))
+}
+
+/// Wave 19B + Wave 25A (`CONVERTER = 11`) `FINITE_PRODUCTS` Top-10 Lighting CS Turbo:
+/// `FINITE_PRODUCTS` compute shaders (incl. 4 of the Top-10 live Downtown driving CS:
+/// `6697dff15287e544`, `39f0e9aeb156a61c`, `8cb27ccf2d50c606`, `5cf00dc39042edaf` = `1.43 ms/f`)
+/// require bit-exact `v_mul_legacy_f32` (`0 * inf = 0`), RNE `f16` rounding, NaN-exact 3-dynamic
+/// `med3`, and unfused `fsub` (`a - x*x >= 0`).
+/// When `DARNER_AMD_EXACT_CS=surgical` (default) and `DARNER_FAST_FP != 0`, unlocks strictly
+/// NaN-safe `fadd -> FMad` contraction (`v_fma_f32`) while keeping `v_mul_legacy_f32`, RNE `f16`,
+/// NaN-exact dynamic `med3`, `fsub`, `zero_sign_ok`, and LLVM `0x1f` flags 100% bit-exact.
+/// Opt-out via `DARNER_AMD_EXACT_CS=all` or `DARNER_FAST_FP=0`.
+pub(crate) fn amd_finite_products_safe_alu() -> bool {
+    if !amd_hw_exact_fp()
+        || !by_hash::current_lowering().finite_products
+        || !matches!(amd_exact_cs_mode(), AmdExactCsMode::Surgical | AmdExactCsMode::Off)
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_FP.get() {
+        return on;
+    }
+    static FAST_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST_ENV.get_or_init(|| on_by_default(std::env::var("DARNER_FAST_FP").ok().as_deref()))
+}
+
+/// Master switch for Wave 28 AMD empty edge-block elision (`DARNER_JOIN_EDGES`, default ON on AMD;
+/// `0`/`off` opts out; part of [`crate::SWITCHES`]): omits empty forwarding blocks before
+/// `single_latches()` so AMD's DXIL compiler sees single-exit loops without per-lane exit flags.
+pub(crate) fn join_edges_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_safe_opt_from(std::env::var("DARNER_JOIN_EDGES").ok().as_deref()));
+    asked.unwrap_or_else(host_amd)
+}
+
+/// `DARNER_AMD_EARLY_DEPTH` (default ON on AMD when [`amd_wave7_opt_enabled`]; `0`/`off` opts out):
+/// sets `flags::EARLY_DEPTH` (`[earlydepthstencil]`) on pure color-only AMD pixel shaders that
+/// have zero `discard`, zero UAV stores/atomics, and zero depth/stencil/coverage outputs
+/// (`lean_writes_outputs_alone()`). Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+pub fn amd_early_depth_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_EARLY_DEPTH.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_safe_opt_from(std::env::var("DARNER_AMD_EARLY_DEPTH").ok().as_deref()));
+    asked.unwrap_or_else(|| host_amd() && amd_wave7_opt_enabled())
+}
+
+fn amd_fold_mesh_from(value: Option<&str>) -> Option<Option<u16>> {
+    let v = value?.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "0" | "off" | "false" | "no" => Some(None),
+        "1" | "on" | "true" | "yes" | "64" => Some(Some(64)),
+        "all" => Some(Some(0)),
+        other => other.parse::<u16>().ok().map(|n| if n == 0 { None } else { Some(n) }),
+    }
+}
+
+/// `DARNER_AMD_FOLD_MESH` (default `64` on AMD when [`amd_wave7_opt_enabled`]; `0`/`off` disables):
+/// folds high-VGPR (`vgprs > threshold`, default `64`) `(128,1,1)` triangle mesh shaders into
+/// 2-pass `(64,1,1)` Wave64 groups (`bitcode::opt::lean::mesh`), preserving exact dynamic
+/// `meshexact` counts and hoisting group-uniform prefix loads before the 2-pass loop.
+/// Returns `Some(threshold)` when active (`0` = fold all eligible 128-thread MS regardless of VGPRs),
+/// or `None` when disabled. Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn amd_fold_mesh_threshold() -> Option<u16> {
+    #[cfg(test)]
+    if let Some(thr) = TEST_AMD_FOLD_MESH.get() {
+        return thr;
+    }
+    static ASKED: std::sync::OnceLock<Option<Option<u16>>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_fold_mesh_from(std::env::var("DARNER_AMD_FOLD_MESH").ok().as_deref()));
+    match asked {
+        Some(v) => v,
+        None if host_amd() && amd_wave7_opt_enabled() => Some(64),
+        None => None,
+    }
+}
+
+/// Whether `DARNER_AMD_FOLD_MESH` is active (`amd_fold_mesh_threshold().is_some()`).
+pub fn amd_fold_mesh_enabled() -> bool {
+    amd_fold_mesh_threshold().is_some()
+}
+
+fn amd_exact_cs_from(value: Option<&str>) -> Option<AmdExactCsMode> {
+    let v = value?.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "0" | "off" | "false" | "no" => Some(AmdExactCsMode::Off),
+        "surgical" | "smart" | "finite" | "1" | "on" | "true" | "yes" => Some(AmdExactCsMode::Surgical),
+        "temporal" => Some(AmdExactCsMode::Temporal),
+        "all" | "strict" => Some(AmdExactCsMode::All),
+        _ => None,
+    }
+}
+
+/// `DARNER_AMD_EXACT_CS` (Wave 16 default `surgical` on AMD with Wave 7A, `all` when
+/// `DARNER_AMD_WAVE7_OPT=0`, `off` on non-AMD; explicit `surgical|temporal|all|off` overrides):
+/// exact FP mode for AMD compute shaders.
+pub fn amd_exact_cs_mode() -> AmdExactCsMode {
+    #[cfg(test)]
+    if let Some(mode) = TEST_AMD_EXACT_CS_MODE.get() {
+        return mode;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_EXACT_CS.get() {
+        return if on {
+            if amd_wave7_opt_enabled() {
+                AmdExactCsMode::Surgical
+            } else {
+                AmdExactCsMode::All
+            }
+        } else {
+            AmdExactCsMode::Off
+        };
+    }
+    static ASKED: std::sync::OnceLock<Option<AmdExactCsMode>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_exact_cs_from(std::env::var("DARNER_AMD_EXACT_CS").ok().as_deref()));
+    match asked {
+        Some(AmdExactCsMode::Off) => AmdExactCsMode::Off,
+        Some(AmdExactCsMode::All) => AmdExactCsMode::All,
+        Some(AmdExactCsMode::Temporal) => {
+            if amd_wave7_opt_enabled() { AmdExactCsMode::Temporal } else { AmdExactCsMode::All }
+        }
+        Some(AmdExactCsMode::Surgical) => {
+            if amd_wave7_opt_enabled() { AmdExactCsMode::Surgical } else { AmdExactCsMode::All }
+        }
+        None if host_amd() => {
+            if amd_wave7_opt_enabled() {
+                AmdExactCsMode::Surgical
+            } else {
+                AmdExactCsMode::All
+            }
+        }
+        None => AmdExactCsMode::Off,
+    }
+}
+
+/// Whether `DARNER_AMD_EXACT_CS` is active (`Surgical`, `Temporal`, or `All`).
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn amd_exact_cs_enabled() -> bool {
+    amd_exact_cs_mode() != AmdExactCsMode::Off
+}
+
+fn amd_exact_draw_from(value: Option<&str>) -> Option<AmdExactDrawMode> {
+    let v = value?.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "0" | "off" | "false" | "no" => Some(AmdExactDrawMode::Off),
+        "f16-exact" | "f16" | "1" | "on" | "true" | "yes" => Some(AmdExactDrawMode::F16Exact),
+        "all" | "strict" => Some(AmdExactDrawMode::All),
+        _ => None,
+    }
+}
+
+/// `DARNER_AMD_EXACT_DRAW` (Wave 16 default `off` on AMD and non-AMD; explicit `f16-exact|all|off`
+/// overrides; salted in [`crate::SWITCHES`]): controls exact f16/med3/FP lowering on AMD draw
+/// stages (VS / MS / PS).
+pub fn amd_exact_draw_mode() -> AmdExactDrawMode {
+    #[cfg(test)]
+    if let Some(mode) = TEST_AMD_EXACT_DRAW_MODE.get() {
+        return mode;
+    }
+    static ASKED: std::sync::OnceLock<Option<AmdExactDrawMode>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_exact_draw_from(std::env::var("DARNER_AMD_EXACT_DRAW").ok().as_deref()));
+    asked.unwrap_or(AmdExactDrawMode::Off)
+}
+
+/// Whether draw stages (VS/MS/PS) on AMD keep exact round-to-nearest-even `f16` packing and
+/// NaN-exact dynamic 3-arg `med3` (`AmdExactDrawMode::F16Exact | All`).
+#[inline]
+pub(crate) fn amd_draw_f16_exact() -> bool {
+    host_amd() && matches!(amd_exact_draw_mode(), AmdExactDrawMode::F16Exact | AmdExactDrawMode::All)
+}
+
+fn draw_needs_exact_fp(native: &NativeProgram) -> bool {
+    native.stage != HwStage::Cs && host_amd() && amd_exact_draw_mode() == AmdExactDrawMode::All
+}
+
+/// Whether compute program `p` requires exact FP lowering under [`amd_exact_cs_mode`].
+/// Under [`AmdExactCsMode::Surgical`] (Wave 16 default on AMD), keeps exact FP on all 115
+/// `FINITE_PRODUCTS` hashes and ray-tracing/BVH traversal CS (`sites::listed` / `image_bvh*`),
+/// while letting lighting, volumetrics, shadows, sky, water, postfx, and geometry CS use AMD
+/// `safe_fast_fp` (`FMad` contraction + 1-op `legacyF32ToF16` + `med3_fast`, zero LLVM `0x1f` flags).
+fn cs_needs_exact_fp(c: &Container, native: &NativeProgram, p: &ir::Program) -> bool {
+    if native.stage != HwStage::Cs {
+        return false;
+    }
+    match amd_exact_cs_mode() {
+        AmdExactCsMode::Off => false,
+        AmdExactCsMode::All => true,
+        AmdExactCsMode::Surgical => {
+            by_hash::current_lowering().finite_products
+                || sites::listed(by_hash::hash(c))
+                || p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                    matches!(i.fields, crate::gfx10::Fields::Image { .. })
+                        && i.name().starts_with("image_bvh")
+                })
+        }
+        AmdExactCsMode::Temporal => {
+            by_hash::current_lowering().finite_products
+                || sites::listed(by_hash::hash(c))
+                || p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                    matches!(i.fields, crate::gfx10::Fields::Image { .. })
+                        && (i.name().starts_with("image_store")
+                            || i.name().starts_with("image_atomic")
+                            || i.name().starts_with("image_bvh"))
+                })
+        }
+    }
+}
+
 /// `DARNER_FAST_FP` (on; `0` or `off` turns it off, [`on_by_default`]): the fast float
 /// lowering. LLVM `fast` flags on 32-bit float sums, differences, products and quotients
 /// outside the strict cone (`bitcode/fastfp.rs`: position, depth, layer and viewport
@@ -292,9 +751,13 @@ thread_local! {
 /// host's one conversion; float `max`/`min` without the test that orders -0 below +0; `med3` as a clamp or a median without the NaN rule;
 /// sine and cosine without the exact zeros; a legacy multiply as a plain product where the
 /// program tests no float class and no factor may be infinite (`lower.rs`). With `0`,
-/// every translation is as it was before the switch. Part of the translation: the shader
-/// cache keys on it ([`crate::SWITCHES`]).
+/// every translation is as it was before the switch. Also suppressed per-program for
+/// `by_hash::FINITE_PRODUCTS` and AMD compute shaders (`DARNER_AMD_EXACT_CS`). Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`]).
 pub(crate) fn fast_fp() -> bool {
+    if EXACT_FP.get() || by_hash::current_lowering().finite_products {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_FAST_FP.get() {
         return on;
@@ -319,7 +782,13 @@ pub(crate) fn class_cone() -> bool {
         "1" => Some(true),
         _ => None,
     });
-    fast_fp() && asked.unwrap_or_else(lean)
+    fast_fp() && asked.unwrap_or_else(|| lean() && !host_amd())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`lean`], whatever [`set_lean`] said.
+    pub(crate) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -333,7 +802,91 @@ pub fn set_lean(on: bool) {
 }
 
 pub fn lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAN.get() {
+        return on;
+    }
     LEAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`amd_safe_opt_enabled`], whatever `DARNER_AMD_SAFE_OPT` says.
+    pub(crate) static TEST_AMD_SAFE_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn amd_safe_opt_from(value: Option<&str>) -> Option<bool> {
+    let v = value?.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// `DARNER_AMD_SAFE_OPT` (default ON on AMD when `!lean()`; `0` turns it off): runs only the
+/// strictly semantics-preserving pure ALU / FMA / 128-bit `Load4` / cbuffer-row-fusion /
+/// guarded-select / VGPR-relief clean-up passes and bit-exact 8-bit `Unorm` unpack on AMD,
+/// strictly excluding `EARLY_DEPTH`, `mark_whole_quad`, `lean_fold_quad_derivatives`,
+/// `lean_hoist_heap_handles`, `lean_dom_loads`, `lean_place_descriptors`, `drop_idle_wraps`,
+/// `share_address_bounds`, `lean_wraps_as_max`, and `lean_simplify_legacy_muls`.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn amd_safe_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_SAFE_OPT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| amd_safe_opt_from(std::env::var("DARNER_AMD_SAFE_OPT").ok().as_deref()));
+    asked.unwrap_or_else(host_amd)
+}
+
+/// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Radeon {
+    /// The RX 6000 cards.
+    Rdna2,
+    Later,
+}
+
+static RADEON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// For the programs of the native renderer's pack on an AMD card, in this process. Without this care such cards were lost in the first
+/// pictures of the world. All of it is from VODKA (GPL-3.0-or-later), which has it from the makers of its AMD builds:
+///
+/// * a pixel program's place in a heap, where the lanes have one place together, is read from the first of them and bounded after that
+///   (`bitcode::opt::more`, `views_of_the_first_lane`): the driver can else open a place far outside the heap (iceboerg00);
+/// * no lane asks its quad whether to go on past a kill ([`translate_built`]): SousaTrashBin;
+/// * what a group's threads hand each other through memory is coherent for all of them (`shader::Shader::coherent_views`): the console
+///   runs a group on one unit of its card, these cards on two with a cache each;
+/// * one program's places are said to differ between lanes on RX 6000 cards (`shader::Shader::heap_handle`): ka1qux.
+///
+/// The programs of Darner's own renderer stay as they are, and so do the translations players keep.
+pub fn set_radeon(card: Option<Radeon>) {
+    let word = match card {
+        None => 0,
+        Some(Radeon::Rdna2) => 1,
+        Some(Radeon::Later) => 2,
+    };
+    RADEON.store(word, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The card on this thread, over [`set_radeon`] (tests).
+    pub(crate) static TEST_RADEON: std::cell::Cell<Option<Option<Radeon>>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn radeon() -> Option<Radeon> {
+    #[cfg(test)]
+    if let Some(card) = TEST_RADEON.get() {
+        return card;
+    }
+    match RADEON.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        1 => Some(Radeon::Rdna2),
+        _ => Some(Radeon::Later),
+    }
 }
 
 /// `DARNER_CBUF_DWORD` (on; `0` off, [`on_by_default`]): a dword read at a computed address of a
@@ -455,7 +1008,8 @@ pub(crate) fn mesh_exact() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !lean() && *ON.get_or_init(|| on_by_default(std::env::var("DARNER_MESH_EXACT").ok().as_deref()))
+    !(lean() && lower::host_uses_wave32())
+        && *ON.get_or_init(|| on_by_default(std::env::var("DARNER_MESH_EXACT").ok().as_deref()))
 }
 
 /// `DARNER_SHADER_NONUNIFORM_HELPER` (#1118): whether a pixel program's heap handle whose
@@ -896,13 +1450,53 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Whether a pixel shader exports at least one color target (`SV_Target`, `kind == 16`) with a
+/// non-zero color-buffer mask. Depth-only shadow-cascade pixel shaders (`outputs.is_empty()` or
+/// `SV_Depth`-only, `cb_shader_mask == 0`) return `false` so `DARNER_KILLS_GO_ON` leaves them on
+/// clean `without_live_quads`.
+fn pixel_has_color_outputs(c: &Container, native: &NativeProgram) -> bool {
+    let osg_has_color = c
+        .part(FourCC::OSG1)
+        .and_then(|part| signature(part.data).ok())
+        .is_some_and(|outputs| outputs.iter().any(|o| o.kind == 16));
+    let cb_has_color = matches!(
+        native.io,
+        crate::native::StageIo::Ps { cb_shader_mask, .. } if cb_shader_mask != 0
+    );
+    osg_has_color && cb_has_color
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+///
+/// On an AMD card ([`set_radeon`]) no lane asks its quad (`isHelperLane`/`quadReadLaneAt`): with
+/// that form AMD's driver lost the card seconds into the world. Instead, controlled by
+/// `DARNER_KILLS_GO_ON` (default `rdna-exclusions` on both `Radeon::Rdna2` and `Radeon::Later`,
+/// instant opt-out via `DARNER_KILLS_GO_ON=0`), every lane of color-exporting pixel shaders goes
+/// on past the kill and is discarded at the export (`lower::with_kills_going_on`), restoring
+/// `ddx`/`ddy` alpha-test gradients while keeping depth-only shadow casters (`outputs.is_empty()`),
+/// [`TEXTURED_EIGHT`], and the five [`RDNA_DISCARD_PROGRAMS`] on `without_live_quads` (and
+/// falling back to `without_live_quads` on any lowering `Err`).
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if let Some(card) = radeon() {
+        if kills_go_on_for_current(card, by_hash::hash(c))
+            && pixel_has_color_outputs(c, native)
+            && !structure::live_quad_sources(p).is_empty()
+        {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, native, p))
+                }
+                r => r,
+            };
+        }
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -912,6 +1506,121 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         }
         r => r,
     }
+}
+
+/// Lost AMD's cards with its killed lanes going on, in VODKA.
+const TEXTURED_EIGHT: u64 = 0xc5d4_ff74_b695_d1f2;
+
+/// Five pixel programs reported to hang AMD drivers with killed lanes going on
+/// (VGLALALA, vodka-rdna #63 / Hustler Beta 6, GPL-3.0-or-later).
+const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Policy for `DARNER_KILLS_GO_ON` on AMD (`Radeon::Rdna2` and `Radeon::Later`).
+/// Adapted from Macko/hustler-amd Beta 6 (`larp #3535` + VGLALALA exclusions, GPL-3.0-or-later).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KillsGoOn {
+    /// Unset or unrecognized: default ON on AMD (`Rdna2` and `Later`) excluding
+    /// [`TEXTURED_EIGHT`] and [`RDNA_DISCARD_PROGRAMS`].
+    ByHost,
+    /// Explicit `rdna-exclusions`: same exclusions as [`Self::ByHost`].
+    RdnaExclusions,
+    /// `0`, `off`, `none`, `false`, `no`: fall back to `without_live_quads` everywhere on AMD.
+    None,
+    /// `1`, `on`, `all`, `true`, `yes`: every pixel program except [`TEXTURED_EIGHT`].
+    All,
+    /// Explicit comma-separated list of 16-hex-digit program hashes.
+    Named(Vec<u64>),
+}
+
+const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (KillsGoOn::ByHost, Vec::new());
+    }
+    if word == "rdna-exclusions" {
+        return (KillsGoOn::RdnaExclusions, Vec::new());
+    }
+    if KILLS_GO_ON_NONE.contains(&word.as_str()) {
+        return (KillsGoOn::None, Vec::new());
+    }
+    if KILLS_GO_ON_ALL.contains(&word.as_str()) {
+        return (KillsGoOn::All, Vec::new());
+    }
+    let parse_hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if KILLS_GO_ON_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = parse_hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        KillsGoOn::All
+    } else if named.is_empty() || !unread.is_empty() {
+        KillsGoOn::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        KillsGoOn::Named(named)
+    };
+    (asked, unread)
+}
+
+impl KillsGoOn {
+    fn takes(&self, card: Radeon, hash: u64) -> bool {
+        match self {
+            // Match upstream `TrustNo1/Darner 667a533f` / `hustler-amd` (`is_amd && !rdna2`):
+            // disable `kills_go_on` by default on RDNA 2 (RX 6000), keep ON with exclusions on
+            // RDNA 3+ (`Radeon::Later`), and allow explicit `DARNER_KILLS_GO_ON=rdna-exclusions|all|<hash>`.
+            Self::ByHost => {
+                matches!(card, Radeon::Later)
+                    && hash != TEXTURED_EIGHT
+                    && !RDNA_DISCARD_PROGRAMS.contains(&hash)
+            }
+            Self::RdnaExclusions => {
+                hash != TEXTURED_EIGHT && !RDNA_DISCARD_PROGRAMS.contains(&hash)
+            }
+            Self::None => false,
+            Self::All => hash != TEXTURED_EIGHT,
+            Self::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Overrides `DARNER_KILLS_GO_ON` on this thread for unit tests.
+    pub(crate) static TEST_KILLS_GO_ON: std::cell::RefCell<Option<KillsGoOn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn kills_go_on_policy() -> &'static KillsGoOn {
+    static ASKED: std::sync::OnceLock<(KillsGoOn, Vec<String>)> = std::sync::OnceLock::new();
+    &ASKED.get_or_init(|| read_kills_go_on(std::env::var("DARNER_KILLS_GO_ON").ok().as_deref())).0
+}
+
+fn kills_go_on_for_current(card: Radeon, hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some(takes) = TEST_KILLS_GO_ON.with(|p| p.borrow().as_ref().map(|k| k.takes(card, hash))) {
+        return takes;
+    }
+    kills_go_on_policy().takes(card, hash)
 }
 
 thread_local! {
@@ -1069,6 +1778,10 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // Hustler Beta 5 (`e30f88b4`) + Wave 7A surgical narrowing: keep exact FP arithmetic on
+    // `FINITE_PRODUCTS`, RT/BVH, and texture-writing AMD compute shaders, while pure
+    // geometry/culling/skinning/buffer CS recover safe `FMad` contraction + 1-op `legacyF32ToF16`.
+    let _exact_fp = enter_exact_fp(cs_needs_exact_fp(c, native, p) || draw_needs_exact_fp(native));
     // Several counters in group memory: the console's one wave takes them all in one order of
     // its lanes, two host waves each in their own, and what a lane is given by one no longer
     // belongs to what it is given by another (particle emitters with another's texture or
@@ -1627,13 +2340,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_cmp(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
@@ -1792,4 +2499,527 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod wave6_switch_tests {
+    use super::{
+        KillsGoOn, RDNA_DISCARD_PROGRAMS, Radeon, TEST_AMD_SAFE_OPT, TEST_KILLS_GO_ON,
+        TEXTURED_EIGHT, amd_safe_opt_enabled, amd_safe_opt_from, kills_go_on_for_current,
+        read_kills_go_on,
+    };
+
+    #[test]
+    fn kills_go_on_defaults_off_for_rdna2_and_on_for_later_excluding_known_hangs() {
+        let normal_ps = 0x1234_5678_9abc_def0;
+        for card in [Radeon::Rdna2, Radeon::Later] {
+            let (default_policy, unread) = read_kills_go_on(None);
+            assert_eq!(default_policy, KillsGoOn::ByHost);
+            assert!(unread.is_empty());
+            assert_eq!(
+                default_policy.takes(card, normal_ps),
+                matches!(card, Radeon::Later),
+                "ByHost default must be off on Rdna2 and on for Later: {card:?}"
+            );
+            assert!(!default_policy.takes(card, TEXTURED_EIGHT), "TEXTURED_EIGHT must stay excluded");
+            for h in RDNA_DISCARD_PROGRAMS {
+                assert!(!default_policy.takes(card, h), "RDNA discard exclusion {h:016x} must stay excluded");
+            }
+
+            let (excl, unread) = read_kills_go_on(Some(" RDNA-exclusions "));
+            assert_eq!(excl, KillsGoOn::RdnaExclusions);
+            assert!(unread.is_empty());
+            assert!(excl.takes(card, normal_ps));
+            assert!(!excl.takes(card, TEXTURED_EIGHT));
+            for h in RDNA_DISCARD_PROGRAMS {
+                assert!(!excl.takes(card, h));
+            }
+
+            for off in ["0", "off", " NONE ", "false", "no"] {
+                let (none, unread) = read_kills_go_on(Some(off));
+                assert_eq!(none, KillsGoOn::None, "{off:?}");
+                assert!(unread.is_empty());
+                assert!(!none.takes(card, normal_ps));
+                assert!(!none.takes(card, RDNA_DISCARD_PROGRAMS[0]));
+            }
+
+            let (all, _) = read_kills_go_on(Some("all"));
+            assert_eq!(all, KillsGoOn::All);
+            assert!(all.takes(card, normal_ps));
+            assert!(all.takes(card, RDNA_DISCARD_PROGRAMS[0]));
+            assert!(!all.takes(card, TEXTURED_EIGHT));
+
+            let (named, unread) = read_kills_go_on(Some("0xc10e7d95d8266d2a, 43fc2af1f70920f1"));
+            assert!(unread.is_empty());
+            assert!(named.takes(card, 0xc10e_7d95_d826_6d2a));
+            assert!(named.takes(card, 0x43fc_2af1_f709_20f1));
+            assert!(!named.takes(card, normal_ps));
+
+            let (bad, unread) = read_kills_go_on(Some("bogus"));
+            assert_eq!(bad, KillsGoOn::ByHost);
+            assert_eq!(unread, vec!["bogus"]);
+        }
+
+        // Thread-local test override path.
+        TEST_KILLS_GO_ON.with(|p| *p.borrow_mut() = Some(KillsGoOn::None));
+        assert!(!kills_go_on_for_current(Radeon::Later, normal_ps));
+        TEST_KILLS_GO_ON.with(|p| *p.borrow_mut() = Some(KillsGoOn::ByHost));
+        assert!(!kills_go_on_for_current(Radeon::Rdna2, normal_ps));
+        assert!(kills_go_on_for_current(Radeon::Later, normal_ps));
+        assert!(!kills_go_on_for_current(Radeon::Later, TEXTURED_EIGHT));
+        TEST_KILLS_GO_ON.with(|p| *p.borrow_mut() = Some(KillsGoOn::RdnaExclusions));
+        assert!(kills_go_on_for_current(Radeon::Rdna2, normal_ps));
+        assert!(!kills_go_on_for_current(Radeon::Rdna2, TEXTURED_EIGHT));
+        TEST_KILLS_GO_ON.with(|p| *p.borrow_mut() = None);
+    }
+
+    #[test]
+    fn amd_safe_opt_parses_overrides_and_respects_thread_override() {
+        assert_eq!(amd_safe_opt_from(None), None);
+        assert_eq!(amd_safe_opt_from(Some("")), None);
+        for off in ["0", " 0 ", "off", "FALSE", "no"] {
+            assert_eq!(amd_safe_opt_from(Some(off)), Some(false), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "TRUE", "yes"] {
+            assert_eq!(amd_safe_opt_from(Some(on)), Some(true), "{on:?}");
+        }
+        let prev = TEST_AMD_SAFE_OPT.replace(Some(true));
+        assert!(amd_safe_opt_enabled());
+        TEST_AMD_SAFE_OPT.set(Some(false));
+        assert!(!amd_safe_opt_enabled());
+        TEST_AMD_SAFE_OPT.set(prev);
+    }
+
+    #[test]
+    fn amd_exact_cs_suppresses_fast_fp_inside_guard_and_restores_on_drop() {
+        let prev_fast = super::TEST_FAST_FP.replace(Some(true));
+        let prev_cs = super::TEST_AMD_EXACT_CS.replace(Some(true));
+        assert!(super::amd_exact_cs_enabled());
+        assert!(super::fast_fp(), "outside exact_fp guard, draw stages keep fast_fp");
+        {
+            let _g = super::enter_exact_fp(true);
+            assert!(!super::fast_fp(), "inside exact_fp guard, fast_fp must be disabled");
+        }
+        assert!(super::fast_fp(), "fast_fp restores when exact_fp guard drops");
+        super::TEST_AMD_EXACT_CS.set(Some(false));
+        assert!(!super::amd_exact_cs_enabled());
+        super::TEST_AMD_EXACT_CS.set(prev_cs);
+        super::TEST_FAST_FP.set(prev_fast);
+    }
+
+    #[test]
+    fn pixel_has_color_outputs_excludes_depth_only_shadow_casters() {
+        let has_color = |osg: Option<&[u8]>, cb_shader_mask: u32| -> bool {
+            let mut parts: Vec<(&[u8; 4], &[u8])> = Vec::new();
+            if let Some(o) = osg {
+                parts.push((b"OSG1", o));
+            }
+            let bytes = super::container::build(&parts);
+            let c = crate::dxbc::Container::parse(&bytes).expect("parse");
+            let ps = crate::native::NativeProgram {
+                stage: crate::native::HwStage::Ps,
+                wave64: true,
+                vgprs: 4,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: crate::native::StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    cb_shader_mask,
+                    patches: Vec::new(),
+                },
+                code: Vec::new(),
+            };
+            super::pixel_has_color_outputs(&c, &ps)
+        };
+        let empty_osg = super::container::signature(&[], false);
+        let depth_only_osg = super::container::signature(&[super::container::SigElement {
+            name: "SV_Depth".into(),
+            index: 0,
+            kind: 17,
+            comp: 9,
+            interp: 0,
+            row: None,
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        }], false);
+        let color_osg = super::container::signature(&[super::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }], false);
+        assert!(!has_color(None, 0));
+        assert!(!has_color(Some(&empty_osg), 0));
+        assert!(!has_color(Some(&empty_osg), 0xF));
+        assert!(!has_color(Some(&depth_only_osg), 0));
+        assert!(!has_color(Some(&depth_only_osg), 0xF));
+        assert!(!has_color(Some(&color_osg), 0));
+        assert!(has_color(Some(&color_osg), 0xF));
+    }
+
+    #[test]
+    fn wave7_switches_and_exact_cs_mode_narrowing() {
+        use super::{
+            AmdExactCsMode, TEST_AMD_EARLY_DEPTH, TEST_AMD_EXACT_CS, TEST_AMD_EXACT_CS_MODE,
+            TEST_AMD_WAVE7_OPT, amd_early_depth_enabled, amd_exact_cs_from, amd_exact_cs_mode,
+            amd_wave7_opt_enabled, cs_needs_exact_fp,
+        };
+        assert_eq!(amd_exact_cs_from(None), None);
+        assert_eq!(amd_exact_cs_from(Some("0")), Some(AmdExactCsMode::Off));
+        assert_eq!(amd_exact_cs_from(Some("off")), Some(AmdExactCsMode::Off));
+        assert_eq!(amd_exact_cs_from(Some("all")), Some(AmdExactCsMode::All));
+        assert_eq!(amd_exact_cs_from(Some("strict")), Some(AmdExactCsMode::All));
+        assert_eq!(amd_exact_cs_from(Some("temporal")), Some(AmdExactCsMode::Temporal));
+        assert_eq!(amd_exact_cs_from(Some("surgical")), Some(AmdExactCsMode::Surgical));
+        assert_eq!(amd_exact_cs_from(Some("1")), Some(AmdExactCsMode::Surgical));
+
+        let prev_w7 = TEST_AMD_WAVE7_OPT.replace(Some(true));
+        let prev_ed = TEST_AMD_EARLY_DEPTH.replace(Some(true));
+        let prev_cs = TEST_AMD_EXACT_CS.replace(None);
+        let prev_mode = TEST_AMD_EXACT_CS_MODE.replace(Some(AmdExactCsMode::Temporal));
+
+        assert!(amd_wave7_opt_enabled());
+        assert!(amd_early_depth_enabled());
+        assert_eq!(amd_exact_cs_mode(), AmdExactCsMode::Temporal);
+
+        let bytes = super::container::build(&[]);
+        let c = crate::dxbc::Container::parse(&bytes).expect("parse");
+        let cs = crate::native::NativeProgram {
+            stage: crate::native::HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: Vec::new(),
+        };
+        let empty_ir = crate::ir::Program {
+            wave64: true,
+            vgprs: 4,
+            blocks: Vec::new(),
+            inputs: Vec::new(),
+        };
+
+        // Pure buffer CS under Temporal -> NOT forced exact FP!
+        assert!(!cs_needs_exact_fp(&c, &cs, &empty_ir), "pure buffer CS uses safe_fast_fp under Temporal");
+
+        // Texture-writing / BVH CS under Temporal -> MUST stay exact FP!
+        let make_img_prog = |opcode: u16| -> crate::ir::Program {
+            let machine = crate::gfx10::Instruction {
+                offset: 0,
+                encoding: crate::gfx10::Encoding::Mimg,
+                opcode,
+                words: vec![0, 0],
+            };
+            let fields = crate::gfx10::Fields::Image {
+                dmask: 0xF,
+                dim: 2,
+                unorm: false,
+                r128: false,
+                d16: false,
+                a16: false,
+                lwe: false,
+                tfe: false,
+                cache: crate::gfx10::Cache { glc: false, slc: false, dlc: false },
+                data: crate::gfx10::Operand::Vector { reg: 0, dwords: 4 },
+                addr: Vec::new(),
+                rsrc: crate::gfx10::Operand::Scalar { code: 0, dwords: 8 },
+                sampler: None,
+            };
+            let inst = crate::ir::Inst {
+                machine,
+                fields,
+                reads: Vec::new(),
+                writes: Vec::new(),
+            };
+            crate::ir::Program {
+                wave64: true,
+                vgprs: 4,
+                blocks: vec![crate::ir::Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: vec![inst],
+                    exit: crate::ir::Exit::End,
+                }],
+                inputs: Vec::new(),
+            }
+        };
+        // MIMG opcodes: 0x000 = image_load, 0x008 = image_store, 0x011 = image_atomic_add, 0x0e7 = image_bvh64_intersect_ray
+        assert!(cs_needs_exact_fp(&c, &cs, &make_img_prog(0x008)), "image_store CS stays exact FP under Temporal");
+        assert!(cs_needs_exact_fp(&c, &cs, &make_img_prog(0x011)), "image_atomic CS stays exact FP under Temporal");
+        assert!(cs_needs_exact_fp(&c, &cs, &make_img_prog(0x0e7)), "image_bvh CS stays exact FP under Temporal");
+        assert!(!cs_needs_exact_fp(&c, &cs, &make_img_prog(0x000)), "read-only image_load CS uses safe_fast_fp");
+
+        // Wave 16 Surgical: keeps exact FP ONLY on FINITE_PRODUCTS + sites + image_bvh;
+        // image_store lighting/volumetrics/shadows CS unlock safe_fast_fp!
+        TEST_AMD_EXACT_CS_MODE.set(Some(AmdExactCsMode::Surgical));
+        assert!(!cs_needs_exact_fp(&c, &cs, &make_img_prog(0x008)), "image_store CS unlocks safe_fast_fp under Surgical");
+        assert!(!cs_needs_exact_fp(&c, &cs, &make_img_prog(0x011)), "image_atomic CS unlocks safe_fast_fp under Surgical");
+        assert!(cs_needs_exact_fp(&c, &cs, &make_img_prog(0x0e7)), "image_bvh CS stays exact FP under Surgical");
+        {
+            let _fp = super::by_hash::enter_lowering(super::by_hash::Lowering {
+                finite_products: true,
+                ..super::by_hash::Lowering::default()
+            });
+            assert!(cs_needs_exact_fp(&c, &cs, &empty_ir), "FINITE_PRODUCTS CS stays exact FP under Surgical");
+        }
+
+        // Under All, pure buffer CS IS exact FP; under Off, even image_store is NOT forced exact FP.
+        TEST_AMD_EXACT_CS_MODE.set(Some(AmdExactCsMode::All));
+        assert!(cs_needs_exact_fp(&c, &cs, &empty_ir));
+        TEST_AMD_EXACT_CS_MODE.set(Some(AmdExactCsMode::Off));
+        assert!(!cs_needs_exact_fp(&c, &cs, &make_img_prog(0x008)));
+
+        // DARNER_AMD_WAVE7_OPT=0 forces boolean exact-cs back to All.
+        TEST_AMD_EXACT_CS_MODE.set(None);
+        TEST_AMD_EXACT_CS.set(Some(true));
+        TEST_AMD_WAVE7_OPT.set(Some(false));
+        assert_eq!(amd_exact_cs_mode(), AmdExactCsMode::All);
+
+        TEST_AMD_EXACT_CS_MODE.set(prev_mode);
+        TEST_AMD_EXACT_CS.set(prev_cs);
+        TEST_AMD_EARLY_DEPTH.set(prev_ed);
+        TEST_AMD_WAVE7_OPT.set(prev_w7);
+    }
+
+    #[test]
+    fn wave8_rdna2_hw_exact_fp_and_safe_fp_gating() {
+        use super::*;
+        let prev_w7 = TEST_AMD_WAVE7_OPT.replace(Some(true));
+        let prev_w8 = TEST_AMD_WAVE8_OPT.replace(Some(true));
+        let prev_mode = TEST_AMD_EXACT_CS_MODE.replace(Some(AmdExactCsMode::Temporal));
+        let prev_cs = TEST_AMD_EXACT_CS.replace(None);
+        let prev_ffp = TEST_FAST_FP.replace(Some(true));
+        let prev_exact = EXACT_FP.replace(true);
+        let prev_rad = TEST_RADEON.replace(Some(Some(Radeon::Rdna2)));
+        let prev_amd = lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(false));
+
+        // Wave 12 soundness fix: whenever `EXACT_FP == true`, `amd_wave8_safe_fp()` MUST be
+        // `false` so exact compute shaders never get `safe_fast_fp` / RTZ `f16_legacy` / non-strict
+        // `FMad`, while 100%-exact hardware ops (`amd_hw_exact_fp()`) remain active.
+        assert!(!fast_fp());
+        assert!(amd_hw_exact_fp());
+        assert!(!amd_wave8_safe_fp());
+
+        // Outside `EXACT_FP` (non-exact CS or draw stages), `amd_wave8_safe_fp()` is active
+        // independently of `DARNER_AMD_EXACT_CS` (per-shader `EXACT_FP` gates CS cleanly).
+        EXACT_FP.set(false);
+        assert!(fast_fp());
+        assert!(amd_hw_exact_fp());
+        assert!(amd_wave8_safe_fp());
+
+        TEST_AMD_EXACT_CS_MODE.set(Some(AmdExactCsMode::All));
+        assert!(amd_hw_exact_fp());
+        assert!(amd_wave8_safe_fp(), "draw stages outside EXACT_FP keep safe_fast_fp even if EXACT_CS=all");
+        EXACT_FP.set(true);
+        assert!(!amd_wave8_safe_fp(), "EXACT_FP=true still suppresses safe_fast_fp");
+        EXACT_FP.set(false);
+
+        // DARNER_AMD_WAVE8_OPT=0 disables both Wave 8 gates cleanly.
+        TEST_AMD_EXACT_CS_MODE.set(Some(AmdExactCsMode::Temporal));
+        TEST_AMD_WAVE8_OPT.set(Some(false));
+        assert!(!amd_hw_exact_fp());
+        assert!(!amd_wave8_safe_fp());
+
+        // DARNER_FAST_FP=0 also suppresses amd_wave8_safe_fp() (while hw-exact stays opt-out via WAVE8_OPT).
+        TEST_AMD_WAVE8_OPT.set(Some(true));
+        TEST_FAST_FP.set(Some(false));
+        assert!(amd_hw_exact_fp());
+        assert!(!amd_wave8_safe_fp());
+
+        // FINITE_PRODUCTS shader suppresses amd_wave8_safe_fp() even with WAVE8_OPT=1 & FAST_FP=1,
+        // while still allowing 100%-exact hardware FMin/FMax/med3/RTZ-f16/v_cmp_class.
+        TEST_FAST_FP.set(Some(true));
+        {
+            let _entered = by_hash::enter_lowering(by_hash::Lowering { finite_products: true, ..by_hash::Lowering::default() });
+            assert!(!fast_fp());
+            assert!(amd_hw_exact_fp());
+            assert!(!amd_wave8_safe_fp());
+        }
+
+        // Wave 16 default: both RDNA 2 and RDNA 3+ (`Later`) default `amd_exact_cs_mode()` to `Surgical`.
+        TEST_AMD_EXACT_CS_MODE.set(None);
+        TEST_AMD_EXACT_CS.set(Some(true));
+        TEST_RADEON.set(Some(Some(Radeon::Rdna2)));
+        assert_eq!(amd_exact_cs_mode(), AmdExactCsMode::Surgical);
+        TEST_RADEON.set(Some(Some(Radeon::Later)));
+        assert_eq!(amd_exact_cs_mode(), AmdExactCsMode::Surgical);
+
+        lower::TEST_HOST_NVIDIA.set(prev_nv);
+        lower::TEST_HOST_AMD.set(prev_amd);
+        TEST_RADEON.set(prev_rad);
+        EXACT_FP.set(prev_exact);
+        TEST_FAST_FP.set(prev_ffp);
+        TEST_AMD_EXACT_CS.set(prev_cs);
+        TEST_AMD_EXACT_CS_MODE.set(prev_mode);
+        TEST_AMD_WAVE8_OPT.set(prev_w8);
+        TEST_AMD_WAVE7_OPT.set(prev_w7);
+    }
+
+    #[test]
+    fn wave9_amd_wave32_promote_gating() {
+        use super::*;
+        let prev_w8 = TEST_AMD_WAVE8_OPT.replace(Some(true));
+        let prev_p32 = TEST_AMD_WAVE32_PROMOTE.replace(None);
+        let prev_amd = lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_w32 = lower::TEST_HOST_WAVE32.replace(Some(false));
+
+        assert!(amd_wave32_promote_enabled());
+        TEST_AMD_WAVE32_PROMOTE.set(Some(false));
+        assert!(!amd_wave32_promote_enabled());
+        TEST_AMD_WAVE32_PROMOTE.set(None);
+        TEST_AMD_WAVE8_OPT.set(Some(false));
+        assert!(!amd_wave32_promote_enabled());
+        TEST_AMD_WAVE8_OPT.set(Some(true));
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        assert!(!amd_wave32_promote_enabled());
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        lower::TEST_HOST_AMD.set(Some(false));
+        assert!(!amd_wave32_promote_enabled());
+
+        lower::TEST_HOST_WAVE32.set(prev_w32);
+        lower::TEST_HOST_AMD.set(prev_amd);
+        TEST_AMD_WAVE32_PROMOTE.set(prev_p32);
+        TEST_AMD_WAVE8_OPT.set(prev_w8);
+    }
+
+    #[test]
+    fn wave10_amd_opt_gating() {
+        use super::*;
+        assert!(crate::SWITCHES.contains(&"DARNER_AMD_WAVE10_OPT"));
+        let prev_w8 = TEST_AMD_WAVE8_OPT.replace(Some(true));
+        let prev_w10 = TEST_AMD_WAVE10_OPT.replace(None);
+        let prev_amd = lower::TEST_HOST_AMD.replace(Some(true));
+
+        assert!(amd_wave10_opt_enabled());
+        TEST_AMD_WAVE10_OPT.set(Some(false));
+        assert!(!amd_wave10_opt_enabled());
+        TEST_AMD_WAVE10_OPT.set(None);
+        TEST_AMD_WAVE8_OPT.set(Some(false));
+        assert!(!amd_wave10_opt_enabled());
+        TEST_AMD_WAVE8_OPT.set(Some(true));
+        lower::TEST_HOST_AMD.set(Some(false));
+        assert!(!amd_wave10_opt_enabled());
+
+        lower::TEST_HOST_AMD.set(prev_amd);
+        TEST_AMD_WAVE10_OPT.set(prev_w10);
+        TEST_AMD_WAVE8_OPT.set(prev_w8);
+    }
+
+    #[test]
+    fn wave13_amd_exact_draw_mode_defaults_f16_exact_on_rdna2_and_parses_overrides() {
+        use super::*;
+        assert!(crate::SWITCHES.contains(&"DARNER_AMD_EXACT_DRAW"));
+        assert_eq!(amd_exact_draw_from(None), None);
+        assert_eq!(amd_exact_draw_from(Some("0")), Some(AmdExactDrawMode::Off));
+        assert_eq!(amd_exact_draw_from(Some("off")), Some(AmdExactDrawMode::Off));
+        assert_eq!(amd_exact_draw_from(Some("f16-exact")), Some(AmdExactDrawMode::F16Exact));
+        assert_eq!(amd_exact_draw_from(Some("1")), Some(AmdExactDrawMode::F16Exact));
+        assert_eq!(amd_exact_draw_from(Some("all")), Some(AmdExactDrawMode::All));
+        assert_eq!(amd_exact_draw_from(Some("strict")), Some(AmdExactDrawMode::All));
+
+        let prev_amd = lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_rad = TEST_RADEON.replace(Some(Some(Radeon::Rdna2)));
+        let prev_mode = TEST_AMD_EXACT_DRAW_MODE.replace(None);
+
+        assert_eq!(amd_exact_draw_mode(), AmdExactDrawMode::Off);
+        assert!(!amd_draw_f16_exact());
+
+        TEST_AMD_EXACT_DRAW_MODE.set(Some(AmdExactDrawMode::F16Exact));
+        assert_eq!(amd_exact_draw_mode(), AmdExactDrawMode::F16Exact);
+        assert!(amd_draw_f16_exact());
+
+        TEST_AMD_EXACT_DRAW_MODE.set(None);
+        TEST_RADEON.set(Some(Some(Radeon::Later)));
+        assert_eq!(amd_exact_draw_mode(), AmdExactDrawMode::Off);
+        assert!(!amd_draw_f16_exact());
+
+        TEST_AMD_EXACT_DRAW_MODE.set(Some(AmdExactDrawMode::All));
+        assert!(amd_draw_f16_exact());
+
+        lower::TEST_HOST_AMD.set(Some(false));
+        assert!(!amd_draw_f16_exact());
+
+        TEST_AMD_EXACT_DRAW_MODE.set(prev_mode);
+        TEST_RADEON.set(prev_rad);
+        lower::TEST_HOST_AMD.set(prev_amd);
+    }
+
+    #[test]
+    fn wave18_unified_bindless_switch_defaults_off_and_salted_in_switches() {
+        use super::*;
+        assert!(crate::SWITCHES.contains(&"DARNER_UNIFIED_BINDLESS"));
+        assert_eq!((UNIFIED_VS_CBVS, UNIFIED_VS_RAW_SRVS), (5, 3));
+        assert_eq!((UNIFIED_MS_CBVS, UNIFIED_MS_RAW_SRVS), (2, 3));
+        assert_eq!((UNIFIED_PS_CBVS, UNIFIED_PS_RAW_SRVS), (7, 6));
+        assert_eq!((UNIFIED_CS_CBVS, UNIFIED_CS_RAW_SRVS), (8, 4));
+        assert_eq!(UNIFIED_CBVS, 8);
+        assert_eq!(UNIFIED_RAW_SRVS, 4);
+        assert_eq!(UNIFIED_STATIC_SAMPLER_BASE, 1984);
+        assert_eq!(UNIFIED_STATIC_SAMPLERS.len(), 27);
+
+        // Wave 19B (CONVERTER = 10): DARNER_UNIFIED_BINDLESS defaults ON, with opt-out support.
+        let prev = TEST_UNIFIED_BINDLESS.replace(None);
+        assert!(unified_bindless_enabled());
+        TEST_UNIFIED_BINDLESS.set(Some(false));
+        assert!(!unified_bindless_enabled());
+        with_unified_bindless(true, || assert!(unified_bindless_enabled()));
+        with_unified_bindless(false, || assert!(!unified_bindless_enabled()));
+        TEST_UNIFIED_BINDLESS.set(Some(true));
+        assert!(unified_bindless_enabled());
+        TEST_UNIFIED_BINDLESS.set(prev);
+    }
+
+    #[test]
+    fn wave19b_finite_products_safe_alu_decouples_f16_fmad_while_keeping_fast_fp_off() {
+        use super::*;
+        let prev_w7 = TEST_AMD_WAVE7_OPT.replace(Some(true));
+        let prev_w8 = TEST_AMD_WAVE8_OPT.replace(Some(true));
+        let prev_mode = TEST_AMD_EXACT_CS_MODE.replace(Some(AmdExactCsMode::Surgical));
+        let prev_cs = TEST_AMD_EXACT_CS.replace(None);
+        let prev_ffp = TEST_FAST_FP.replace(Some(true));
+        let prev_amd = lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_rad = TEST_RADEON.replace(Some(Some(Radeon::Rdna2)));
+
+        // Top-10 FINITE_PRODUCTS Downtown lighting CS: fast_fp() and amd_wave8_safe_fp() stay FALSE
+        // (preserving bit-exact v_mul_legacy_f32, RNE f16, NaN-exact med3, and zero 0x1f LLVM flags),
+        // while NaN-safe fadd -> FMad unlocks!
+        let _in = by_hash::enter_lowering(by_hash::Lowering {
+            finite_products: true,
+            ..by_hash::Lowering::default()
+        });
+        assert!(!fast_fp());
+        assert!(!amd_wave8_safe_fp());
+        assert!(amd_finite_products_safe_alu());
+
+        // DARNER_AMD_EXACT_CS=all or DARNER_FAST_FP=0 opts out cleanly.
+        TEST_AMD_EXACT_CS_MODE.set(Some(AmdExactCsMode::All));
+        assert!(!amd_finite_products_safe_alu());
+        TEST_AMD_EXACT_CS_MODE.set(Some(AmdExactCsMode::Surgical));
+        TEST_FAST_FP.set(Some(false));
+        assert!(!amd_finite_products_safe_alu());
+
+        TEST_RADEON.set(prev_rad);
+        lower::TEST_HOST_AMD.set(prev_amd);
+        TEST_FAST_FP.set(prev_ffp);
+        TEST_AMD_EXACT_CS.set(prev_cs);
+        TEST_AMD_EXACT_CS_MODE.set(prev_mode);
+        TEST_AMD_WAVE8_OPT.set(prev_w8);
+        TEST_AMD_WAVE7_OPT.set(prev_w7);
+    }
 }

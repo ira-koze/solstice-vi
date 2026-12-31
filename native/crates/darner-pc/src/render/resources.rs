@@ -12,8 +12,9 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::{AcqRel, Relaxed};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use super::fast::Map;
 use super::objects::{DONE, Head, Method, RESOURCE, Table, none, object, one_of};
 use super::sizes;
 
@@ -88,6 +89,8 @@ pub(super) struct Of {
     pub(super) flags: u32,
     /// Where it lies, or its name.
     pub(super) address: u64,
+    /// Optional `D3D12_CLEAR_VALUE` (5 `u32` words) supplied by the engine for RT/DSV textures.
+    pub(super) clear: Option<[u32; 5]>,
     /// Its own, which goes back with it.
     pub(super) _memory: Option<Block>,
 }
@@ -139,13 +142,17 @@ impl Resource {
 static PLACES: Mutex<(VecDeque<usize>, usize)> = Mutex::new((VecDeque::new(), 0));
 /// Objects there are.
 static THERE: AtomicUsize = AtomicUsize::new(0);
+/// Side-table of live RT/DSV objects that carried an explicit engine `D3D12_CLEAR_VALUE`,
+/// allowing `clear(object)` without ever dereferencing arbitrary/synthetic object addresses.
+static CLEARS: RwLock<Option<Map<usize, [u32; 5]>>> = RwLock::new(None);
+static CLEAR_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// So many places are made at a time, and as many rest before the first of them is used again.
 const AT_ONCE: usize = 1024;
 
 /// An object for the engine, which has it from here on. `hears` is told of it if it is a texture.
 pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
     let texture = of.desc[0] != BUFFER;
-    let (address, drawn) = (of.address, of.desc[12] & DRAWN != 0);
+    let (address, drawn, clear_val) = (of.address, of.desc[12] & DRAWN != 0, of.clear);
     let place = {
         let mut p = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
         let (free, all) = &mut *p;
@@ -166,10 +173,25 @@ pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
         let turn = AtomicU16::new(before.checked_add(1).unwrap_or(1));
         place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, hears: hears.clone() });
     }
+    if let Some(clear_val) = clear_val {
+        let mut map = CLEARS.write().unwrap_or_else(PoisonError::into_inner);
+        if map.get_or_insert_default().insert(place, clear_val).is_none() {
+            CLEAR_COUNT.fetch_add(1, Relaxed);
+        }
+    }
     if let Some(hears) = hears {
         hears.made(place, address, drawn);
     }
     place
+}
+
+/// Optional engine `D3D12_CLEAR_VALUE` recorded for a live RT/DSV object (never dereferences `api`).
+#[inline]
+pub(crate) fn clear(api: usize) -> Option<[u32; 5]> {
+    if api == 0 || CLEAR_COUNT.load(Relaxed) == 0 {
+        return None;
+    }
+    CLEARS.read().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(&api).copied()
 }
 
 #[inline]
@@ -216,6 +238,12 @@ extern "system" fn let_go(this: *const Resource) -> u32 {
     let of = unsafe { &*this };
     let left = of.head.references.fetch_sub(1, AcqRel) - 1;
     if left == 0 {
+        if of.of.clear.is_some() {
+            let mut map = CLEARS.write().unwrap_or_else(PoisonError::into_inner);
+            if map.as_mut().and_then(|m| m.remove(&(this as usize))).is_some() {
+                CLEAR_COUNT.fetch_sub(1, Relaxed);
+            }
+        }
         if of.of.desc[0] != BUFFER {
             of.tell(|h, object| h.gone(object, of.of.address, of.of.desc[12] & DRAWN != 0));
         }
@@ -281,7 +309,7 @@ pub(super) mod tests {
 
     /// An object that nobody hears of.
     pub(in super::super) fn plain(desc: [u32; 14], address: u64) -> usize {
-        make(Of { desc, heap: [1, 0, 0, 1, 1], flags: 0, address, _memory: None }, None)
+        make(Of { desc, heap: [1, 0, 0, 1, 1], flags: 0, address, clear: None, _memory: None }, None)
     }
 
     pub(in super::super) fn buffer(address: u64, bytes: u64) -> usize {
@@ -333,7 +361,7 @@ pub(super) mod tests {
         let address = memory.at;
         // SAFETY: the memory just taken.
         assert!(unsafe { std::slice::from_raw_parts(address as *const u8, size.bytes as usize) }.iter().all(|&b| b == 0));
-        let o = make(Of { desc: TEXTURE, heap: [1, 0, 0, 1, 1], flags: 8, address, _memory: Some(memory) }, Some(&hears));
+        let o = make(Of { desc: TEXTURE, heap: [1, 0, 0, 1, 1], flags: 8, address, clear: None, _memory: Some(memory) }, Some(&hears));
         assert_eq!((what(o), said()), (Some(What::Texture { desc: TEXTURE, address }), vec![format!("made {address:#x} false")]));
         let (mut desc, mut properties, mut flags, mut at) = ([0u32; 14], [0u32; 5], 0u32, 0u64);
         call!(o, 0x50, &raw mut desc => *mut [u32; 14]);
@@ -388,7 +416,7 @@ pub(super) mod tests {
         let name = super::super::files::tests::NAME;
         let all = [(target, 0x1000u64), (TEXTURE, name), ([1, 0, 0, 0, 64, 0, 1, 1, 0, 1, 0, 1, 0, 0], 0x3000)];
         for (desc, address) in all {
-            let o = make(Of { desc, heap: [1; 5], flags: 0, address, _memory: None }, Some(&hears));
+            let o = make(Of { desc, heap: [1; 5], flags: 0, address, clear: None, _memory: None }, Some(&hears));
             let mut at = 0;
             call!(o, 0x40, 0 => u32, 0 => usize, &raw mut at => *mut u64);
             call!(o, 0x48, 0 => u32, 0 => usize);
@@ -396,5 +424,20 @@ pub(super) mod tests {
             call!(o, 0x10);
         }
         assert_eq!(*heard.0.lock().unwrap(), ["made 0x1000 true".to_owned(), "gone 0x1000 true".into(), format!("made {name:#x} false"), format!("gone {name:#x} false")]);
+    }
+
+    #[test]
+    fn clear_side_table_tracks_live_objects_and_never_dereferences_synthetic_addresses() {
+        assert_eq!(clear(0), None);
+        assert_eq!(clear(0x1000), None);
+        let val = [20u32, 0.0f32.to_bits(), 0, 0, 0];
+        let mut depth = TEXTURE;
+        depth[8] = 20;
+        depth[12] = 2;
+        let o = make(Of { desc: depth, heap: [1; 5], flags: 0, address: 0x4000, clear: Some(val), _memory: None }, None);
+        assert_eq!(clear(o), Some(val));
+        assert_eq!(clear(0x1000), None);
+        call!(o, 0x10);
+        assert_eq!(clear(o), None);
     }
 }

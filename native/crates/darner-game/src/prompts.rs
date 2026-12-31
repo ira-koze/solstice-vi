@@ -12,7 +12,7 @@
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use darner_core::pad::{
@@ -24,8 +24,10 @@ use darner_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
 
+pub mod controller_diagram;
 #[cfg(windows)]
 mod font;
+pub(crate) mod gamefont;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
@@ -246,9 +248,53 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+/// The keys active keyboard/mouse bindings assign to each control (`truekeys.ini` or
+/// `bindings.ini`), updated live on rebinds so both prompts and the Settings KBM diagram
+/// stay synchronized.
+type KeyTable = RwLock<Option<Vec<(PadControl, Vec<u8>)>>>;
+static BOUND_KEYS: KeyTable = RwLock::new(None);
+
+/// Native PC shortcut keys displayed on the Settings `Control Scheme` diagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativePcKeys {
+    pub map: u8,
+    pub camera: u8,
+    pub holster: u8,
+    pub weapon_mode: u8,
+    pub reveal_hud: u8,
+    pub walk_toggle: u8,
+    pub quick_throw: u8,
+    pub photo_mode: u8,
+    pub quick_weapon_slots: bool,
+}
+
+impl Default for NativePcKeys {
+    fn default() -> Self {
+        Self {
+            map: b'M',
+            camera: b'B',
+            holster: b'H',
+            weapon_mode: b'T',
+            reveal_hud: b'Z',
+            walk_toggle: 0xC0, // Grave (~)
+            quick_throw: b'G',
+            photo_mode: b'P',
+            quick_weapon_slots: true,
+        }
+    }
+}
+
+static NATIVE_KEYS: RwLock<NativePcKeys> = RwLock::new(NativePcKeys {
+    map: b'M',
+    camera: b'B',
+    holster: b'H',
+    weapon_mode: b'T',
+    reveal_hud: b'Z',
+    walk_toggle: 0xC0,
+    quick_throw: b'G',
+    photo_mode: b'P',
+    quick_weapon_slots: true,
+});
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
@@ -256,7 +302,52 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    let mut table = BOUND_KEYS.write().unwrap_or_else(PoisonError::into_inner);
+    if table.is_some() {
+        return false;
+    }
+    *table = Some(keys);
+    drop(table);
+    controller_diagram::bump_generation();
+    true
+}
+
+/// Replaces the live keyboard/mouse bindings table and bumps the Settings
+/// Controls diagram generation whenever bindings changed. Returns `true` if
+/// the table changed.
+pub fn update_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+    let mut table = BOUND_KEYS.write().unwrap_or_else(PoisonError::into_inner);
+    if table.as_ref() == Some(&keys) {
+        return false;
+    }
+    *table = Some(keys);
+    drop(table);
+    controller_diagram::bump_generation();
+    true
+}
+
+pub(crate) fn bound_keys_snapshot() -> Option<Vec<(PadControl, Vec<u8>)>> {
+    BOUND_KEYS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Updates the native PC shortcut keys shown in the Settings Controls diagram.
+/// Returns `true` if any key changed (and bumps the diagram generation).
+pub fn update_native_keys(keys: NativePcKeys) -> bool {
+    let mut slot = NATIVE_KEYS.write().unwrap_or_else(PoisonError::into_inner);
+    if *slot == keys {
+        return false;
+    }
+    *slot = keys;
+    drop(slot);
+    controller_diagram::bump_generation();
+    true
+}
+
+pub(crate) fn native_keys_snapshot() -> NativePcKeys {
+    *NATIVE_KEYS.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 // Keep controller pictures and menu bindings independent of gameplay. The
@@ -383,7 +474,8 @@ impl KeyCapLayout {
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let snap = bound_keys_snapshot();
+    labels_for(snap.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows

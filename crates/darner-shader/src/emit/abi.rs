@@ -16,6 +16,7 @@
 //! the plan onto registers.
 
 use crate::ir::Block;
+use crate::native::HwStage;
 
 /// What one use inside a loop counts for, per loop level: a binding read in
 /// an inner loop is read that much more often than one read once.
@@ -30,6 +31,32 @@ pub(crate) const RAW_VIEWS: usize = 16;
 /// and table UAVs a plan takes, whatever the budget (registers and the
 /// D3D12 limit of eight UAV registers without the 64-UAV feature).
 pub(crate) const MOST_CBVS: usize = 14;
+/// Per-stage promoted root CBV (`b128+`) & constant-offset root raw SRV (`t128+`) caps under
+/// `DARNER_UNIFIED_BINDLESS=1`, sized from the full 38,088-program retail GTA VI census so 100%
+/// of pipelines fit inside 3 canonical Unified Root Signatures (`<= 55 DW` each, `<= 64 DW` limit).
+pub(crate) const UNIFIED_VS_CBVS: usize = 5;
+pub(crate) const UNIFIED_VS_RAW_SRVS: usize = 3;
+pub(crate) const UNIFIED_MS_CBVS: usize = 2;
+pub(crate) const UNIFIED_MS_RAW_SRVS: usize = 3;
+pub(crate) const UNIFIED_PS_CBVS: usize = 7;
+pub(crate) const UNIFIED_PS_RAW_SRVS: usize = 6;
+pub(crate) const UNIFIED_CS_CBVS: usize = 8;
+pub(crate) const UNIFIED_CS_RAW_SRVS: usize = 4;
+/// Compute-stage aliases (`b128..b135`, `t128..t131`).
+pub(crate) const UNIFIED_CBVS: usize = UNIFIED_CS_CBVS;
+pub(crate) const UNIFIED_RAW_SRVS: usize = UNIFIED_CS_RAW_SRVS;
+
+/// `(max_cbvs, max_raw_srvs)` promoted into `space1` root descriptors for `stage` under
+/// `DARNER_UNIFIED_BINDLESS=1`.
+pub(crate) fn unified_caps(stage: HwStage) -> (usize, usize) {
+    match stage {
+        HwStage::Vs => (UNIFIED_VS_CBVS, UNIFIED_VS_RAW_SRVS),
+        HwStage::Ms => (UNIFIED_MS_CBVS, UNIFIED_MS_RAW_SRVS),
+        HwStage::Ps => (UNIFIED_PS_CBVS, UNIFIED_PS_RAW_SRVS),
+        HwStage::Cs => (UNIFIED_CS_CBVS, UNIFIED_CS_RAW_SRVS),
+        _ => (0, 0),
+    }
+}
 pub(crate) const MOST_TABLES: usize = 24;
 pub(crate) const MOST_BUNDLED: usize = 48;
 pub(crate) const MOST_UAVS: usize = 8;
@@ -80,6 +107,12 @@ pub(crate) struct Limits {
     /// bundle cache and promote small GPU-owned shadow buffers to root SRVs.
     pub allow_bundle_raw: bool,
     pub uavs: usize,
+    /// Maximum promoted root CBVs (`MOST_CBVS` normally; stage-capped under `unified_bindless`).
+    pub max_cbvs: usize,
+    /// Wave 18B/19A `DARNER_UNIFIED_BINDLESS=1`: promote only hot statically-bounded root CBVs
+    /// (up to `max_cbvs`) and constant-offset root raw SRVs (up to `raw_views`), emitting ZERO
+    /// `space2` descriptor tables (`views`, `raw_tables`, `bundled`, `uavs`, `samplers` all empty).
+    pub unified_bindless: bool,
 }
 
 /// What a plan takes, each list in the order its registers are given.
@@ -224,10 +257,12 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
         }
         false
     };
+    let max_cbvs = limits.max_cbvs.min(MOST_CBVS);
+    let max_root_srvs = limits.raw_views.min(RAW_VIEWS);
     for c in ranked {
         match c.kind {
             Kind::Cbv => {
-                if out.cbvs.len() < MOST_CBVS
+                if out.cbvs.len() < max_cbvs
                     && reclaim(
                         2,
                         true,
@@ -244,7 +279,7 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 }
             }
             Kind::ConstRaw { max_bytes } => {
-                if raw_left == 0 {
+                if raw_left == 0 || out.root_srvs.len() >= max_root_srvs {
                     continue;
                 }
                 if reclaim(
@@ -260,7 +295,7 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                     left -= 2;
                     raw_left -= 1;
                     out.root_srvs.push((c.place, max_bytes));
-                } else if limits.raw_tables {
+                } else if limits.raw_tables && !limits.unified_bindless {
                     if bundle_raw && out.raw_tables.len() + spare.len() < MOST_BUNDLED {
                         raw_left -= 1;
                         out.raw_tables.push(c.place);
@@ -286,6 +321,9 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 }
             }
             Kind::Raw => {
+                if limits.unified_bindless {
+                    continue;
+                }
                 if raw_left > 0 {
                     if bundle_raw {
                         if out.raw_tables.len() + spare.len() < MOST_BUNDLED {
@@ -313,6 +351,9 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 }
             }
             Kind::View { .. } => {
+                if limits.unified_bindless {
+                    continue;
+                }
                 if bundle_raw {
                     if out.raw_tables.len() + spare.len() < MOST_BUNDLED {
                         spare.push(c);
@@ -330,6 +371,9 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 }
             }
             Kind::Uav { shape, props1 } => {
+                if limits.unified_bindless {
+                    continue;
+                }
                 let needs_raw = shape == 11;
                 if out.uavs.len() < limits.uavs.min(MOST_UAVS) && (!needs_raw || raw_left > 0) {
                     if uav_table_reserved {
@@ -357,6 +401,9 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 }
             }
             Kind::Samplers { count } => {
+                if limits.unified_bindless {
+                    continue;
+                }
                 // Only promote sampler tables from spare budget without reclaiming
                 // view/raw tables or stealing the DWORD needed by an overflow bundle.
                 let reserve = u32::from(!bundle_reserved && !bundle_raw && spare.len() >= 2);
@@ -512,6 +559,8 @@ mod tests {
             raw_tables: true,
             allow_bundle_raw: true,
             uavs: MOST_UAVS,
+            max_cbvs: MOST_CBVS,
+            unified_bindless: false,
         }
     }
 
@@ -696,5 +745,65 @@ mod tests {
         assert_eq!(use_weight(0), 1);
         assert_eq!(use_weight(2), LOOP_BOOST * LOOP_BOOST);
         assert_eq!(use_weight(9), use_weight(LOOP_LEVELS));
+    }
+
+    #[test]
+    fn wave18_unified_bindless_promotes_only_cbvs_and_raw_srvs_zero_tables() {
+        let mut c = Vec::new();
+        for n in 0..14u32 {
+            c.push(cand((0, n), Kind::Cbv, 100 - u64::from(n)));
+        }
+        for n in 0..8u32 {
+            c.push(cand((1, n), Kind::ConstRaw { max_bytes: 256 }, 80 - u64::from(n)));
+        }
+        for n in 0..6u32 {
+            c.push(cand((2, n), Kind::Raw, 70));
+            c.push(view(n, 60));
+            c.push(cand((3, n), Kind::Uav { shape: 2, props1: 0x409 }, 50));
+        }
+        c.push(cand((4, 0), Kind::Samplers { count: 4 }, 90));
+
+        let p = plan(
+            &c,
+            Limits {
+                budget: 32,
+                raw_views: UNIFIED_CS_RAW_SRVS,
+                raw_tables: false,
+                allow_bundle_raw: false,
+                uavs: 0,
+                max_cbvs: UNIFIED_CS_CBVS,
+                unified_bindless: true,
+            },
+        );
+        assert_eq!(p.cbvs.len(), UNIFIED_CS_CBVS);
+        assert_eq!(p.root_srvs.len(), UNIFIED_CS_RAW_SRVS);
+        assert!(p.raw_tables.is_empty());
+        assert!(p.views.is_empty());
+        assert!(p.bundled.is_empty());
+        assert!(!p.bundle_raw);
+        assert!(p.uavs.is_empty());
+        assert!(p.samplers.is_empty());
+        assert_eq!(p.dwords(), (2 * (UNIFIED_CS_CBVS + UNIFIED_CS_RAW_SRVS)) as u32);
+
+        // Verify per-stage unified caps fit every canonical RS (Mesh+PS 47 DW, Vertex+PS 55 DW, CS+RT 43 DW).
+        assert_eq!(unified_caps(HwStage::Vs), (5, 3));
+        assert_eq!(unified_caps(HwStage::Ms), (2, 3));
+        assert_eq!(unified_caps(HwStage::Ps), (7, 6));
+        assert_eq!(unified_caps(HwStage::Cs), (8, 4));
+        let p_ps = plan(
+            &c,
+            Limits {
+                budget: 32,
+                raw_views: UNIFIED_PS_RAW_SRVS,
+                raw_tables: false,
+                allow_bundle_raw: false,
+                uavs: 0,
+                max_cbvs: UNIFIED_PS_CBVS,
+                unified_bindless: true,
+            },
+        );
+        assert_eq!(p_ps.cbvs.len(), UNIFIED_PS_CBVS);
+        assert_eq!(p_ps.root_srvs.len(), UNIFIED_PS_RAW_SRVS);
+        assert!(p_ps.views.is_empty() && p_ps.uavs.is_empty() && p_ps.samplers.is_empty());
     }
 }

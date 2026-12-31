@@ -185,6 +185,7 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+
 #[test]
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let Some(gpu) = Gpu::get() else { return };
@@ -209,6 +210,7 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
 
 /// The present's draw into a target of the test's own, which is read back.
 fn drawn(gpu: &Gpu, pass: &mut Pass, size: [u32; 2], format: DXGI_FORMAT, white: f32, under: &Tex, bright: bool, over: Option<&Tex>) -> Shot {
@@ -309,6 +311,7 @@ fn the_radar_has_a_size_and_a_place_of_its_own() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+
 /// A window of another shape has black beside the picture, which stays as it is, and the interface lies on it as before.
 #[test]
 fn a_canvas_has_black_around_the_picture() {
@@ -334,6 +337,7 @@ fn a_canvas_has_black_around_the_picture() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+
 /// A larger picture than the window is for: a pixel is the mean of what is under it, as light.
 #[test]
 fn a_larger_picture_is_brought_to_the_window_as_light() {
@@ -354,6 +358,7 @@ fn a_larger_picture_is_brought_to_the_window_as_light() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
 
 /// The picture gets brighter as light does, on either kind of screen, and what lies over it stays as it is.
 #[test]
@@ -383,6 +388,7 @@ fn the_picture_is_brighter_under_the_interface() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+
 /// Dark parts get lighter and bright ones do not, nor does the interface, nor anything on a screen in HDR.
 #[test]
 fn dark_parts_of_the_picture_are_lifted() {
@@ -408,6 +414,7 @@ fn dark_parts_of_the_picture_are_lifted() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
 
 /// On a screen in HDR: the engine's picture is made for it, the interface is not.
 #[test]
@@ -459,9 +466,9 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
         let (bytes, rows) = read.unwrap();
         Shot { size: SIZE, format: FORMAT, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white }
     };
-    // 100 nits are 0.50808 of the scale, in every colour.
+    // 100 nits are 0.50808 of the scale, in every colour (519-520 across GPU pow() rounding).
     let shot = drawn(100.0, &under, true, Some(&over));
-    assert_eq!(ten(at(&shot, 0, 0)), [520; 3], "white");
+    assert!(near(ten(at(&shot, 0, 0)), [520; 3], 1), "white: {:?}", ten(at(&shot, 0, 0)));
     // Seen as an ordinary screen shows it, the interface has its own colours again, and the picture is as it was where nothing covers it.
     let seen = plain(&shot).unwrap();
     for (x, c) in colours.iter().enumerate().take(4) {
@@ -472,28 +479,66 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
         assert_eq!(at(&shot, 5, y) & 0x3fff_ffff, scene(5, y) & 0x3fff_ffff);
         assert_eq!(at(&shot, 15, y) & 0x3fff_ffff, scene(15, y) & 0x3fff_ffff);
     }
-    // Half a colour over half of what is under it: what it would be alone, as much of it as covers.
-    let nits = |c: f64| {
-        let p = (c / 10000.0).powf(0.1593017578125);
+    // Half a colour over what is under it: blended in linear BT.2020 nits (`scene_nits * (1 - a) + ui_nits`),
+    // then PQ-encoded once (eliminating the ~20x dark-halo collapse of PQ-space alpha blending).
+    let pq_encode = |c: f64| {
+        let p = (c.max(0.0) / 10000.0).powf(0.1593017578125);
         ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+    };
+    let pq_decode = |v: f64| {
+        let p = v.clamp(0.0, 1.0).powf(1.0 / 78.84375);
+        10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p).max(1e-12)).powf(1.0 / 0.1593017578125)
     };
     let covers = 128.0 / 255.0;
     let l = [0x10, 0x20, 0x40].map(|c| (f64::from(c) / 128.0).powf(2.2));
     let wide = [[0.6274039, 0.3292830, 0.0433131], [0.0690973, 0.9195404, 0.0113623], [0.0163914, 0.0880133, 0.8955953]]
         .map(|m| m.iter().zip(l).map(|(m, l)| m * l).sum::<f64>());
     let under_it = ten(scene(4, 2));
-    let want: [i32; 3] =
-        std::array::from_fn(|i| (nits(wide[i] * 100.0) * covers * 1023.0 + f64::from(under_it[i]) * (1.0 - covers)).round() as i32);
+    let want: [i32; 3] = std::array::from_fn(|i| {
+        let scene_nits = pq_decode(f64::from(under_it[i]) / 1023.0);
+        let out_nits = scene_nits * (1.0 - covers) + wide[i] * 100.0 * covers;
+        (pq_encode(out_nits) * 1023.0).round() as i32
+    });
     assert!(near(ten(at(&shot, 4, 2)), want, 2), "{:?} for {want:?}", ten(at(&shot, 4, 2)));
+
+    // 1000-nit HDR10 sky behind a 50% dark translucent HUD panel must blend to ~500 nits (PQ10 ~691),
+    // NOT ~25 nits (PQ10 ~383) as broken PQ-space alpha blending used to do, while untouched sky stays bit-exact.
+    let sky_pq10 = (pq_encode(1000.0) * 1023.0).round() as u32;
+    let neon_pq10 = (pq_encode(400.0) * 1023.0).round() as u32;
+    let pack10 = |v: u32| (3u32 << 30) | (v << 20) | (v << 10) | v;
+    let sky_px = pack10(sky_pq10);
+    let neon_px = pack10(neon_pq10);
+    let hdr_scene = texture(&gpu, &textures, 0x300, SIZE, 24, |x, _| if x < 8 { sky_px } else { neon_px });
+    let dark_hud = texture(&gpu, &textures, 0x400, SIZE, 28, |x, _| match x {
+        0..4 => 0x8000_0000, // 50% (128/255) premultiplied black over 1000-nit sky
+        8..12 => 0x5900_0000, // 35% (89/255) premultiplied black over 400-nit neon
+        _ => 0,               // untouched HDR passthrough
+    });
+    let hdr_shot = drawn(200.0, &hdr_scene, true, Some(&dark_hud));
+    // Untouched HDR passthrough stays bit-exact (no TPDF dithering noise added).
+    assert_eq!(at(&hdr_shot, 6, 2) & 0x3fff_ffff, sky_px & 0x3fff_ffff, "untouched 1000-nit HDR sky must stay bit-exact");
+    assert_eq!(at(&hdr_shot, 14, 2) & 0x3fff_ffff, neon_px & 0x3fff_ffff, "untouched 400-nit HDR neon must stay bit-exact");
+    // 1000-nit sky * (1 - 128/255) = ~498 nits -> PQ10 ~691 (old PQ-space blend gave 383 = 24.8 nits!).
+    let blended_sky = ten(at(&hdr_shot, 2, 2));
+    let blended_sky_nits = pq_decode(f64::from(blended_sky[0]) / 1023.0);
+    assert!(near(blended_sky, [691; 3], 2), "1000-nit sky behind 50% dark HUD: PQ10={blended_sky:?} ({blended_sky_nits:.1} nits)");
+    assert!((485.0..=515.0).contains(&blended_sky_nits), "expected ~498 nits, got {blended_sky_nits:.1} nits");
+    // 400-nit neon * (1 - 89/255) = ~260 nits -> PQ10 ~621 (old PQ-space blend gave ~42 nits!).
+    let blended_neon = ten(at(&hdr_shot, 10, 2));
+    let blended_neon_nits = pq_decode(f64::from(blended_neon[0]) / 1023.0);
+    assert!(near(blended_neon, [621; 3], 2), "400-nit neon behind 35% dark HUD: PQ10={blended_neon:?} ({blended_neon_nits:.1} nits)");
+    assert!((250.0..=272.0).contains(&blended_neon_nits), "expected ~260 nits, got {blended_neon_nits:.1} nits");
+
     // A picture that is not made for such a screen (its menus while it starts) is brought there as well.
     let shot = drawn(100.0, &over, false, None);
-    assert_eq!(ten(at(&shot, 0, 0)), [520; 3]);
+    assert!(near(ten(at(&shot, 0, 0)), [520; 3], 1), "menu white: {:?}", ten(at(&shot, 0, 0)));
     // And on an ordinary screen nothing is done to anything.
     let shot = drawn(0.0, &under, false, None);
     assert_eq!(at(&shot, 7, 3), scene(7, 3));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
 
 /// The driver's own library makes pictures between ours and the window shows them all, in turn. Only with `HUSTLER_DLSSG=1` (the library stays for the
 /// whole process), on a card that has it; `HUSTLER_DLSSG=neural`: of what neural rendering makes of ours; `HUSTLER_DLSSG=fsr`: by AMD's library, from
@@ -564,6 +609,7 @@ fn a_library_makes_pictures_between_those_of_a_window() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
 
 /// A card that has all it can do, with the processor two frames ahead of it as the engine is: the pictures between two frames come in even steps all the
 /// same. `HUSTLER_DLSSG_EACH`: so many to a frame; `HUSTLER_DLSSG_LOAD`: milliseconds of the card's to a frame.
@@ -725,4 +771,203 @@ fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
     assert_eq!(own.0, Some((false, BUFFERS)));
     assert!(own.1 > 0 || generate::wanted().is_err(), "ours makes them");
     assert!(own.2.is_empty() && said.is_empty(), "{:?} {}", own.2, said.join(" | "));
+}
+
+#[test]
+fn waitable_latency_policy_caps_amd_and_stays_safe_on_reflex_fg_occlusion_and_resize() {
+    // Creation flags combine ALLOW_TEARING and FRAME_LATENCY_WAITABLE_OBJECT cleanly.
+    assert_eq!(flags(false, false), DXGI_SWAP_CHAIN_FLAG(0));
+    assert_eq!(flags(true, false), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    assert_eq!(flags(false, true), DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+    assert_eq!(flags(true, true), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+    assert_eq!((LatencyPolicy::desired_latency(false), LatencyPolicy::desired_latency(true)), (1, 2));
+
+    // Disabled policy (Streamline / opt-out) never waits.
+    let mut off = LatencyPolicy::new(false, 0);
+    assert_eq!(off.wait_timeout_ms(false, false), None);
+
+    // Normal AMD non-FG non-Reflex frame gets bounded blocking wait.
+    let mut p = LatencyPolicy::new(true, 1);
+    assert_eq!(p.wait_timeout_ms(false, false), Some(LATENCY_WAIT_TIMEOUT_MS));
+    p.record_wait(true, false, true);
+
+    // Reflex active or FG-paced frame drains non-blockingly with 0 ms probe.
+    assert_eq!(p.wait_timeout_ms(false, true), Some(0));
+    assert_eq!(p.wait_timeout_ms(true, false), Some(0));
+
+    // ResizeBuffers forces one 0 ms probe then resumes normal blocking waits.
+    p.on_resize();
+    assert_eq!(p.wait_timeout_ms(false, false), Some(0));
+    assert_eq!(p.wait_timeout_ms(false, false), Some(LATENCY_WAIT_TIMEOUT_MS));
+
+    // Failed Present forces one 0 ms probe so an unreturned token never stalls the next frame.
+    p.on_present_result(-1, false);
+    assert_eq!(p.wait_timeout_ms(false, false), Some(0));
+    assert_eq!(p.wait_timeout_ms(false, false), Some(LATENCY_WAIT_TIMEOUT_MS));
+
+    // DXGI_STATUS_OCCLUDED switches to 0 ms probes until Present returns S_OK again.
+    p.on_present_result(DXGI_STATUS_OCCLUDED, true);
+    assert_eq!(p.wait_timeout_ms(false, false), Some(0));
+    assert_eq!(p.wait_timeout_ms(false, false), Some(0));
+    p.on_present_result(0, true);
+    assert_eq!(p.wait_timeout_ms(false, false), Some(LATENCY_WAIT_TIMEOUT_MS));
+
+    // Consecutive blocking timeouts fail open after LATENCY_FAIL_OPEN_STREAK and auto-recover on signal.
+    for _ in 0..LATENCY_FAIL_OPEN_STREAK {
+        assert_eq!(p.wait_timeout_ms(false, false), Some(LATENCY_WAIT_TIMEOUT_MS));
+        p.record_wait(false, true, true);
+    }
+    assert!(p.degraded);
+    assert_eq!(p.wait_timeout_ms(false, false), Some(0));
+    p.record_wait(true, false, false);
+    assert!(!p.degraded);
+    assert_eq!(p.wait_timeout_ms(false, false), Some(LATENCY_WAIT_TIMEOUT_MS));
+}
+
+/// Up to [`OF_ONE`] (`3`) pictures recorded against one in-flight slot (bank 0 engine draw, bank 1 plain copy / first generated,
+/// bank 2 front-queue / second generated at 3x) keep distinct SRV slots (`Macko/hustler-amd 6f755aa`) so a later picture never
+/// clobbers an earlier one into forward-back-forward motion judder.
+#[test]
+fn each_of_the_three_pictures_of_a_frame_is_drawn() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 4];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let textures = Textures::new(&gpu.device).unwrap();
+    let colours = [0xff00_00ffu32, 0xff00_ff00, 0xffff_0000];
+    let pictures: [_; OF_ONE] = std::array::from_fn(|i| texture(&gpu, &textures, 0x100 * (i + 1), SIZE, 28, |_, _| colours[i]));
+    let device: ID3D12Device10 = gpu.device.cast().unwrap();
+    let rtv_heap: ID3D12DescriptorHeap = unsafe {
+        gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: OF_ONE as u32, ..Default::default() })
+    }
+    .unwrap();
+    let rtv_step = unsafe { gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+    let rtv_base = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+    let targets: [(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE); OF_ONE] = std::array::from_fn(|i| {
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: SIZE[0].into(),
+            Height: SIZE[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut target: Option<ID3D12Resource> = None;
+        // SAFETY: plain default-heap render target creation for test.
+        unsafe { device.CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut target) }.unwrap();
+        let target = target.unwrap();
+        let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_base + i * rtv_step };
+        // SAFETY: live render target and heap slot.
+        unsafe { gpu.device.CreateRenderTargetView(&target, None, view) };
+        (target, view)
+    });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    for n in [0, IN_THE_AIR - 1] {
+        let mut read = Vec::new();
+        // SAFETY: targets and pictures outlive the command list.
+        gpu.run(|l| unsafe {
+            for (i, (picture, (target, view))) in pictures.iter().zip(&targets).enumerate() {
+                barrier(l, target, Use::Shown, Use::Target);
+                let laid = Laid { under: Part { texture: &picture.resource, format: FORMAT, bright: false }, over: None, white: 0.0 };
+                pass.draw(&gpu.device, l, (n + i * IN_THE_AIR) as u32, *view, Canvas::of(SIZE, None), SIZE, FORMAT, &laid, false).unwrap();
+                barrier(l, target, Use::Target, Use::CopiedFrom);
+                read.push(read_back(&gpu.device, l, target).unwrap());
+                barrier(l, target, Use::CopiedFrom, Use::Shown);
+            }
+        });
+        let shown: Vec<u32> = read.iter().map(|(bytes, _)| u32::from_le_bytes(mapped(bytes).unwrap()[..4].try_into().unwrap())).collect();
+        assert_eq!(shown, colours, "list {n} must keep all {OF_ONE} picture view slots distinct");
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+
+#[test]
+fn water_tearing_policy_defaults_on_for_vrr_and_xess_fg_with_opt_outs() {
+    // Default ON across non-XeSS and XeSS FG (`Water 0.4.0 a41a3a2`).
+    assert!(parse_tearing_wanted(None, None, false, None));
+    assert!(parse_tearing_wanted(None, None, true, None));
+    assert!(parse_tearing_wanted(Some("1"), None, true, Some("1")));
+    // Explicit global opt-outs (`DARNER_TEARING=0` or `DARNER_NO_TEARING=1`).
+    assert!(!parse_tearing_wanted(Some("0"), None, false, None));
+    assert!(!parse_tearing_wanted(Some("off"), None, true, Some("1")));
+    assert!(!parse_tearing_wanted(None, Some("1"), false, None));
+    assert!(!parse_tearing_wanted(None, Some("true"), true, None));
+    // XeSS-specific opt-out (`DARNER_XESS_ALLOW_TEARING=0` / `LARP_XESS_ALLOW_TEARING=0`) only affects XeSS FG.
+    assert!(!parse_tearing_wanted(None, None, true, Some("0")));
+    assert!(parse_tearing_wanted(None, None, false, Some("0")));
+}
+
+#[test]
+fn wave27_2_fg_present_and_vrr_floor_never_deadlock_frozen_hwnd_owner_thread() {
+    use std::sync::Barrier;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    let Some(gpu) = Gpu::get() else { return };
+    let _ = gpu.complaints();
+
+    // 1. Create the swapchain on a dedicated HWND-owner thread ("Main thread"), then freeze that thread on a Barrier
+    // without pumping Win32 messages (reproducing `014752` Main `tid=14240` waiting on Render while `"pc-generated"` paces).
+    let frozen = Arc::new(Barrier::new(2));
+    let unfreeze = Arc::new(Barrier::new(2));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let frozen_owner = Arc::clone(&frozen);
+    let unfreeze_owner = Arc::clone(&unfreeze);
+    let dev_for_owner = gpu.device.clone();
+    let owner = std::thread::spawn(move || {
+        let win = hidden([64, 32]).expect("hidden HWND on owner thread");
+        let fg_front = Front::new(&dev_for_owner).expect("FG front queue");
+        let fg_chain = Chain::new(&dev_for_owner, &fg_front.queue, win, [64, 32], DXGI_FORMAT_R8G8B8A8_UNORM, true).expect("FG swapchain");
+        tx.send((win, fg_front, fg_chain)).unwrap();
+        frozen_owner.wait();
+        // Owner thread stays completely blocked here without pumping GetMessageW/PeekMessageW!
+        unfreeze_owner.wait();
+        let _ = unsafe { DestroyWindow(HWND(win as *mut _)) };
+    });
+
+    let (win, mut fg_front, fg_chain) = rx.recv().expect("FG chain created");
+    frozen.wait();
+
+    // 2. Force a cold cache miss while the HWND owner thread is frozen, then run unlocked VRR floor refresh +
+    // `"pc-generated"` lock-free VRR floor read + `prepare_present(true)` + `PresentTicket::present()` on another thread!
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("pc-generated-test".into())
+        .spawn(move || {
+            vblanks::invalidate_cache();
+            // Cold monitor refresh query from non-owner thread while HWND owner thread is frozen:
+            // old `swap.GetContainingOutput()` would deadlock inside `user32!SendMessageW` right here!
+            let floor = vblanks::update_vrr_floor(win, fg_chain.past_refresh());
+            let lock_free_read = if fg_chain.past_refresh() { vblanks::active_vrr_floor() } else { None };
+            assert_eq!(lock_free_read, floor);
+
+            // `"pc-generated"` paced PresentTicket path must not touch `update_vrr_floor` or `GetContainingOutput` either!
+            vblanks::invalidate_cache();
+            let ticket = fg_chain.prepare_present(true);
+            assert_eq!(vblanks::active_vrr_floor(), None, "prepare_present(true) on pc-generated must never call update_vrr_floor");
+            let outcome = ticket.present();
+            fg_chain.finish_present(outcome).expect("FG present finish");
+            fg_front.air.settle(&fg_front.queue).expect("settle FG front queue");
+            drop(fg_chain);
+            drop(fg_front);
+            done_tx.send(floor).unwrap();
+        })
+        .unwrap();
+
+    let floor = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("DEADLOCK: pc-generated / update_vrr_floor hung waiting on frozen HWND owner thread!");
+    unfreeze.wait();
+    owner.join().unwrap();
+
+    if let Some(d) = floor {
+        let us = (d.as_secs_f64() * 1_000_000.0).round() as u64;
+        assert!((1000..=34_000).contains(&us), "sane VRR ceiling floor {us} us");
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }

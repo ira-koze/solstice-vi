@@ -89,15 +89,15 @@ impl Notices {
         let letters = notice.text.chars().count().max(notice.head.chars().count()) as f32;
         let wide = (0.62 * letters + 2.0 * MARGIN).clamp(16.0, 44.0);
         let mut p = Page::wide(wide);
-        p.more(0.5);
+        p.more(0.45);
         if !notice.head.is_empty() {
-            let y = p.more(1.4);
-            p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.4], &*notice.head, How::of(VALUE).em(0.85).bold());
+            let y = p.more(1.3);
+            p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.3], &*notice.head, How::of(ACCENT).em(0.82).bold());
         }
-        let y = p.more(1.7);
-        p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.7], &*notice.text, How::of(TEXT).bold());
-        p.more(0.5);
-        p.fill([0.0, 0.0], [0.24, p.size[1]], ACCENT);
+        let y = p.more(1.65);
+        p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.65], &*notice.text, How::of(TEXT).bold());
+        p.more(0.45);
+        p.fill([0.0, 0.0], [0.18, p.size[1]], ACCENT);
         Some(p)
     }
 }

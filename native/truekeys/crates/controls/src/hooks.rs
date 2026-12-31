@@ -226,6 +226,19 @@ fn further(a: f32, b: f32) -> f32 {
 // --- Row reads -----------------------------------------------------------------------------
 
 type Row = [u32; 12];
+
+// Compare only the supported build's current native action states (viewfinder PR #283).
+pub static SHUTTER_STATE: AtomicUsize = AtomicUsize::new(0);
+pub static SHUTTER_FRAME: AtomicU32 = AtomicU32::new(0);
+pub static MUTED_HOLSTER: AtomicUsize = AtomicUsize::new(0);
+pub static MUTED_WHEEL: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn muted_by_flash(state: usize) -> bool {
+    state == MUTED_HOLSTER.load(Ordering::Relaxed) || state == MUTED_WHEEL.load(Ordering::Relaxed)
+}
+
+static IDLE_ROW: Row = [SOURCE, 0, SOURCE, 0, SOURCE, 0, 0, 0, 0, 0, 0, 0];
 /// A row copy plus the history ring it points at.
 #[repr(C)]
 struct RowAndRing {
@@ -279,11 +292,17 @@ unsafe fn row(count: u32, rows: *const Row, index: u32, state: *const u8, counte
     if index != 0 || original.is_null() || state.is_null() {
         return original;
     }
+    if muted_by_flash(state as usize) {
+        return &IDLE_ROW;
+    }
     minigame_seen(state as usize);
     if core::ptr::eq(counter, &READ_NOW) {
         // The step, when the pad update doesn't run it (a cheap count first: reads are many).
         if READS_SKIPPED.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
             fallback_frame();
+        }
+        if state as usize == SHUTTER_STATE.load(Ordering::Relaxed) {
+            SHUTTER_FRAME.store(learn::frame(), Ordering::Relaxed);
         }
         let tracking = learn::READ_TRACKING.load(Ordering::Relaxed);
         if tracking != 0 {
@@ -361,6 +380,9 @@ unsafe fn row(count: u32, rows: *const Row, index: u32, state: *const u8, counte
 // --- Pressed bit ---------------------------------------------------------------------------
 
 unsafe extern "system" fn digital_press(action: *const u8) -> bool {
+    if !action.is_null() && muted_by_flash(action as usize + 0xD0) {
+        return false;
+    }
     let base = BASE.load(Ordering::Relaxed);
     let native: unsafe extern "system" fn(*const u8) -> bool = core::mem::transmute(base + DIGITAL_PRESS as usize);
     if native(action) {
@@ -412,7 +434,12 @@ pub mod learn {
     pub const RADIO_READS: u32 = 16;
     pub const POOL_READS: u32 = 32;
     pub const PHONE_READS: u32 = 64;
+    pub const CONTEXT_TRIGGER_READS: u32 = 128;
     pub const BINOCULAR_READS: u32 = 256;
+    pub const PAUSE_READS: u32 = 512;
+    pub const DOOR_READS: u32 = 1024;
+    pub const VIEWFINDER_READS: u32 = 2048;
+    pub const GYM_READS: u32 = 4096;
 
     pub fn set_tracking(mask: u32, enabled: bool) {
         let current = READ_TRACKING.load(Ordering::Relaxed) & mask != 0;
@@ -438,8 +465,26 @@ pub mod learn {
     #[inline]
     pub fn read(state: usize, tracking: u32) {
         if let Some(id) = id_of(state) {
-            let binoculars = tracking & BINOCULAR_READS != 0 && crate::scope::watches_action(id);
-            if binoculars || tracking & LOG_READS != 0 || crate::fishing::watches_action(id) || crate::meter::watches_action(id) || crate::cable::watches_action(id) || crate::radiomenu::watches_action(id) || crate::pool::watches_action(id) || crate::phone_call::watches_action(id) {
+            if (tracking & DOOR_READS != 0 && crate::door::watches(id))
+                || (tracking & VIEWFINDER_READS != 0 && crate::viewfinder::watches(id))
+                || (tracking & PAUSE_READS != 0 && crate::pause_scroll::watches_action(id))
+                || (tracking & GYM_READS != 0 && crate::gym::watches_action(id))
+            {
+                READ[id].store(frame(), Ordering::Relaxed);
+                return;
+            }
+            const SUBSYSTEM_READS: u32 = FISHING_READS | PRESSURE_READS | CABLE_READS | RADIO_READS | POOL_READS | PHONE_READS;
+            let wanted = tracking & LOG_READS != 0
+                || (tracking & BINOCULAR_READS != 0 && crate::scope::watches_action(id))
+                || (tracking & CONTEXT_TRIGGER_READS != 0 && crate::CONTEXT_TRIGGER_IDS.contains(&id))
+                || (tracking & SUBSYSTEM_READS != 0
+                    && (crate::fishing::watches_action(id)
+                        || crate::meter::watches_action(id)
+                        || crate::cable::watches_action(id)
+                        || crate::radiomenu::watches_action(id)
+                        || crate::pool::watches_action(id)
+                        || crate::phone_call::watches_action(id)));
+            if wanted {
                 READ[id].store(frame(), Ordering::Relaxed);
             }
         }
@@ -895,6 +940,17 @@ pub fn install(base: usize, size: usize, notes: &mut alloc::vec::Vec<String>) ->
         }
     }
     done
+}
+
+/// Source in row form (`source << 8 | 1`) from an action's first live binding entry (Darner `69bfe63`).
+///
+/// # Safety
+/// `action` is a live action object, as from [`action_state`] (`state - 0xD0`).
+pub unsafe fn binding_source(action: usize) -> Option<u32> {
+    let m = ((action + 0x10) as *const usize).read_unaligned();
+    let list = if m > 0x10000 { ((m + 0x10) as *const usize).read_unaligned() } else { 0 };
+    let entry = if list > 0x10000 { ((list + 8) as *const usize).read_unaligned() } else { 0 };
+    (entry > 0x10000).then(|| ((entry as *const u32).read_unaligned() << 8) | 1)
 }
 
 /// The action object's state (`action+0xD0`) for action `id` in the player's pad, if the

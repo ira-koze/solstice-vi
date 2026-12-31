@@ -14,30 +14,35 @@
 pub type Rect = [i32; 4];
 
 /// Activation may deliver WM_ACTIVATE and WM_SETFOCUS for the same return. Snapshot held
-/// buttons only once: a new click after that return must still work.
+/// buttons and guarded keys only once: a new click or press after that return must still work.
 #[derive(Default)]
 struct Refocus {
     away: bool,
     blocked: u8,
+    blocked_keys: [u16; 8],
     pull_inside: bool,
 }
 
 impl Refocus {
     const fn new() -> Self {
-        Self { away: false, blocked: 0, pull_inside: false }
+        Self { away: false, blocked: 0, blocked_keys: [0; 8], pull_inside: false }
     }
 
     fn leave(&mut self) {
         self.away = true;
         self.pull_inside = false;
         self.blocked = 0;
+        self.blocked_keys = [0; 8];
     }
 
-    fn enter(&mut self, held: u8, confine: bool) {
+    fn enter(&mut self, held_buttons: u8, held_keys: [u16; 8], confine: bool) {
         if self.away {
             self.away = false;
             self.pull_inside = confine;
-            self.blocked = if confine { held } else { 0 };
+            // Always swallow buttons/keys already held on return (even with confine_cursor = false)
+            // so click-to-focus or Alt+Tab return never fires a shot or latches the pressure meter.
+            self.blocked = held_buttons;
+            self.blocked_keys = held_keys;
         }
     }
 
@@ -47,6 +52,32 @@ impl Refocus {
             self.blocked &= !bit;
         }
         down && !self.away && self.blocked & bit == 0
+    }
+
+    fn key(&mut self, vk: u16, down: bool) -> bool {
+        if vk == 0 {
+            return false;
+        }
+        if !down {
+            for slot in &mut self.blocked_keys {
+                if *slot == vk {
+                    *slot = 0;
+                }
+            }
+        }
+        down && !self.away && !self.blocked_keys.contains(&vk)
+    }
+}
+
+/// Always swallow the client-area mouse-activation click (`MA_ACTIVATEANDEAT`) regardless of
+/// `confine_cursor`, while leaving title bar / border clicks and host refusals untouched.
+pub fn eat_client_activation(msg: u32, lparam: isize, result: isize) -> isize {
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const HTCLIENT: isize = 1;
+    if msg == WM_MOUSEACTIVATE && lparam & 0xFFFF == HTCLIENT && result == 1 {
+        2 // MA_ACTIVATEANDEAT
+    } else {
+        result
     }
 }
 
@@ -178,7 +209,7 @@ pub use window::*;
 #[cfg(not(test))]
 mod window {
     use super::*;
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
     use host::os::{self, Hwnd};
 
     /// The step wants the cursor out (a menu, `[mouse] menu_cursor`).
@@ -199,6 +230,13 @@ mod window {
     static PLAY_HIDDEN: AtomicBool = AtomicBool::new(false);
     /// Periodic watchdog timestamp (ms) for catching external cursor unhide/unpin in play.
     static LAST_WATCH_MS: AtomicU64 = AtomicU64::new(0);
+    /// Tracks `host::darner::held_out()` transitions so closing F1 immediately wakes the window thread.
+    static LAST_HELD_OUT: AtomicBool = AtomicBool::new(false);
+    /// Extra dynamic key guarded across refocus/F1 return (default `LAlt` = trigger pressure key).
+    static GUARD_KEY: AtomicU16 = AtomicU16::new(0xA4);
+    /// Latched on `WM_SYSKEYDOWN` for `Alt+Tab` / `Alt+Enter` / `Alt+F4` so the trigger pressure
+    /// meter aborts and rolls back throttle even if the key event completes between game frames.
+    static ALT_CHORD: AtomicBool = AtomicBool::new(false);
     /// The window is being moved or sized, or its menu is open.
     static MODAL: AtomicBool = AtomicBool::new(false);
     /// The mouse pressed the window's frame: free until it is back over the game's picture.
@@ -206,17 +244,46 @@ mod window {
     static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
     static FOCUS: host::lock::Lock<Refocus> = host::lock::Lock::new(Refocus::new());
 
+    /// Sets the extra key (e.g. configured `pressure_key`) guarded against phantom latch on refocus.
+    pub fn set_guard_key(vk: u16) {
+        GUARD_KEY.store(vk, Relaxed);
+    }
+
+    /// Consumes whether an `Alt+Tab` / `Alt+Enter` / `Alt+F4` system chord arrived since last tick.
+    pub fn take_alt_chord() -> bool {
+        ALT_CHORD.swap(false, Relaxed)
+    }
+
+    fn guarded_keys() -> [u16; 8] {
+        // LAlt, RAlt, Tab, Esc, Space, Enter, F1, plus dynamic pressure_key.
+        [0xA4, 0xA5, 0x09, 0x1B, 0x20, 0x0D, 0x70, GUARD_KEY.load(Relaxed)]
+    }
+
+    fn held_guarded_keys() -> [u16; 8] {
+        let mut out = [0u16; 8];
+        let mut n = 0;
+        for vk in guarded_keys() {
+            if vk != 0 && !out[..n].contains(&vk) && os::async_key_down(i32::from(vk)) {
+                out[n] = vk;
+                n += 1;
+            }
+        }
+        out
+    }
+
     /// Updates `PLAY` and `WANT_OUT` from the game thread and wakes the window thread immediately
     /// on transitions (or if Windows/an overlay made the cursor visible again mid-play).
     pub fn sync_state(hwnd: Option<Hwnd>, play: bool, want_out: bool, now_ms: u64) {
         let prev_play = PLAY.swap(play, Relaxed);
         let prev_want = WANT_OUT.swap(want_out, Relaxed);
+        let held_out = host::darner::held_out();
+        let prev_held = LAST_HELD_OUT.swap(held_out, Relaxed);
         if host::native::on() {
             return;
         }
         let Some(h) = hwnd else { return };
-        let mut wake = prev_play != play || prev_want != want_out;
-        if !wake && play && !want_out && !FRAME.load(Relaxed) && !MODAL.load(Relaxed) {
+        let mut wake = prev_play != play || prev_want != want_out || prev_held != held_out;
+        if !wake && play && !want_out && !held_out && !FRAME.load(Relaxed) && !MODAL.load(Relaxed) {
             let last = LAST_WATCH_MS.load(Relaxed);
             if now_ms.saturating_sub(last) >= 250 {
                 LAST_WATCH_MS.store(now_ms, Relaxed);
@@ -237,6 +304,7 @@ mod window {
     const WM_MOUSEACTIVATE: u32 = 0x0021;
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const WM_INPUT: u32 = 0x00FF;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_ENTERMENULOOP: u32 = 0x0211;
     const WM_EXITMENULOOP: u32 = 0x0212;
     const WM_ENTERSIZEMOVE: u32 = 0x0231;
@@ -250,16 +318,36 @@ mod window {
     /// [`key_down`], or `pressed`: a press since the last step that was let go again before it.
     pub fn key_down_or(vk: u16, pressed: bool) -> bool {
         let down = os::async_key_down(i32::from(vk)) || pressed;
-        if crate::config::is_mouse_button(vk) { FOCUS.lock().button(vk, down) } else { down }
+        if crate::config::is_mouse_button(vk) {
+            FOCUS.lock().button(vk, down)
+        } else {
+            FOCUS.lock().key(vk, down)
+        }
+    }
+
+    /// Whether keyboard key `vk` (already sampled as `down`) is allowed past refocus suppression.
+    pub fn key_allowed(vk: u16, down: bool) -> bool {
+        FOCUS.lock().key(vk, down)
+    }
+
+    /// Polls physical release of guarded keys once per step so a key whose `WM_KEYUP` was consumed
+    /// by the Windows task switcher (e.g. `LAlt` during Alt+Tab) unblocks immediately on release.
+    pub fn poll_guarded_releases() {
+        let keys = guarded_keys();
+        let mut focus = FOCUS.lock();
+        if focus.away || focus.blocked_keys == [0; 8] {
+            return;
+        }
+        for vk in keys {
+            if vk != 0 && focus.blocked_keys.contains(&vk) && !os::async_key_down(i32::from(vk)) {
+                focus.key(vk, false);
+            }
+        }
     }
 
     /// Keep a host's decision not to activate, and leave the title bar and borders to Windows.
     pub fn activation_result(msg: u32, lparam: isize, result: isize) -> isize {
-        if CONFINE.load(Relaxed) && msg == WM_MOUSEACTIVATE && lparam & 0xFFFF == HTCLIENT && result == 1 {
-            2 // MA_ACTIVATEANDEAT
-        } else {
-            result
-        }
+        eat_client_activation(msg, lparam, result)
     }
 
     /// Before the host's and the game's own handling of a message.
@@ -275,16 +363,43 @@ mod window {
                     // Keyboard activation (Alt+Tab), even if the last click was on a border.
                     FRAME.store(false, Relaxed);
                 }
-                let mut held = 0;
-                for vk in [1, 2, 4, 5, 6] {
-                    if os::async_key_down(vk) { held |= 1 << vk; }
-                }
-                FOCUS.lock().enter(held, CONFINE.load(Relaxed));
+                let held = held_buttons();
+                let keys = held_guarded_keys();
+                FOCUS.lock().enter(held, keys, CONFINE.load(Relaxed));
                 check(hwnd);
             }
             // The window was clicked to the front by its title bar or an edge: pulling the cursor
             // off it would make it impossible to move or close the window.
             WM_MOUSEACTIVATE => FRAME.store(lparam & 0xFFFF != HTCLIENT, Relaxed),
+            // Catch Alt+Tab / Alt+Enter / Alt+F4 chords so the trigger pressure meter rolls back.
+            WM_SYSKEYDOWN => {
+                let vk = (wparam & 0xFFFF) as u16;
+                if super::is_alt_chord_key(vk) {
+                    ALT_CHORD.store(true, Relaxed);
+                }
+            }
+            // Catch a release and a fresh press between two game frames.
+            0x0101 | 0x0105 => {
+                // WM_KEYUP / WM_SYSKEYUP
+                let vk = (wparam & 0xFFFF) as u16;
+                let mut focus = FOCUS.lock();
+                focus.key(vk, false);
+                match vk {
+                    0x12 => {
+                        focus.key(0xA4, false);
+                        focus.key(0xA5, false);
+                    }
+                    0x11 => {
+                        focus.key(0xA2, false);
+                        focus.key(0xA3, false);
+                    }
+                    0x10 => {
+                        focus.key(0xA0, false);
+                        focus.key(0xA1, false);
+                    }
+                    _ => {}
+                }
+            }
             // Catch a release and a fresh press between two game frames.
             0x0202 | 0x0205 | 0x0208 | 0x020C => {
                 let vk = match msg {
@@ -373,7 +488,10 @@ mod window {
         if PANEL.load(Relaxed) && os::in_front(hwnd) {
             PANEL.store(false, Relaxed);
             let held = held_buttons();
-            FOCUS.lock().enter(held, CONFINE.load(Relaxed));
+            let keys = held_guarded_keys();
+            FOCUS.lock().enter(held, keys, CONFINE.load(Relaxed));
+            crate::camera::clear_pending();
+            let _ = os::take_presses();
         }
         if FOCUS.lock().away || !os::in_front(hwnd) || MODAL.load(Relaxed) {
             return;
@@ -382,9 +500,12 @@ mod window {
         let want = WANT_OUT.load(Relaxed);
         let hide_play = play && !want;
         if !want && OUT.swap(false, Relaxed) {
-            // The menu closed: hidden again, and pinned to the centre if the host had it there.
-            let pin = STATE.lock().take_pin();
-            os::cursor_back(hwnd, pin);
+            // The menu closed: re-hide and re-pin only when returning to active gameplay (never while
+            // switching from Pause Menu into the World Map).
+            if play {
+                let pin = STATE.lock().take_pin();
+                os::cursor_back(hwnd, pin);
+            }
         }
         let Some(client) = os::client_on_screen(hwnd) else { return };
         if FRAME.load(Relaxed) {
@@ -446,6 +567,12 @@ mod window {
     }
 }
 
+/// Virtual keys that, paired with Alt (`WM_SYSKEYDOWN`), represent a Windows system chord
+/// (`Alt+Tab`, `Alt+Enter`, `Alt+F4`) rather than an intentional trigger pressure adjustment.
+pub fn is_alt_chord_key(vk: u16) -> bool {
+    matches!(vk, 0x09 | 0x0D | 0x73)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,17 +582,45 @@ mod tests {
         let mut focus = Refocus::new();
         focus.leave();
         assert!(!focus.button(1, true));
-        focus.enter((1 << 1) | (1 << 2), true);
+        focus.enter((1 << 1) | (1 << 2), [0; 8], true);
         assert!(focus.pull_inside);
         assert!(!focus.button(2, true));
         assert!(!focus.button(1, false));
-        focus.enter(1 << 1, true); // duplicate activation
+        focus.enter(1 << 1, [0; 8], true); // duplicate activation
         assert!(focus.button(1, true));
         assert!(!focus.button(2, true));
+        // Even with confine_cursor = false, held activation click stays blocked until released.
         focus.leave();
-        focus.enter(1 << 1, false);
+        focus.enter(1 << 1, [0; 8], false);
         assert!(!focus.pull_inside);
+        assert!(!focus.button(1, true));
+        assert!(!focus.button(1, false));
         assert!(focus.button(1, true));
+    }
+
+    #[test]
+    fn return_with_alt_held_blocks_pressure_key_until_released() {
+        let mut focus = Refocus::new();
+        focus.leave();
+        assert!(!focus.key(0xA4, true));
+        // Returning from Alt+Tab with LAlt (0xA4) physically held: suppressed until release.
+        focus.enter(0, [0xA4, 0, 0, 0, 0, 0, 0, 0], true);
+        assert!(!focus.key(0xA4, true), "held LAlt from Alt+Tab must not trigger pressure meter");
+        assert!(focus.key(0x57, true), "unrelated keys like W still work immediately");
+        // Releasing LAlt clears the guard; a fresh press afterwards works normally.
+        assert!(!focus.key(0xA4, false));
+        assert!(focus.key(0xA4, true));
+    }
+
+    #[test]
+    fn client_activation_click_is_always_eaten_while_borders_and_refusals_pass() {
+        const WM_MOUSEACTIVATE: u32 = 0x0021;
+        const HTCLIENT: isize = 1;
+        const HTCAPTION: isize = 2;
+        assert_eq!(eat_client_activation(WM_MOUSEACTIVATE, HTCLIENT, 1), 2);
+        assert_eq!(eat_client_activation(WM_MOUSEACTIVATE, HTCAPTION, 1), 1);
+        assert_eq!(eat_client_activation(WM_MOUSEACTIVATE, HTCLIENT, 3), 3);
+        assert_eq!(eat_client_activation(0x0006, HTCLIENT, 1), 1);
     }
 
     /// Two monitors, the second to the left of the main one.
@@ -583,5 +738,30 @@ mod tests {
         let mut c = Confine::new();
         assert_eq!(c.step_play(0, Some(PIN), LEFT, true), Act::Keep);
         assert!(!c.let_go(Some(PIN)));
+    }
+
+    #[test]
+    fn pause_to_map_handoff_keeps_cursor_unpinned_until_gameplay_resumes() {
+        let mut c = Confine::new();
+        let pin = center_pin(MAIN);
+        // Active play pins to center.
+        assert_eq!(c.step_play(0, Some(DESKTOP), MAIN, true), Act::Clip(pin));
+        c.set(0, pin, Some(pin));
+        // Pause menu opens (free = true): expands clip to full client rect.
+        assert_eq!(c.step(1, Some(pin), MAIN, true, true), Act::Clip(MAIN));
+        c.set(1, MAIN, Some(MAIN));
+        // Transition Pause -> World Map (still free = true): stays clipped cleanly to full client rect.
+        assert_eq!(c.step(2, Some(MAIN), MAIN, true, true), Act::Keep);
+        // Back to gameplay: re-pins to center immediately.
+        assert_eq!(c.step_play(3, Some(MAIN), MAIN, true), Act::Clip(pin));
+    }
+
+    #[test]
+    fn alt_chord_keys_match_windows_system_shortcuts_only() {
+        assert!(is_alt_chord_key(0x09)); // Tab
+        assert!(is_alt_chord_key(0x0D)); // Enter
+        assert!(is_alt_chord_key(0x73)); // F4
+        assert!(!is_alt_chord_key(0x57)); // W
+        assert!(!is_alt_chord_key(0xA4)); // LAlt itself
     }
 }

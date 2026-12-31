@@ -1488,6 +1488,8 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/darner` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// Unpaused-millisecond buffer request deadline hooks (`darner-pc` `engine/buffer_deadline.rs`).
+    pub buffer_request: Option<BufferRequest>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2510,7 +2512,22 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    buffer_request: Some(BufferRequest {
+        // push r15; push r14; push rsi.
+        request: Function { rva: 0x142_0E90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        // push rsi; sub rsp, 20h.
+        expired: Function { rva: 0x259_67D0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
 }];
+
+/// Save/streaming buffer request and expiration functions whose deadline is
+/// converted from 30-FPS frame counts into unpaused milliseconds so high frame
+/// rates never trigger spurious `"Couldn't save"` timeouts (`larp-more-better` `L561`).
+#[derive(Debug, Clone, Copy)]
+pub struct BufferRequest {
+    pub request: Function,
+    pub expired: Function,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`darner_hle::firstperson`). Seen working in this build on foot and in a
@@ -2864,5 +2881,15 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn buffer_request_hooks_match_retail_entries() {
+        let b = retail().buffer_request.expect("1.0.2.1 buffer_request entry");
+        assert_eq!(b.request.rva, 0x142_0E90);
+        assert_eq!(b.request.entry, &[0x41, 0x57, 0x41, 0x56, 0x56]);
+        assert_eq!(b.expired.rva, 0x259_67D0);
+        assert_eq!(b.expired.entry, &[0x56, 0x48, 0x83, 0xEC, 0x20]);
+        assert!(b.request.rip_relative.is_empty() && b.expired.rip_relative.is_empty());
     }
 }

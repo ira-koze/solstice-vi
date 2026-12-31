@@ -100,9 +100,11 @@ pub(crate) const CLASSES: &[WeaponClass] = &[
     WeaponClass {
         key: "launchers",
         weapons: &[
-            ("Deever Tech GLR40", 0x7115d13a),
-            ("Hauners H-AT", 0x1fef3cbd),
-            ("Hillinger Boomer", 0x9a605b86),
+            ("Arras Bullhead (Speargun)", 0x9c7767fe),
+            ("Arras Flasher (Flare Gun)", 0xcecd88ab),
+            ("Deever Tech GLR40 (Grenade Launcher)", 0x7115d13a),
+            ("Hauners H-AT (Rocket Launcher)", 0x1fef3cbd),
+            ("Hillinger Boomer (Compact GL)", 0x9a605b86),
         ],
     },
     WeaponClass {
@@ -169,6 +171,39 @@ pub(crate) const CLASSES: &[WeaponClass] = &[
     },
 ];
 
+/// Quick-access GTA V-style Heavy, Explosive & Special arsenal (all retail `1.0.2.1` verified).
+pub(crate) const QUICK_HEAVY: &[(&str, u32)] = &[
+    ("Deever Tech GLR40 (40mm Grenade Launcher)", 0x7115d13a),
+    ("Hillinger Boomer (Compact 40mm GL)", 0x9a605b86),
+    ("Hauners H-AT (66mm Rocket Launcher / RPG)", 0x1fef3cbd),
+    ("AdB M350 (Combat LMG)", 0xd1882243),
+    ("Goodwin LMG 6 (Heavy MG)", 0xf2fb85f4),
+    ("Fairview FF-50 (.50 Heavy Sniper)", 0xf6f083a9),
+    ("Coil Shocker (Stun Gun)", 0xf591e1d5),
+    ("Arras Flasher (Flare Gun)", 0xcecd88ab),
+    ("Arras Bullhead (Speargun)", 0x9c7767fe),
+    ("Sticky Bomb", 0x25eae03c),
+    ("Frag Grenade", 0xc24e18bf),
+    ("Molotov", 0x517ab3f0),
+    ("Flash Grenade", 0x82ace2d4),
+];
+
+/// Curated usable-wheel Combat Arsenal for "Give All Weapons": fills EVERY real body carry slot
+/// on GTA VI `1.0.2.1` (2 Long Guns, 2 Handguns, 1 Melee + all 4 Combat Throwables) directly onto
+/// the player's weapon wheel with max ammo — NEVER dumps 100+ items into the unreachable weapon
+/// locker (which hits the 2-copy per-weapon inventory cap and poisons `WEAPON_ADD`!).
+pub(crate) const FULL_ARSENAL: &[u32] = &[
+    0x1fef3cbd, // Hauners H-AT (66mm Rocket Launcher / RPG) — Long Gun 1
+    0x298d4e30, // Duke 556 (Assault Rifle) — Long Gun 2
+    0x29eb8ae0, // Fairview Kalinga .50 — Handgun 1
+    0x58a6daa2, // Klose K17 MCD — Handgun 2
+    0x4969611c, // Combat Knife — Melee 1
+    0xc24e18bf, // Frag Grenade — Throwable
+    0x25eae03c, // Sticky Bomb — Throwable
+    0x517ab3f0, // Molotov — Throwable
+    0x82ace2d4, // Flash Grenade — Throwable
+];
+
 /// Sets of weapons given together (F1 > Trainer > Weapons > Loadouts), each weapon from
 /// [`CLASSES`].
 pub(crate) struct Loadout {
@@ -224,7 +259,7 @@ pub(crate) const LOADOUTS: &[Loadout] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{CLASSES, LOADOUTS};
+    use super::{CLASSES, FULL_ARSENAL, LOADOUTS, QUICK_HEAVY};
 
     #[test]
     fn every_loadout_weapon_is_one_of_the_list_and_every_set_has_its_name() {
@@ -235,6 +270,18 @@ mod tests {
             }
             let key = format!("trainer.loadouts.{}", l.key);
             assert!(darner_core::i18n::lookup(&key).is_some(), "{key} has no text");
+        }
+    }
+
+    #[test]
+    fn full_arsenal_and_quick_heavy_are_distinct_catalog_weapons() {
+        assert_eq!(FULL_ARSENAL.len(), 9);
+        for (i, &id) in FULL_ARSENAL.iter().enumerate() {
+            assert!(CLASSES.iter().any(|c| c.weapons.iter().any(|w| w.1 == id)), "FULL_ARSENAL {id:#x} missing from CLASSES");
+            assert!(!FULL_ARSENAL[i + 1..].contains(&id), "duplicate {id:#x} in FULL_ARSENAL");
+        }
+        for &(name, id) in QUICK_HEAVY {
+            assert!(CLASSES.iter().any(|c| c.weapons.iter().any(|w| w.1 == id)), "QUICK_HEAVY {name} ({id:#x}) missing from CLASSES");
         }
     }
 }

@@ -17,11 +17,195 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use darner_game::hooks::Hooks;
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
-use windows::core::Interface;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use windows::core::{GUID, HRESULT, Interface, s};
 
 use super::driver_profile::{Driver, NVIDIA};
 use super::streamline;
+
+const AMD: u32 = 0x1002;
+/// `IID_IAmdExtAntiLagApi` (`44085fbe-e839-40c5-bf38-0ebc5ab4d0a6`, official MIT Anti-Lag 2.0 DX12 SDK).
+const IID_AMD_EXT_ANTILAG_API: GUID = GUID::from_u128(0x4408_5fbe_e839_40c5_bf38_0ebc_5ab4_d0a6);
+const AL2_VTABLE_RELEASE: usize = 2;
+const AL2_VTABLE_UPDATE: usize = 3;
+const AL2_MODE_ON: u32 = 1;
+const AL2_MODE_OFF: u32 = 2;
+const AL2_FLAG_SIGNAL_FG_FRAME_TYPE: u32 = 1 << 2;
+const AL2_FLAG_IS_INTERPOLATED_FRAME: u32 = 1 << 3;
+const AL2_FLAG_SIGNAL_END_OF_FRAME_IDX: u32 = 1 << 5;
+const S_OK: HRESULT = HRESULT(0);
+
+/// `AMD::AntiLag2DX12::APIData_v1` (official MIT `ffx_antilag2_dx12.h`).
+#[repr(C)]
+struct AntiLag2DataV1 {
+    ui_size: u32,
+    ui_version: u32,
+    e_mode: u32,
+    s_control_str: *const i8,
+    ui_control_str_length: u32,
+    max_fps: u32,
+}
+
+/// `AMD::AntiLag2DX12::APIData_v2` (official MIT `ffx_antilag2_dx12.h`).
+#[repr(C)]
+struct AntiLag2DataV2 {
+    ui_size: u32,
+    ui_version: u32,
+    flags: u32,
+    ii_frame_idx: u64,
+    uii_reserved: [u64; 19],
+}
+
+const _: () = {
+    assert!(size_of::<AntiLag2DataV1>() == 32);
+    assert!(size_of::<AntiLag2DataV2>() == 176);
+    assert!(std::mem::offset_of!(AntiLag2DataV2, ii_frame_idx) == 16);
+};
+
+/// Zero-DLL AMD Anti-Lag 2.0 DX12 driver interface (`amdxc64.dll` -> `AmdExtD3DCreateInterface`).
+struct AmdApi {
+    raw: usize,
+    /// Last `(enabled, max_fps)` pushed via `APIData_v1` so we never resend state unchanged every frame.
+    pushed: Mutex<(bool, u32)>,
+}
+
+impl AmdApi {
+    /// Parses `DARNER_AMD_ANTILAG2` (default ON; `"0"`, `"off"`, `"false"`, `"no"` disable).
+    fn parse_enabled(raw: Option<&str>) -> bool {
+        !matches!(raw.map(str::trim), Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
+    }
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = Self::parse_enabled(std::env::var("DARNER_AMD_ANTILAG2").ok().as_deref());
+            if !on {
+                tracing::info!("Anti-Lag 2: disabled by DARNER_AMD_ANTILAG2=0");
+            }
+            on
+        })
+    }
+
+    /// # Safety
+    /// `raw` is a live `IAmdExtAntiLagApi*` COM interface pointer.
+    unsafe fn call_update(raw: *mut c_void, data: *mut c_void) -> HRESULT {
+        // SAFETY: COM object starts with vtable pointer; slot 3 is `UpdateAntiLagState(void*)`.
+        unsafe {
+            let vtbl = *raw.cast::<*const *const c_void>();
+            let update: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(*vtbl.add(AL2_VTABLE_UPDATE));
+            update(raw, data)
+        }
+    }
+
+    /// # Safety
+    /// `raw` is a live `IAmdExtAntiLagApi*` COM interface pointer owned by caller.
+    unsafe fn call_release(raw: *mut c_void) -> u32 {
+        // SAFETY: COM object starts with vtable pointer; slot 2 is `IUnknown::Release()`.
+        unsafe {
+            let vtbl = *raw.cast::<*const *const c_void>();
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(AL2_VTABLE_RELEASE));
+            release(raw)
+        }
+    }
+
+    fn load_for(device: &ID3D12Device) -> Result<AmdApi, String> {
+        if !Self::enabled() {
+            return Err("disabled by DARNER_AMD_ANTILAG2=0".into());
+        }
+        type CreateInterface = unsafe extern "C" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+        // SAFETY: queries already-loaded `amdxc64.dll` in-process without loading any external DLL.
+        unsafe {
+            let module = GetModuleHandleA(s!("amdxc64.dll")).map_err(|_| "amdxc64.dll is not loaded".to_owned())?;
+            let proc = GetProcAddress(module, s!("AmdExtD3DCreateInterface")).ok_or_else(|| "amdxc64.dll lacks AmdExtD3DCreateInterface".to_owned())?;
+            let create: CreateInterface = std::mem::transmute(proc);
+            let mut iface: *mut c_void = std::ptr::null_mut();
+            let hr = create(device.as_raw(), &IID_AMD_EXT_ANTILAG_API, &mut iface);
+            if hr != S_OK || iface.is_null() {
+                return Err(format!("AmdExtD3DCreateInterface(IAmdExtAntiLagApi) returned {:#x}", hr.0 as u32));
+            }
+            let mut init = AntiLag2DataV1 {
+                ui_size: size_of::<AntiLag2DataV1>() as u32,
+                ui_version: 1,
+                e_mode: AL2_MODE_OFF,
+                s_control_str: std::ptr::null(),
+                ui_control_str_length: 0,
+                max_fps: 0,
+            };
+            let hr = Self::call_update(iface, (&raw mut init).cast());
+            if hr != S_OK {
+                Self::call_release(iface);
+                return Err(format!("Anti-Lag 2 initial UpdateAntiLagState returned {:#x}", hr.0 as u32));
+            }
+            Ok(AmdApi { raw: iface as usize, pushed: Mutex::new((false, 0)) })
+        }
+    }
+
+    fn set_mode(&self, enabled: bool, max_fps: u32) -> HRESULT {
+        let mut pushed = self.pushed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *pushed == (enabled, max_fps) {
+            return S_OK;
+        }
+        let mut v1 = AntiLag2DataV1 {
+            ui_size: size_of::<AntiLag2DataV1>() as u32,
+            ui_version: 1,
+            e_mode: if enabled { AL2_MODE_ON } else { AL2_MODE_OFF },
+            s_control_str: std::ptr::null(),
+            ui_control_str_length: 0,
+            max_fps,
+        };
+        // SAFETY: `self.raw` is a live `IAmdExtAntiLagApi*`; `v1` lives for the call.
+        let hr = unsafe { Self::call_update(self.raw as *mut c_void, (&raw mut v1).cast()) };
+        if hr == S_OK {
+            *pushed = (enabled, max_fps);
+        }
+        hr
+    }
+
+    /// Calls `Update(enabled, max_fps)`: pushes `APIData_v1` only on changes, then calls `UpdateAntiLagState(null)`.
+    /// Returns the raw `HRESULT` so callers can distinguish `S_OK` (driver actively slept) from `S_FALSE` (driver idle).
+    fn update(&self, enabled: bool, max_fps: u32) -> HRESULT {
+        let _ = self.set_mode(enabled, max_fps);
+        // SAFETY: `self.raw` is a live `IAmdExtAntiLagApi*`; `null` inserts the driver's latency sleep if active.
+        unsafe { Self::call_update(self.raw as *mut c_void, std::ptr::null_mut()) }
+    }
+
+    fn mark_end_of_frame(&self) -> HRESULT {
+        let mut v2 = AntiLag2DataV2 {
+            ui_size: size_of::<AntiLag2DataV2>() as u32,
+            ui_version: 2,
+            flags: AL2_FLAG_SIGNAL_END_OF_FRAME_IDX,
+            ii_frame_idx: 0,
+            uii_reserved: [0; 19],
+        };
+        // SAFETY: `self.raw` is a live `IAmdExtAntiLagApi*`; `v2` lives for the call.
+        unsafe { Self::call_update(self.raw as *mut c_void, (&raw mut v2).cast()) }
+    }
+
+    fn set_fg_frame_type(&self, interpolated: bool) -> HRESULT {
+        let flags = AL2_FLAG_SIGNAL_FG_FRAME_TYPE | if interpolated { AL2_FLAG_IS_INTERPOLATED_FRAME } else { 0 };
+        let mut v2 = AntiLag2DataV2 {
+            ui_size: size_of::<AntiLag2DataV2>() as u32,
+            ui_version: 2,
+            flags,
+            ii_frame_idx: 0,
+            uii_reserved: [0; 19],
+        };
+        // SAFETY: `self.raw` is a live `IAmdExtAntiLagApi*`; `v2` lives for the call.
+        unsafe { Self::call_update(self.raw as *mut c_void, (&raw mut v2).cast()) }
+    }
+}
+
+impl Drop for AmdApi {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            // SAFETY: interface acquired once in `load_for`, released once here.
+            unsafe { Self::call_release(self.raw as *mut c_void) };
+            self.raw = 0;
+        }
+    }
+}
 
 const SET_SLEEP_MODE: u32 = 0xac1c_a9e0;
 const SLEEP: u32 = 0x852c_d1d2;
@@ -81,17 +265,29 @@ const BOOST: u8 = 2;
 /// The driver has not been told anything yet.
 const NOTHING: u8 = u8::MAX;
 
+/// Loaded vendor low-latency backend.
+enum Loaded {
+    Nvidia(Api),
+    Amd(AmdApi),
+}
+
 /// Looked for when the mode is first to be on.
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
-/// Who holds the threads and is told of the frames: the driver itself, or Streamline in front of it.
+static API: OnceLock<Result<Loaded, String>> = OnceLock::new();
+/// Who holds the threads and is told of the frames: NVIDIA driver, Streamline, or AMD Anti-Lag 2.
 #[derive(Clone, Copy)]
 enum Way {
     Driver(&'static Api),
     Streamline,
+    AmdAntiLag2(&'static AmdApi),
 }
 
 /// The mode was given by way of Streamline.
 static BY_STREAMLINE: AtomicBool = AtomicBool::new(false);
+/// True when the active backend is AMD Anti-Lag 2.0 DX12 (`amdxc64.dll`).
+static BY_AMD_AL2: AtomicBool = AtomicBool::new(false);
+/// True ONLY when AMD Anti-Lag 2's `UpdateAntiLagState(null)` actually returned `S_OK` (driver actively sleeping).
+/// When `S_FALSE` is returned (no Adrenalin AL2 profile), Sim-Origin DXGI waitable pacing owns latency!
+static AL2_SLEEPING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicU8 = AtomicU8::new(ON);
 static GIVEN: AtomicU8 = AtomicU8::new(NOTHING);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -105,6 +301,17 @@ pub(crate) fn set(value: Option<f64>) {
 /// The mode the driver is in, by the same numbers.
 pub(super) fn now() -> u8 {
     if ACTIVE.load(Relaxed) { GIVEN.load(Relaxed) } else { OFF }
+}
+
+/// Whether a GPU driver (NVIDIA Reflex or actively-sleeping AMD Anti-Lag 2) is currently pacing frames.
+///
+/// Crucially returns `false` on AMD when `UpdateAntiLagState(null)` returns `S_FALSE` so DXGI waitable
+/// latency pacing is NEVER dropped unless the AMD driver is genuinely sleeping!
+pub(super) fn driver_pacing_active() -> bool {
+    if !ACTIVE.load(Relaxed) {
+        return false;
+    }
+    if BY_AMD_AL2.load(Relaxed) { AL2_SLEEPING.load(Acquire) } else { true }
 }
 
 fn mode(value: Option<f64>) -> u8 {
@@ -134,7 +341,13 @@ fn api() -> Option<Way> {
     if !ACTIVE.load(Relaxed) {
         return None;
     }
-    if BY_STREAMLINE.load(Relaxed) { Some(Way::Streamline) } else { Some(Way::Driver(API.get()?.as_ref().ok()?)) }
+    if BY_STREAMLINE.load(Relaxed) {
+        return Some(Way::Streamline);
+    }
+    match API.get()?.as_ref().ok()? {
+        Loaded::Nvidia(api) => Some(Way::Driver(api)),
+        Loaded::Amd(amd) => Some(Way::AmdAntiLag2(amd)),
+    }
 }
 
 #[cold]
@@ -151,6 +364,7 @@ fn give(wanted: u8) {
         false if on => Some(API.get_or_init(load)),
         false => API.get(),
     };
+    let mut is_amd_al2 = false;
     let active = match api {
         None if through => {
             let answer = streamline::reflex_set(wanted.into());
@@ -161,11 +375,11 @@ fn give(wanted: u8) {
         None => false,
         Some(Err(why)) => {
             if on {
-                tracing::info!("Reflex: not there: {why}");
+                tracing::info!("Reflex / Anti-Lag 2: not there: {why}");
             }
             false
         }
-        Some(Ok(api)) => {
+        Some(Ok(Loaded::Nvidia(api))) => {
             let boost = wanted == BOOST;
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
@@ -185,19 +399,35 @@ fn give(wanted: u8) {
             }
             on && answer == 0
         }
+        Some(Ok(Loaded::Amd(amd))) => {
+            is_amd_al2 = true;
+            let max_fps = amd_target_fps(super::frames::most(), super::generate::wanted().is_ok_and(|n| n > 0));
+            let hr = amd.set_mode(on, max_fps);
+            if hr != S_OK {
+                tracing::warn!("Anti-Lag 2: driver refused mode change ({:#x})", hr.0 as u32);
+            } else {
+                tracing::info!("Anti-Lag 2: DX12 SDK {} (zero-DLL amdxc64.dll; DARNER_AMD_ANTILAG2=0 disables)", if on { "ready" } else { "off" });
+            }
+            if !on {
+                AL2_SLEEPING.store(false, Release);
+            }
+            on && hr == S_OK
+        }
     };
     if !active {
         // (Numbers of before are not to come up when it is on again.)
         BUILT.store(0, Relaxed);
         FRAME.store(0, Relaxed);
+        AL2_SLEEPING.store(false, Release);
         *submitting() = Submitting::new();
     }
     BY_STREAMLINE.store(through, Relaxed);
+    BY_AMD_AL2.store(active && is_amd_al2, Relaxed);
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Release);
 }
 
-fn load() -> Result<Api, String> {
+fn load() -> Result<Loaded, String> {
     let device = &super::card::get().ok_or("there is no device")?.device;
     // SAFETY: plain queries about the card the device is of.
     let vendor = unsafe {
@@ -205,18 +435,21 @@ fn load() -> Result<Api, String> {
         let card: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).map_err(|e| format!("which card it is: {e}"))?;
         card.GetDesc1().map_err(|e| format!("which card it is: {e}"))?.VendorId
     };
+    if vendor == AMD {
+        return AmdApi::load_for(device).map(Loaded::Amd);
+    }
     if vendor != NVIDIA {
-        return Err("the card is not NVIDIA's".into());
+        return Err("the card is neither NVIDIA's nor AMD's".into());
     }
     let driver = Driver::load().map_err(|why| why.0)?;
     // SAFETY: the driver's functions of these numbers, with their signatures from `nvapi.h`.
     unsafe {
-        Ok(Api {
+        Ok(Loaded::Nvidia(Api {
             device: device.as_raw() as usize,
             set_sleep_mode: driver.get(SET_SLEEP_MODE).map_err(|why| why.0)?,
             sleep: driver.get(SLEEP).map_err(|why| why.0)?,
             marker: driver.get(SET_LATENCY_MARKER).map_err(|why| why.0)?,
-        })
+        }))
     }
 }
 
@@ -293,29 +526,74 @@ fn mark(way: Way, frame: u64, kind: Kind) {
             // SAFETY: the renderer's device, and a structure of the version it names.
             unsafe { (api.marker)(api.device as *mut c_void, &mut marker) }
         }
+        Way::AmdAntiLag2(_) => return,
     };
     COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
 }
 
-fn tick_begins() {
-    let Some(api) = api() else { return };
-    let began = Instant::now();
-    let (answer, frame) = match api {
-        // (Its sleep is told which frame it is for.)
-        Way::Streamline => {
-            let frame = number();
-            (streamline::reflex_sleep(frame), frame)
-        }
-        // SAFETY: the renderer's device.
-        Way::Driver(api) => (unsafe { (api.sleep)(api.device as *mut c_void) }, number()),
-    };
+fn record_sleep(began: Instant, refused: bool) {
     let slept = began.elapsed().as_micros() as u64;
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(slept, Relaxed);
     COUNTS[2].fetch_max(slept, Relaxed);
-    COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
-    TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
+    COUNTS[5].fetch_add(u64::from(refused), Relaxed);
+}
+
+/// Computes `maxFPS` for AMD Anti-Lag 2 (`SetAntiLagMode` / `UpdateAntiLagState`):
+/// forwards the player's FPS cap when Frame Generation is off so Anti-Lag 2 paces directly to
+/// the cap in one driver sleep without stacking behind `Pace`, and passes `0` (uncapped) while
+/// FG is active so the driver never caps generated frames at the base-frame rate.
+fn amd_target_fps(cap: Option<u32>, fg_active: bool) -> u32 {
+    if fg_active { 0 } else { cap.unwrap_or(0) }
+}
+
+fn tick_begins() {
+    let Some(api) = api() else {
+        // Neither Reflex nor Anti-Lag 2 is active: run Sim-Origin DXGI waitable latency pacing
+        // right before input polling and game simulation (`DARNER_SIM_LATENCY_WAIT=0` disables).
+        let _ = super::screen::sim_wait_before_tick();
+        return;
+    };
+    let began = Instant::now();
+    match api {
+        // (Its sleep is told which frame it is for.)
+        Way::Streamline => {
+            let frame = number();
+            let answer = streamline::reflex_sleep(frame);
+            record_sleep(began, answer != 0);
+            TICK.store(frame, Relaxed);
+            mark(api, frame, Kind::SimulationStart);
+        }
+        // SAFETY: the renderer's device.
+        Way::Driver(drv) => {
+            let answer = unsafe { (drv.sleep)(drv.device as *mut c_void) };
+            let frame = number();
+            record_sleep(began, answer != 0);
+            TICK.store(frame, Relaxed);
+            mark(api, frame, Kind::SimulationStart);
+        }
+        Way::AmdAntiLag2(amd) => {
+            let max_fps = amd_target_fps(super::frames::most(), super::generate::wanted().is_ok_and(|n| n > 0));
+            let hr = amd.update(true, max_fps);
+            let slept = hr == S_OK;
+            let prev = AL2_SLEEPING.swap(slept, Release);
+            if slept != prev {
+                tracing::info!(
+                    "Anti-Lag 2: driver pacing {}",
+                    if slept { "active (S_OK)" } else { "idle (S_FALSE); using Sim-Origin DXGI waitable pacing" }
+                );
+            }
+            if slept {
+                record_sleep(began, false);
+            } else {
+                if hr.0 < 0 {
+                    COUNTS[5].fetch_add(1, Relaxed);
+                }
+                // Driver returned `S_FALSE` (no active Adrenalin AL2 sleep): use Sim-Origin waitable pacing!
+                let _ = super::screen::sim_wait_before_tick();
+            }
+        }
+    }
 }
 
 fn tick_ends() {
@@ -336,6 +614,9 @@ pub(super) fn frame_built() {
 /// The thread that feeds the card begins a frame.
 pub(super) fn submit_begin() {
     let Some(api) = api() else { return };
+    if matches!(api, Way::AmdAntiLag2(_)) {
+        return;
+    }
     let frame = submitting().begin();
     FRAME.store(frame, Relaxed);
     mark(api, frame, Kind::SubmitStart);
@@ -344,6 +625,13 @@ pub(super) fn submit_begin() {
 /// Right before the window's present: the frame's number for [`present_end`] (0: the mode is off).
 pub(super) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
+    if let Way::AmdAntiLag2(amd) = api {
+        let hr = amd.mark_end_of_frame();
+        if hr.0 < 0 {
+            COUNTS[5].fetch_add(1, Relaxed);
+        }
+        return 0;
+    }
     let (frame, ticked) = submitting().present();
     FRAME.store(frame, Relaxed);
     COUNTS[if ticked { 3 } else { 4 }].fetch_add(1, Relaxed);
@@ -358,16 +646,35 @@ pub(super) fn present_end(frame: u64) {
     }
 }
 
+/// Notifies AMD Anti-Lag 2 on the presentation thread right before `Present()` whether the frame is interpolated (`true`) or real (`false`).
+pub(super) fn set_fg_frame_type(interpolated: bool) {
+    if let Some(Way::AmdAntiLag2(amd)) = api() {
+        let hr = amd.set_fg_frame_type(interpolated);
+        if hr.0 < 0 {
+            COUNTS[5].fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// What was counted since the last line; none while the mode is off.
 pub(super) fn line() -> Option<String> {
     let [sleeps, slept, longest, ticked, own, refused] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
-    ACTIVE.load(Relaxed).then(|| {
-        let each = slept as f64 / 1000.0 / sleeps.max(1) as f64;
-        format!(
-            "Reflex: {sleeps} sleeps before a tick, {each:.1} ms each, the longest {:.1} ms; {ticked} presents with a tick's number, {own} with one of their own; {refused} calls refused",
+    if !ACTIVE.load(Relaxed) {
+        return super::screen::sim_latency_line();
+    }
+    let each = slept as f64 / 1000.0 / sleeps.max(1) as f64;
+    if BY_AMD_AL2.load(Relaxed) {
+        let sim = super::screen::sim_latency_line().map_or(String::new(), |s| format!("; {s}"));
+        return Some(format!(
+            "Anti-Lag 2: {} ({sleeps} driver sleeps, {each:.1} ms avg, {:.1} ms max; {refused} errors){sim}",
+            if AL2_SLEEPING.load(Acquire) { "driver pacing" } else { "standby" },
             longest as f64 / 1000.0
-        )
-    })
+        ));
+    }
+    Some(format!(
+        "Reflex: {sleeps} sleeps before a tick, {each:.1} ms each, the longest {:.1} ms; {ticked} presents with a tick's number, {own} with one of their own; {refused} calls refused",
+        longest as f64 / 1000.0
+    ))
 }
 
 // ---- What the engine calls ----------------------------------------------------------------------------------------------------------------
@@ -469,5 +776,53 @@ mod tests {
         assert_eq!(BUILT.load(Relaxed), 0, "its second turn");
         TICK.store(0, Relaxed);
         assert_eq!(frame(), 0, "the mode is off");
+    }
+
+    #[test]
+    fn amd_antilag2_abi_guid_flags_and_env_opt_out_match_official_sdk() {
+        assert_eq!(IID_AMD_EXT_ANTILAG_API.data1, 0x4408_5fbe);
+        assert_eq!(IID_AMD_EXT_ANTILAG_API.data2, 0xe839);
+        assert_eq!(IID_AMD_EXT_ANTILAG_API.data3, 0x40c5);
+        assert_eq!(IID_AMD_EXT_ANTILAG_API.data4, [0xbf, 0x38, 0x0e, 0xbc, 0x5a, 0xb4, 0xd0, 0xa6]);
+        assert_eq!(size_of::<AntiLag2DataV1>(), 32);
+        assert_eq!(size_of::<AntiLag2DataV2>(), 176);
+        assert_eq!(std::mem::offset_of!(AntiLag2DataV1, s_control_str), 16);
+        assert_eq!(std::mem::offset_of!(AntiLag2DataV1, max_fps), 28);
+        assert_eq!(std::mem::offset_of!(AntiLag2DataV2, flags), 8);
+        assert_eq!(std::mem::offset_of!(AntiLag2DataV2, ii_frame_idx), 16);
+        assert!(AmdApi::parse_enabled(None));
+        assert!(AmdApi::parse_enabled(Some("1")));
+        assert!(!AmdApi::parse_enabled(Some("0")));
+        assert!(!AmdApi::parse_enabled(Some("off")));
+        assert!(!AmdApi::parse_enabled(Some("FALSE")));
+    }
+
+    #[test]
+    fn amd_antilag2_loads_live_on_amd_gpu_and_handles_v1_v2_and_s_false_cleanly() {
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        // SAFETY: plain DXGI adapter vendor query.
+        let vendor = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let card: IDXGIAdapter1 = factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).unwrap();
+            card.GetDesc1().unwrap().VendorId
+        };
+        if vendor != AMD {
+            return;
+        }
+        let amd = AmdApi::load_for(&gpu.device).expect("AMD Anti-Lag 2 DX12 interface should load from amdxc64.dll");
+        assert_eq!(amd_target_fps(None, false), 0);
+        assert_eq!(amd_target_fps(Some(160), false), 160);
+        assert_eq!(amd_target_fps(Some(80), true), 0);
+        assert_eq!(amd.set_mode(true, 160), S_OK);
+        let hr = amd.update(true, 160);
+        assert!(hr == S_OK || hr == HRESULT(1), "UpdateAntiLagState(160) returned unexpected {:#x}", hr.0 as u32);
+        let hr0 = amd.update(true, 0);
+        assert!(hr0 == S_OK || hr0 == HRESULT(1), "UpdateAntiLagState(0) returned unexpected {:#x}", hr0.0 as u32);
+        assert_eq!(amd.mark_end_of_frame(), S_OK);
+        assert_eq!(amd.set_fg_frame_type(true), S_OK);
+        assert_eq!(amd.set_fg_frame_type(false), S_OK);
+        assert_eq!(amd.set_mode(false, 0), S_OK);
+        println!("Anti-Lag 2 live RX 6950 XT check: UpdateAntiLagState(160)={:#x}, (0)={:#x} (0=S_OK active, 1=S_FALSE standby)", hr.0 as u32, hr0.0 as u32);
+        drop(amd);
     }
 }

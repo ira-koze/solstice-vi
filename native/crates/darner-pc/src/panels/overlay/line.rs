@@ -21,14 +21,14 @@ fn said(frame: f32, shown: Option<u32>) -> String {
 
 fn paint(text: &str, pct: u32) -> Result<([u32; 2], Vec<u32>), String> {
     let of = |base| s(base, layout_scale(pct));
-    let (room, high, pad, face) = (of(340), of(30), of(10), Face(text_px(14, pct), true));
+    let (room, high, pad, face) = (of(340), of(28), of(12), Face(text_px(13, pct), true));
     let wide = (Sheet::new([room, high])?.width(text, face).max(0) as u32 + 2 * pad).min(room);
     let mut c = Sheet::new([wide, high])?;
-    let bar = of(2).max(2);
+    let bar = of(2).max(1);
     c.ground(border(pct), bar);
     let text = c.fitted(text, face, wide.saturating_sub(2 * pad) as i32);
-    c.text([pad as i32, (bar + of(5)) as i32], text, face, theme::CYAN, shadow(pct), false);
-    Ok(([wide, high], c.texels(1.0)))
+    c.text([pad as i32, (bar + of(5)) as i32], text, face, theme::TEXT, shadow(pct), false);
+    Ok(([wide, high], c.texels(0.90)))
 }
 
 impl Line {

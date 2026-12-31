@@ -130,13 +130,18 @@ impl Targets {
     }
 
     /// Makes sure that the targets of one draw find slots without going round: what was bound before may be written over.
-    pub(crate) fn room(&mut self) {
+    /// Returns `true` if either descriptor heap wrapped back to slot `0`, so callers caching CPU descriptor handles
+    /// across `OMSetRenderTargets` must invalidate their cache (slot `0` will receive a new RTV/DSV at the same handle ptr).
+    pub(crate) fn room(&mut self) -> bool {
+        let mut wrapped = false;
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
             if heap.next + 8 > heap.count {
                 heap.next = 0;
                 known.clear();
+                wrapped = true;
             }
         }
+        wrapped
     }
 
     /// The texture of the engine's target view object `view`, and our view of it.
@@ -148,14 +153,32 @@ impl Targets {
         let handle = unsafe { get::<u64>(view + 0x20) };
         // SAFETY: as above.
         let shows = unsafe { read(handle, depth) }.ok_or("a target view of nothing")?;
-        let tex = textures.of(shows.object, &shows.shape).ok_or("a target without a texture")?;
+        if !depth
+            && let Some(w) = shows.words.as_ref()
+        {
+            textures.note_view_format(shows.object, shows.shape[8], w[0], false);
+        }
+        let mut tex = textures.of(shows.object, &shows.shape).ok_or("a target without a texture")?;
         let known = &mut self.known[usize::from(depth)];
         if known.get(&handle).is_none_or(|t| t.shows != shows || t.of != tex.id) {
             let heap = if depth { &mut self.depth } else { &mut self.colour };
             debug_assert!(heap.next < heap.count, "room() was not asked for");
             let at = heap.at(heap.next);
-            let (words, part) = tex
-                .target_view(shows.words.as_ref(), depth)
+            let mut resolved = tex.target_view(shows.words.as_ref(), depth);
+            if resolved.is_none()
+                && !depth
+                && tex.dcc_narrowed
+                && let Some(w) = shows.words.as_ref()
+            {
+                let asked_words = [w[0], 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                if let Some(asked) = tex.needs_wider_casts(Some(&asked_words), false)
+                    && let Some(widened) = textures.widen_casts(shows.object, &shows.shape, asked)
+                {
+                    resolved = widened.target_view(shows.words.as_ref(), false);
+                    tex = widened;
+                }
+            }
+            let (words, part) = resolved
                 .ok_or_else(|| format!("a target view the texture does not have: {:?} of {:?}", shows.words, tex.title))?;
             // SAFETY: a view of a live texture in a slot of ours.
             unsafe {
@@ -177,5 +200,110 @@ impl Targets {
             known.insert(handle, Target { shows, of: tex.id, at, bound });
         }
         Ok((tex, &known[&handle]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::resources;
+    use crate::render::testgpu::Gpu;
+    use crate::render::textures::TARGET;
+
+    #[test]
+    fn wave11_rtv_widens_narrowed_dcc_texture_proactively_and_reactively_live_gpu() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let mut targets = Targets::new(&gpu.device).expect("targets");
+
+        let make_rt = |desc: [u32; 14]| resources::make(resources::Of { desc, heap: [0; 5], flags: 0, address: 0, clear: None, _memory: None }, None);
+
+        // 1. Reactive path: texture is born narrowed (R8G8B8A8_UNORM = 28), then RTV requests cross-encoding R8G8B8A8_UINT (30).
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | (1 << 16), 28, 1, 0, 0, TARGET, 0u32];
+        let obj1 = make_rt(shape);
+        let narrow = textures.of(obj1, &shape).expect("initial narrowed RT");
+        let mut rec1 = [0u8; 128];
+        let mut view1 = [0u64; 8];
+        view1[4] = rec1.as_mut_ptr() as u64;
+        let rtv_uint = [30u32, 4, 0, 0, 0, 0]; // R8G8B8A8_UINT Texture2D RTV
+        // SAFETY: local aligned test records.
+        unsafe { write(view1[4], false, obj1, Some(&rtv_uint)) };
+        targets.room();
+        let (tex1, t1) = unsafe { targets.get(&textures, view1.as_ptr() as usize, false) }.expect("reactive RTV widen must succeed");
+        assert!(!tex1.dcc_narrowed, "reactively widened RT must have full casts");
+        assert_eq!(t1.format(), 30);
+        if narrow.dcc_narrowed {
+            assert_ne!(tex1.id, narrow.id);
+        }
+
+        // 2. Proactive path: unborn object gets cross-encoding RTV first -> born wide on first allocation (no reactive re-create!).
+        let shape2 = [3, 0, 0, 0, 32, 0, 32, 1 | (1 << 16), 28, 1, 0, 0, TARGET, 0u32];
+        let obj2 = make_rt(shape2);
+        let mut rec2 = [0u8; 128];
+        let mut view2 = [0u64; 8];
+        view2[4] = rec2.as_mut_ptr() as u64;
+        // SAFETY: local aligned test records.
+        unsafe { write(view2[4], false, obj2, Some(&rtv_uint)) };
+        targets.room();
+        let (tex2, t2) = unsafe { targets.get(&textures, view2.as_ptr() as usize, false) }.expect("proactive wide RTV must succeed");
+        assert!(!tex2.dcc_narrowed, "unborn cross-encoding RTV must allocate wide proactively");
+        assert_eq!(t2.format(), 30);
+
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn wave12_targets_room_reports_wrap_when_dsv_heap_recycles_slot_zero() {
+        use crate::render::textures::DEPTH;
+
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let mut targets = Targets::new(&gpu.device).expect("targets");
+
+        let shape = [3, 0, 0, 0, 16, 0, 16, 1 | (1 << 16), 40, 1, 0, 0, DEPTH, 0u32]; // D32_FLOAT
+        let dsv_desc = [40u32, 3, 0, 0, 0, 0]; // D32_FLOAT Texture2D DSV
+
+        let mut recs = vec![[0u8; 128]; (DEPTHS as usize) + 2];
+        let mut views = vec![[0u64; 8]; (DEPTHS as usize) + 2];
+        let mut first_slot_ptr = 0usize;
+        let mut first_tex_id = 0u32;
+
+        // Fill `depth` heap until `next + 8 > DEPTHS` (121 unique views fill slots 0..=120 without wrapping).
+        let before_wrap = (DEPTHS - 7) as usize; // 121
+        for i in 0..before_wrap {
+            let obj = resources::make(resources::Of { desc: shape, heap: [0; 5], flags: 0, address: 0, clear: None, _memory: None }, None);
+            views[i][4] = recs[i].as_mut_ptr() as u64;
+            // SAFETY: local aligned test records.
+            unsafe { write(views[i][4], true, obj, Some(&dsv_desc)) };
+            assert!(!targets.room(), "unexpected wrap at slot {i}");
+            // SAFETY: live view pointing to local record.
+            let (tex, t) = unsafe { targets.get(&textures, views[i].as_ptr() as usize, true) }.expect("dsv");
+            if i == 0 {
+                first_slot_ptr = t.at.ptr;
+                first_tex_id = tex.id;
+            }
+        }
+
+        // Next `room()` call sees `next == 121` (`121 + 8 > 128`), wraps to slot 0, and returns `true`!
+        let mut cached_bound_rt_handles = Some((0u32, [0usize; 8], Some(first_slot_ptr)));
+        let wrapped = targets.room();
+        assert!(wrapped, "room() must report true when depth descriptor heap wraps back to slot 0");
+        if wrapped {
+            cached_bound_rt_handles = None;
+        }
+        assert!(cached_bound_rt_handles.is_none());
+
+        // A brand new depth texture now allocates slot 0 (exact same CPU descriptor ptr as the first texture!).
+        let obj_after = resources::make(resources::Of { desc: shape, heap: [0; 5], flags: 0, address: 0, clear: None, _memory: None }, None);
+        views[before_wrap][4] = recs[before_wrap].as_mut_ptr() as u64;
+        // SAFETY: local aligned test record.
+        unsafe { write(views[before_wrap][4], true, obj_after, Some(&dsv_desc)) };
+        let (tex_after, t_after) = unsafe { targets.get(&textures, views[before_wrap].as_ptr() as usize, true) }.expect("post-wrap dsv");
+        assert_eq!(t_after.at.ptr, first_slot_ptr, "wrapped allocation reuses slot 0 CPU descriptor handle ptr");
+        assert_ne!(tex_after.id, first_tex_id, "wrapped slot 0 holds a distinct texture that must not be elided");
+
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 }

@@ -404,6 +404,7 @@ impl Module {
                     any_repl = true;
                 } else if name == "dx.op.createHandleFromHeap"
                     && !keep_nu[id as usize]
+                    && !crate::emit::shader::force_nonuniform_heap_for_current()
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
                     && self.int_k(nu) == Some((1, 1))

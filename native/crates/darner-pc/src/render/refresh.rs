@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Dxgi::{IDXGIOutput, IDXGISwapChain3};
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::IDXGIOutput;
 
 /// Nought: not at all; less: as few as go.
 static PACE: AtomicI32 = AtomicI32::new(0);
@@ -92,6 +91,7 @@ impl Count {
 /// The screen a window is on, and what was shown on it last.
 struct Paced {
     chain: usize,
+    monitor: isize,
     wish: i32,
     /// None: its refreshes cannot be waited for.
     screen: Option<IDXGIOutput>,
@@ -119,9 +119,10 @@ fn measured(screen: &IDXGIOutput) -> Option<Duration> {
 }
 
 impl Paced {
-    fn new(chain: &IDXGISwapChain3, wish: i32) -> Paced {
-        // SAFETY: a plain question.
-        let screen = unsafe { chain.GetContainingOutput() }.ok();
+    fn new(chain: usize, window: usize, monitor: isize, wish: i32) -> Paced {
+        // Resolve the output via `MonitorFromWindow` -> `EnumOutputs` matching `HMONITOR` (`vblanks::window_output`),
+        // avoiding `IDXGISwapChain::GetContainingOutput`'s cross-thread `SendMessageW` to the HWND owner thread.
+        let screen = super::vblanks::window_output(window);
         let refresh = screen.as_ref().and_then(measured);
         let refreshes = match (refresh, wish) {
             (Some(refresh), ..0) => (1.0 / 30.0 / refresh.as_secs_f64()).round().max(1.0) as u32,
@@ -132,7 +133,7 @@ impl Paced {
             None => tracing::warn!("pace: the screen's refreshes cannot be waited for: frames are shown as they come"),
         }
         let (screen, refresh) = (screen.filter(|_| refresh.is_some()), refresh.unwrap_or_default());
-        Paced { chain: chain.as_raw() as usize, wish, screen, refresh, shown: None, count: Count::from(refreshes) }
+        Paced { chain, monitor, wish, screen, refresh, shown: None, count: Count::from(refreshes) }
     }
 
     /// Waits until the frame is due. Whether it is paced at all.
@@ -166,7 +167,7 @@ impl Paced {
 }
 
 /// Before a present; `drawn`: all draws so far. Whether the present is to be one that cannot tear.
-pub(super) fn wait(chain: &IDXGISwapChain3, drawn: u64) -> bool {
+pub(super) fn wait(chain: usize, window: usize, drawn: u64) -> bool {
     static NOW: Mutex<Option<Paced>> = Mutex::new(None);
     static DRAWN: AtomicU64 = AtomicU64::new(0);
     /// (Menus and the pictures while the game loads have fewer draws.)
@@ -178,8 +179,9 @@ pub(super) fn wait(chain: &IDXGISwapChain3, drawn: u64) -> bool {
         *now = None;
         return false;
     }
-    if now.as_ref().is_none_or(|p| (p.chain, p.wish) != (chain.as_raw() as usize, wish)) {
-        *now = Some(Paced::new(chain, wish));
+    let monitor = super::vblanks::monitor_for_window(window);
+    if now.as_ref().is_none_or(|p| (p.chain, p.monitor, p.wish) != (chain, monitor, wish)) {
+        *now = Some(Paced::new(chain, window, monitor, wish));
     }
     now.as_mut().is_some_and(|p| p.wait(world))
 }
@@ -217,5 +219,52 @@ mod tests {
         assert_eq!(interval(), 3);
         set_interval(None);
         assert!(interval() <= 1);
+    }
+
+    #[test]
+    fn wave27_2_refresh_wait_resolves_output_without_deadlocking_frozen_hwnd_owner_thread() {
+        use std::sync::{Arc, Barrier};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        use windows::core::w;
+
+        let ready = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ready_owner = Arc::clone(&ready);
+        let release_owner = Arc::clone(&release);
+        let owner = std::thread::spawn(move || {
+            // SAFETY: hidden Win32 popup window owned by this thread, which immediately freezes without pumping messages.
+            let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 64, 32, None, None, None, None) }
+                .expect("test HWND");
+            tx.send(hwnd.0 as usize).unwrap();
+            ready_owner.wait();
+            release_owner.wait();
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        });
+
+        let hwnd_raw = rx.recv().unwrap();
+        ready.wait();
+        super::super::vblanks::invalidate_cache();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            set_pace(2);
+            let has_output = super::super::vblanks::window_output(hwnd_raw).is_some();
+            let waited = wait(0xDEAD_BEEF, hwnd_raw, 0);
+            set_pace(0);
+            let cleared = wait(0xDEAD_BEEF, hwnd_raw, 0);
+            done_tx.send((has_output, waited, cleared)).unwrap();
+        });
+
+        let (has_output, waited, cleared) = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("DEADLOCK: refresh::wait hung waiting on frozen HWND owner thread!");
+        release.wait();
+        owner.join().unwrap();
+
+        assert!(!cleared, "set_pace(0) must disengage refresh::wait");
+        if has_output {
+            assert!(waited, "live display output must measure VBlanks and engage refresh::wait");
+        }
     }
 }

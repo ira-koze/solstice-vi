@@ -3,7 +3,7 @@
 //! `DARNER_PROMPTS` says it (`auto`, `keys`, `playstation`, `xbox`), else `Prompts` in `bindings.ini`. With `auto` they follow the device the
 //! player used last, from one load of the pictures to the next.
 
-use darner_game::prompts::Style;
+use darner_game::prompts::{Style, controller_diagram};
 use darner_game::prompts::hook::{self, Pick};
 use darner_loader::LoadedImage;
 
@@ -48,6 +48,30 @@ fn style(last: Option<LastInput>, playstation_pad: bool, other_pad: bool, bindin
     }
 }
 
+/// Whether the Settings `Control Scheme` diagram should show the PC KBM graphic
+/// when Darner's own controls (`pc_controls = darner`) are active.
+fn diagram_active_with(mode: Choice, current_style: Option<Style>) -> bool {
+    match mode {
+        Choice::Own => false,
+        Choice::Always(Style::KeyCaps) => true,
+        Choice::Always(Style::PlayStation) => false,
+        Choice::Auto => current_style == Some(Style::KeyCaps),
+    }
+}
+
+fn diagram_active_for_darner() -> bool {
+    let asked = std::env::var("DARNER_PROMPTS").ok();
+    let mode = choice(asked.as_deref(), mnk::prompt_mode);
+    let current = style(last_input(), playstation::present(), pads::connected(), mnk::enabled());
+    diagram_active_with(mode, current)
+}
+
+fn sync_darner_diagram_bindings() {
+    if mnk::enabled() {
+        darner_game::prompts::update_bound_keys(mnk::bound_keys());
+    }
+}
+
 /// Has the game's pictures of the buttons drawn anew where the player's choice wants others.
 ///
 /// # Safety
@@ -56,6 +80,8 @@ pub(crate) unsafe fn install(image: &LoadedImage) {
     if mnk::enabled() {
         darner_game::prompts::use_bound_keys(mnk::bound_keys());
     }
+    controller_diagram::set_active_provider(diagram_active_for_darner);
+    controller_diagram::set_sync_hook(sync_darner_diagram_bindings);
     let asked = std::env::var("DARNER_PROMPTS").ok();
     let (styles, pick): (_, Pick) = match choice(asked.as_deref(), mnk::prompt_mode) {
         Choice::Own => return,
@@ -117,5 +143,15 @@ mod tests {
         assert_eq!(before(false, true, true), None);
         assert_eq!(before(false, false, true), Some(Style::KeyCaps));
         assert_eq!(before(false, false, false), None);
+    }
+
+    #[test]
+    fn darner_diagram_follows_prompt_mode_and_active_device() {
+        assert!(diagram_active_with(Choice::Always(Style::KeyCaps), None));
+        assert!(!diagram_active_with(Choice::Always(Style::PlayStation), Some(Style::KeyCaps)));
+        assert!(!diagram_active_with(Choice::Own, Some(Style::KeyCaps)));
+        assert!(diagram_active_with(Choice::Auto, Some(Style::KeyCaps)));
+        assert!(!diagram_active_with(Choice::Auto, Some(Style::PlayStation)));
+        assert!(!diagram_active_with(Choice::Auto, None));
     }
 }

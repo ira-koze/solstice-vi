@@ -48,9 +48,14 @@ fn said(row: usize, value: &str) -> String {
     texts.iter().find(|(of, _)| *of == value).map_or(value, |(_, text)| text).to_owned()
 }
 
+/// Whether an environment variable was set outside the menu and therefore takes precedence.
+fn env_outside(variable: &str) -> bool {
+    std::env::var_os(variable).is_some_and(|v| !v.is_empty()) && !super::super::by_menu(variable)
+}
+
 /// Sets a variable that nobody has set outside.
 fn give(variable: &'static str, value: &str, why: &str) {
-    if std::env::var_os(variable).is_some_and(|v| !v.is_empty()) && !super::super::by_menu(variable) {
+    if env_outside(variable) {
         return;
     }
     tracing::info!("menu: {why}: {variable}={value}");
@@ -79,6 +84,31 @@ pub(crate) fn rows(settings: &Path) {
     super::engine::choose(kept.get("engine").map_or("native", String::as_str));
     crate::settings::say_the_view(kept.get("view_notice").is_none_or(|v| v != "0"));
     crate::render::generate::rest_in_cutscenes(kept.get("cutscene_gate").is_some_and(|v| v == "1"));
+    restore_fov(&kept);
+}
+
+/// Restores saved 4-way FOV & native 1P settings from `menu_style.ini` unless overridden by an external env var.
+fn restore_fov(kept: &std::collections::BTreeMap<String, String>) {
+    use crate::engine::{first_person, view_angle};
+    if !env_outside("DARNER_NATIVE_1P") {
+        let native = kept
+            .get("native_first_person")
+            .and_then(|v| first_person::parse_native(v))
+            .unwrap_or(true);
+        first_person::set_native(native);
+    }
+    if !env_outside("DARNER_FIRST_PERSON_VEHICLE_FOV") {
+        view_angle::set_first_person_vehicle(kept.get("first_person_vehicle_fov").and_then(|v| view_angle::parse_first_person_fov(v)));
+    }
+    if !env_outside("DARNER_THIRD_PERSON_FOV") {
+        view_angle::set_third_person(kept.get("third_person_fov").and_then(|v| view_angle::FovSpec::parse(v)));
+    }
+    if !env_outside("DARNER_VEHICLE_FOV") {
+        view_angle::set_vehicle(kept.get("vehicle_fov").and_then(|v| view_angle::FovSpec::parse(v)));
+    }
+    if !env_outside("DARNER_VEHICLE_SPEED_FOV") {
+        view_angle::set_vehicle_speed(kept.get("vehicle_speed_fov").and_then(|v| view_angle::parse_speed_fov(v)));
+    }
 }
 
 #[cfg(test)]
@@ -95,5 +125,30 @@ mod tests {
         // (`ngx` in the file is from builds whose automatic was called so.)
         assert_eq!(["auto", "ngx", "darner", "streamline"].map(|v| of("fg_backend", v)), ["", "", "ngx", "streamline"]);
         assert_eq!((of("tearing", "0"), of("recording_threads", "title"), of("stream_budget", "3000")), ("1".into(), "5".into(), "3000".into()));
+    }
+
+    #[test]
+    fn restore_fov_applies_saved_menu_values_and_clears_when_unset() {
+        use crate::engine::view_angle;
+        let mut kept = std::collections::BTreeMap::new();
+        kept.insert("native_first_person".to_owned(), "0".to_owned());
+        kept.insert("first_person_vehicle_fov".to_owned(), "105".to_owned());
+        kept.insert("third_person_fov".to_owned(), "+15".to_owned());
+        kept.insert("vehicle_fov".to_owned(), "95".to_owned());
+        kept.insert("vehicle_speed_fov".to_owned(), "6".to_owned());
+        restore_fov(&kept);
+        assert!(!crate::engine::first_person::native_enabled());
+        assert_eq!(view_angle::first_person_vehicle_target(), Some(105.0));
+        assert_eq!(view_angle::third_person_target(), Some(view_angle::FovSpec::Offset(15.0)));
+        assert_eq!(view_angle::vehicle_target(), Some(view_angle::FovSpec::Horizontal(95.0)));
+        assert_eq!(view_angle::vehicle_speed_fov_target(), 6.0);
+
+        // Clearing menu values restores stock FOV & default native 1P mode.
+        restore_fov(&std::collections::BTreeMap::new());
+        assert!(crate::engine::first_person::native_enabled());
+        assert_eq!(view_angle::first_person_vehicle_target(), None);
+        assert_eq!(view_angle::third_person_target(), None);
+        assert_eq!(view_angle::vehicle_target(), None);
+        assert_eq!(view_angle::vehicle_speed_fov_target(), 0.0);
     }
 }

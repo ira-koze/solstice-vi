@@ -8,20 +8,49 @@
 //! The library changes the picture's and the place's states by barriers of the older kind. Between those and ours a texture has to be at home, or
 //! Direct3D's debug layer complains: so all of them are given to it, and taken back, by the older kind here ([`old`]). From Darner's `fsrfg.rs`
 //! (GPL-3.0-or-later).
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
+use super::super::between_passes;
 use super::super::dlssg::For;
-use super::super::generate::{Inputs, Said, View};
+use super::super::generate::{self, Copies, Inputs, Said, View};
+use super::super::passes::{self, Is, Pass};
 use super::*;
 
 /// How many it makes to a frame.
 pub(super) const MOST: u32 = 1;
 pub(super) const PART: &str = "amd_fidelityfx_framegeneration_dx12.dll";
+/// Sane `frameTimeDelta` bounds (milliseconds) for AMD FidelityFX optical flow.
+pub(in super::super) const MIN_FRAME_MS: f32 = 1.0;
+pub(in super::super) const MAX_FRAME_MS: f32 = 250.0;
+pub(in super::super) const FALLBACK_FRAME_MS: f32 = 1000.0 / 60.0;
+
+/// Sanitizes `frameTimeDelta` before passing it to FSR Frame Generation's `Prepare` pass so
+/// first-frame zero deltas, NaN/Inf, or multi-second Alt+Tab/load pauses never corrupt optical flow.
+pub(in super::super) fn sanitize_milliseconds(ms: f32) -> f32 {
+    if !ms.is_finite() || ms <= 0.0 {
+        FALLBACK_FRAME_MS
+    } else {
+        ms.clamp(MIN_FRAME_MS, MAX_FRAME_MS)
+    }
+}
+
+/// Resolves `frameTimeDelta` (ms) for FSR Frame Generation `Prepare`: prefers the engine's own
+/// simulation delta (`ffxDispatchDescUpscale::frameTimeDelta`, matching the frame's motion vectors),
+/// falling back to wall-clock Present-to-Present delta only when the engine reports `<= 0` or non-finite.
+pub(in super::super) fn resolve_milliseconds(engine_ms: f32, wall_ms: f32) -> f32 {
+    if engine_ms.is_finite() && engine_ms > 0.0 {
+        engine_ms.clamp(MIN_FRAME_MS, MAX_FRAME_MS)
+    } else {
+        sanitize_milliseconds(wall_ms)
+    }
+}
 
 pub(super) const CREATE: u64 = 0x2_0001;
 const CONFIGURE: u64 = 0x2_0002;
 const GENERATE: u64 = 0x2_0003;
 const MEMORY: u64 = 0x2_0007;
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_REGISTERDISTORTIONRESOURCE`.
+const DISTORTED_BETWEEN: u64 = 0x2_0008;
 const PREPARE: u64 = 0x2_000C;
 const VERSION: u64 = 0x2_000E;
 /// The headers these descriptions are from: 4.0.2.
@@ -31,6 +60,7 @@ const HEADERS: u32 = 4 << 22 | 2;
 const VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const DEPTH_INFINITE: u32 = 1 << 4;
 const HDR: u32 = 1 << 5;
 
 const NO_SWAP_CHAIN: u32 = 1 << 3;
@@ -100,6 +130,13 @@ struct Generate {
     frame: u64,
 }
 
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct DistortedBetween {
+    header: Header,
+    field: Named,
+}
+
 #[repr(C)]
 struct Memory {
     header: Header,
@@ -107,7 +144,13 @@ struct Memory {
     bytes: *mut [u64; 2],
 }
 
-const _: () = assert!(size_of::<Create>() == 40 && size_of::<Configure>() == 144 && size_of::<Prepare>() == 232 && size_of::<Generate>() == 312);
+const _: () = assert!(
+    size_of::<Create>() == 40
+        && size_of::<Configure>() == 144
+        && size_of::<DistortedBetween>() == 64
+        && size_of::<Prepare>() == 232
+        && size_of::<Generate>() == 312
+);
 
 /// How the picture's colours are kept, and from how dark to how bright they go in nits. `bright`: it is made for a screen in HDR.
 fn colours(format: DXGI_FORMAT, bright: bool) -> (u32, [f32; 2]) {
@@ -120,12 +163,19 @@ fn colours(format: DXGI_FORMAT, bright: bool) -> (u32, [f32; 2]) {
 }
 
 /// What a context has to be made for besides sizes and format.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in super::super) fn marks(said: &Said, format: DXGI_FORMAT, bright: bool) -> u32 {
+    marks_with(said, false, format, bright)
+}
+
+/// As [`marks`], also forwarding `FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE` (`1 << 4`).
+pub(in super::super) fn marks_with(said: &Said, infinite: bool, format: DXGI_FORMAT, bright: bool) -> u32 {
     [
         // (Movements as large as the output are never as large as what was drawn, unless that is the output's size too.)
         (said.vectors_size != said.render, VECTORS_AT_OUTPUT),
         (said.vectors_jittered, VECTORS_JITTERED),
         (said.inverted, DEPTH_INVERTED),
+        (infinite, DEPTH_INFINITE),
         (colours(format, bright).0 != SRGB, HDR),
     ]
     .iter()
@@ -162,12 +212,117 @@ pub(in super::super) struct Generation {
     context: usize,
     format: DXGI_FORMAT,
     size: [u32; 2],
+    /// Whether this context was created with `FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE`.
+    far_plane: FarPlane,
+    /// True after at least one frame has been recorded cleanly; guarantees frame 0 always resets.
+    has_history: AtomicBool,
     /// The next frame's number.
     next: AtomicU64,
+    /// Which of AMD's passes were replaced with ours ([`between_passes`]).
+    ours: between_passes::Ours,
+    /// Previous-frame reprojected depth pass (`Darner 3e078e3` `shaders/earlier_depth.hlsl`).
+    distances: Mutex<Distances>,
+}
+
+/// Number of per-size reprojected depth textures kept in rotation (matches `COPIES_RING = 4` so
+/// consecutive in-flight frames never overwrite a depth texture still being read by FSR FG `Prepare`).
+const EARLIER_DEPTH_RING: usize = generate::COPIES_RING;
+const EARLIER_DEPTH_WORDS: usize = 22;
+static EARLIER_DEPTH: &[u8] = include_bytes!("../../shaders/earlier_depth.dxil");
+
+/// Whether `earlier_depth.hlsl` previous-frame depth reprojection is enabled (`DARNER_FG_EARLIER_DEPTH=0` disables).
+fn earlier_depth_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DARNER_FG_EARLIER_DEPTH").is_none() || darner_core::switch::on("DARNER_FG_EARLIER_DEPTH"))
+}
+
+/// A frame's depth as the camera of the frame before saw it (`Darner 3e078e3` `shaders/earlier_depth.hlsl`).
+/// Eliminates foreground-object silhouette ghosting onto newly revealed background across the entire scene
+/// (on foot, traffic, poles, buildings) and composes cleanly alongside [`super::super::between_car`].
+#[derive(Default)]
+struct Distances {
+    pass: Option<Pass>,
+    /// Per-size `(size, ring_textures, next_slot)` ring kept alive until [`Generation`] drops.
+    depths: Vec<([u32; 2], Vec<ID3D12Resource>, usize)>,
+    /// Disabled permanently on this context after an error.
+    broken: bool,
+}
+
+/// Root-constant words for `earlier_depth.hlsl`: `to_earlier` 4x4 matrix, `size`, `vectors_size`, `scale`.
+fn distance_words(said: &Said, view: &View, earlier: &View) -> Option<[u32; EARLIER_DEPTH_WORDS]> {
+    let to_earlier = generate::single(&view.to(earlier));
+    if !to_earlier.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut words = [0u32; EARLIER_DEPTH_WORDS];
+    words.iter_mut().zip(to_earlier.iter().flatten()).for_each(|(w, v)| *w = v.to_bits());
+    words[16..18].copy_from_slice(&said.render);
+    words[18..20].copy_from_slice(&said.vectors_size);
+    words[20..].copy_from_slice(&scale(said).map(f32::to_bits));
+    Some(words)
+}
+
+/// Motion vector pixel scale, defaulting zero or non-finite entries to `1.0`.
+fn scale(said: &Said) -> [f32; 2] {
+    sanitize_mv_scale(said.vectors_scale)
+}
+
+impl Distances {
+    /// Records `earlier_depth.hlsl` into `list`. All textures start and end at `Is::Home` (`COMMON`).
+    fn record(&mut self, list: &ID3D12GraphicsCommandList7, copies: &Copies, words: &[u32], render: [u32; 2]) -> Result<ID3D12Resource, String> {
+        let reads = [&copies.depth, &copies.vectors];
+        // SAFETY: plain queries on live resources.
+        let descs = reads.map(|t| unsafe { t.GetDesc() });
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain query.
+        unsafe { copies.depth.GetDevice(&mut device) }.map_err(crate::d3d::err("the card of a texture"))?;
+        let device = device.ok_or("a texture without a card")?;
+        let size = [descs[0].Width as u32, descs[0].Height];
+        if self.pass.is_none() {
+            self.pass = Some(Pass::new(&device, EARLIER_DEPTH, EARLIER_DEPTH_WORDS as u32, 2, 1)?);
+        }
+        let entry = match self.depths.iter_mut().find(|(of, _, _)| *of == size) {
+            Some(entry) => entry,
+            None => {
+                self.depths.push((size, Vec::with_capacity(EARLIER_DEPTH_RING), 0));
+                self.depths.last_mut().ok_or("no depth ring")?
+            }
+        };
+        let depth = if entry.1.len() < EARLIER_DEPTH_RING {
+            let made = passes::texture(&device, size, DXGI_FORMAT_R32_FLOAT)?;
+            entry.1.push(made.clone());
+            made
+        } else {
+            let slot = entry.1[entry.2].clone();
+            entry.2 = (entry.2 + 1) % entry.1.len();
+            slot
+        };
+        let pass = self.pass.as_mut().ok_or("no earlier_depth pass")?;
+        let seen = [0, 1].map(|i| Some((reads[i], passes::plain(descs[i].Format))));
+        reads.iter().for_each(|t| passes::turn(list, t, Is::Home, Is::Read));
+        passes::turn(list, &depth, Is::Home, Is::Written);
+        pass.run(&device, list, words, &seen, &[(&depth, DXGI_FORMAT_R32_FLOAT)], render.map(|n| n.div_ceil(8)));
+        passes::turn(list, &depth, Is::Written, Is::Home);
+        reads.iter().for_each(|t| passes::turn(list, t, Is::Read, Is::Home));
+        Ok(depth)
+    }
+}
+
+/// Latest VRAM footprint reported by AMD FidelityFX Frame Generation (`bytes[0]`), or `0` when inactive.
+static LAST_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the active FSR Frame Generation context's reported GPU memory footprint in bytes (`0` when inactive).
+#[allow(dead_code)]
+pub(crate) fn vram_bytes() -> u64 {
+    LAST_VRAM_BYTES.load(Relaxed)
 }
 
 impl Drop for Generation {
     fn drop(&mut self) {
+        if LIVE_GENERATIONS.fetch_sub(1, Relaxed) <= 1 {
+            LAST_VRAM_BYTES.store(0, Relaxed);
+        }
         let mut context = self.context as *mut c_void;
         // SAFETY: made by the library, and no list uses it any more.
         let said = unsafe { (self.library.destroy)(&mut context, std::ptr::null()) };
@@ -227,13 +382,21 @@ pub(in super::super) struct Work<'a> {
     pub(in super::super) into: &'a [ID3D12Resource],
     pub(in super::super) inputs: &'a Inputs,
     pub(in super::super) view: &'a View,
+    /// The camera of the frame before; none: this one begins anew (skips `earlier_depth.hlsl`).
+    pub(in super::super) earlier: Option<&'a View>,
     /// Since the engine's last frame.
     pub(in super::super) milliseconds: f32,
     pub(in super::super) reset: bool,
     pub(in super::super) bright: bool,
+    /// Where the player's car is ([`super::super::between_car`]): only passed when [`Generation::ours`] has both passes.
+    pub(in super::super) car: Option<&'a ID3D12Resource>,
 }
 
 impl Generation {
+    pub(in super::super) fn ours(&self) -> between_passes::Ours {
+        self.ours
+    }
+
     pub(in super::super) fn new(device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
         Generation::of(FSR.get().ok_or("AMD's library is not there")?, device, of, marks)
     }
@@ -244,12 +407,25 @@ impl Generation {
         let mut create =
             Create { header: Header { kind: CREATE, next: &mut version.header }, flags: marks, display: of.size, render: of.render, format: number(of.format) };
         let mut context = std::ptr::null_mut();
+        let wanted = between_passes::wanted();
         // SAFETY: a chain of our descriptions, there for the call.
-        let said = unsafe { (library.create)(&mut context, &mut create.header, std::ptr::null()) };
+        let make = || unsafe { (library.create)(&mut context, &mut create.header, std::ptr::null()) };
+        let (said, ours) = between_passes::making(device, marks & DEPTH_INVERTED != 0, wanted, make);
         if said != 0 || context.is_null() {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
-        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0) };
+        let far_plane = if marks & DEPTH_INFINITE != 0 { FarPlane::Infinite } else { FarPlane::Finite };
+        let made = Generation {
+            library,
+            context: context as usize,
+            format: of.format,
+            size: of.size,
+            far_plane,
+            has_history: AtomicBool::new(false),
+            next: AtomicU64::new(0),
+            ours,
+            distances: Mutex::default(),
+        };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };
         // SAFETY: the context just made, and places for the answers.
@@ -257,8 +433,17 @@ impl Generation {
             (library.query)(&mut context, &mut memory.header);
             (library.query)(&mut context, &mut provider.header) == 0
         };
+        LIVE_GENERATIONS.fetch_add(1, Relaxed);
+        LAST_VRAM_BYTES.store(bytes[0], Relaxed);
         let name = text(if named { provider.name } else { std::ptr::null() });
-        tracing::info!("frame generation: FSR's is made for {of:?}, marks {marks:#x}: {name}, {} MB of the card's memory", bytes[0] >> 20);
+        let word = |want: bool, got: bool| if !want { "switched off" } else if got { "yes" } else { "no, not in this version of it" };
+        tracing::info!(
+            "frame generation: FSR's is made for {of:?}, marks {marks:#x}: {name}, {} MB of the card's memory (car ghost fix: {}, earlier depth: {}, edge fix: {})",
+            bytes[0] >> 20,
+            word(wanted.car, ours.car()),
+            if earlier_depth_enabled() { "yes" } else { "switched off" },
+            word(wanted.edge, ours.mixed),
+        );
         Ok(made)
     }
 
@@ -267,32 +452,58 @@ impl Generation {
     /// # Safety
     /// `list` is open; the textures are at home, where they are left, and live, as does this, until the list has run.
     pub(in super::super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
+        let earlier = self.distances(list, work);
+        let depth = earlier.as_ref().unwrap_or(&work.inputs.copies.depth);
         let (home, read, written) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        let reads = [work.picture, &work.inputs.copies.depth, &work.inputs.copies.vectors];
+        let car = work.car.filter(|_| self.ours.car());
+        let mut reads = Vec::with_capacity(4);
+        reads.extend([work.picture, depth, &work.inputs.copies.vectors]);
+        if let Some(car) = car {
+            reads.push(car);
+        }
         let writes: Vec<_> = work.into.iter().collect();
         // SAFETY: the caller's.
         unsafe {
             old(list, &reads, home, read);
             old(list, &writes, home, written);
-            let done = self.calls(list, work);
+            let done = self.calls(list, work, depth);
             old(list, &writes, written, home);
             old(list, &reads, read, home);
             done
         }
     }
 
+    /// Records the frame's depth as the previous camera saw it (`earlier_depth.hlsl`), at home.
+    fn distances(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Option<ID3D12Resource> {
+        if !earlier_depth_enabled() || work.reset || !self.has_history.load(Acquire) {
+            return None;
+        }
+        let (said, copies) = (&work.inputs.said, &work.inputs.copies);
+        let words = distance_words(said, work.view, work.earlier?)?;
+        let mut distances = self.distances.lock().unwrap_or_else(|e| e.into_inner());
+        if distances.broken {
+            return None;
+        }
+        let made = distances.record(list, copies, &words, said.render);
+        distances.broken = made.is_err();
+        made.inspect_err(|why| tracing::warn!("frame generation: FSR gets each frame's depth as it is from now on: {why}")).ok()
+    }
+
     /// The three calls.
     ///
     /// # Safety
     /// As [`Self::record`], but what the library reads is there for compute programs to read, and what it writes for them to write.
-    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
+    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work, depth: &ID3D12Resource) -> Result<(), String> {
         let (said, copies) = (&work.inputs.said, &work.inputs.copies);
+        let effective_reset = work.reset || !self.has_history.load(Acquire);
         let frame = self.next.fetch_add(1, Relaxed);
         let part = part(self.size);
         let mut context = self.context as *mut c_void;
         let well = |what: &str, said: u32| if said == 0 { Ok(()) } else { Err(format!("FSR refuses {what} ({said})")) };
+        // (Told every time, also that there is none: the library keeps what it was given.)
+        let mut car = self.ours.car().then(|| DistortedBetween { header: alone(DISTORTED_BETWEEN), field: work.car.map_or(NONE, |tex| describe(tex, READ)) });
         let configure = Configure {
-            header: alone(CONFIGURE),
+            header: Header { kind: CONFIGURE, next: car.as_mut().map_or(std::ptr::null_mut(), |c| &mut c.header) },
             swap_chain: work.swap_chain,
             calls: [std::ptr::null_mut(); 4],
             enabled: true,
@@ -304,49 +515,78 @@ impl Generation {
             part,
             frame,
         };
-        // SAFETY: a context of the library's, a description that is there for the call.
-        well("what is wanted of a picture", unsafe { (self.library.configure)(&mut context, &configure.header) })?;
-        let [right, up, forward, at] = work.view.axes();
-        let prepare = Prepare {
-            header: alone(PREPARE),
-            frame,
-            flags: NO_SWAP_CHAIN,
-            list: list.as_raw(),
-            render: said.render,
-            jitter: said.jitter,
-            vectors_scale: said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
-            milliseconds: work.milliseconds,
-            reset: work.reset,
-            planes: said.planes,
-            fov: said.fov,
-            // (The library's own.)
-            meters: 0.0,
-            depth: describe(&copies.depth, READ),
-            vectors: describe(&copies.vectors, READ),
-            at,
-            up,
-            right,
-            forward,
-        };
-        // SAFETY: as above; the list and the textures are the caller's.
-        well("a frame's depth and movements", unsafe { (self.library.dispatch)(&mut context, &prepare.header) })?;
-        let mut into = [NONE; 4];
-        into.iter_mut().zip(work.into).for_each(|(named, texture)| *named = describe(texture, WRITTEN));
-        let (colours, nits) = colours(self.format, work.bright);
-        let generate = Generate {
-            header: alone(GENERATE),
-            list: list.as_raw(),
-            picture: describe(work.picture, READ),
-            into,
-            count: work.into.len().min(4) as u32,
-            reset: work.reset,
-            colours,
-            nits,
-            part,
-            frame,
-        };
-        // SAFETY: as above.
-        well("a picture", unsafe { (self.library.dispatch)(&mut context, &generate.header) })
+        let done = (|| {
+            // SAFETY: a context of the library's, a description that is there for the call.
+            well("what is wanted of a picture", unsafe { (self.library.configure)(&mut context, &configure.header) })?;
+            let [right, up, forward, at] = work.view.axes();
+            let prepare = Prepare {
+                header: alone(PREPARE),
+                frame,
+                flags: NO_SWAP_CHAIN,
+                list: list.as_raw(),
+                render: said.render,
+                jitter: sanitize_jitter(said.jitter),
+                vectors_scale: scale(said),
+                milliseconds: sanitize_milliseconds(work.milliseconds),
+                reset: effective_reset,
+                planes: sanitize_camera_planes(said.planes, self.far_plane),
+                fov: sanitize_fov(said.fov),
+                // (The library's own.)
+                meters: 0.0,
+                depth: describe(depth, READ),
+                vectors: describe(&copies.vectors, READ),
+                at,
+                up,
+                right,
+                forward,
+            };
+            // SAFETY: as above; the list and the textures are the caller's.
+            well("a frame's depth and movements", unsafe { (self.library.dispatch)(&mut context, &prepare.header) })?;
+            let mut into = [NONE; 4];
+            into.iter_mut().zip(work.into).for_each(|(named, texture)| *named = describe(texture, WRITTEN));
+            let (colours, nits) = colours(self.format, work.bright);
+            let picture = describe(work.picture, READ);
+            static FIRST_FG: std::sync::Once = std::sync::Once::new();
+            FIRST_FG.call_once(|| {
+                tracing::info!(
+                    "frame generation: FSR first Prepare+Generate: render {:?}, jitter {:?}, mv_scale {:?}, ms {:.2}, planes {:?}, fov {:.4}, reset {}, depth {}x{} f{} u{:#x}, mv {}x{} f{}, picture {}x{} f{} colours {}",
+                    prepare.render,
+                    prepare.jitter,
+                    prepare.vectors_scale,
+                    prepare.milliseconds,
+                    prepare.planes,
+                    prepare.fov,
+                    prepare.reset,
+                    prepare.depth.width,
+                    prepare.depth.height,
+                    prepare.depth.format,
+                    prepare.depth.usage,
+                    prepare.vectors.width,
+                    prepare.vectors.height,
+                    prepare.vectors.format,
+                    picture.width,
+                    picture.height,
+                    picture.format,
+                    colours,
+                );
+            });
+            let generate = Generate {
+                header: alone(GENERATE),
+                list: list.as_raw(),
+                picture,
+                into,
+                count: work.into.len().min(4) as u32,
+                reset: effective_reset,
+                colours,
+                nits,
+                part,
+                frame,
+            };
+            // SAFETY: as above.
+            well("a picture", unsafe { (self.library.dispatch)(&mut context, &generate.header) })
+        })();
+        self.has_history.store(done.is_ok(), Release);
+        done
     }
 }
 

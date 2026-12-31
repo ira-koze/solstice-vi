@@ -156,6 +156,25 @@ fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
 
 #[test]
 fn rays_hit_what_the_engine_described() {
+    rays_hit_what_was_described();
+}
+
+/// The same with the care AMD's driver wants, which changes nothing of what is hit.
+#[test]
+fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
+    use super::super::super::card::{Radeon, TEST_RADEON};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RADEON.set(None);
+        }
+    }
+    let _reset = Reset;
+    TEST_RADEON.set(Some(Radeon::Rdna2));
+    rays_hit_what_was_described();
+}
+
+fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
@@ -254,6 +273,50 @@ fn rays_hit_what_the_engine_described() {
     s.top(&[(0.0, 1, a_at), (0.0, 2, unbuilt), (0.0, 3, HIGH), (0.0, 4, small + 8), (f32::NAN, 5, small), (2.0, 6, small)]);
     let got = s.hits();
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// Verifies RDNA 2 burst-safe BVH pacing (`batch.builds.len() > 8` -> `at_once = 4` + full `rays::barrier`
+/// between `batch.beside` and `batch.builds` and between 4-build chunks) passes D3D12 validation cleanly
+/// and produces bit-exact hits.
+#[test]
+fn rdna2_burst_over_eight_blas_builds_paces_by_four_with_full_barriers() {
+    use super::super::super::card::{Radeon, TEST_RADEON};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RADEON.set(None);
+        }
+    }
+    let _reset = Reset;
+    TEST_RADEON.set(Some(Radeon::Rdna2));
+
+    let Some(mut s) = Scene::new() else { return };
+    assert_eq!(s.d.r.rays.batch_pacing(8), (Some(32), true));
+    assert_eq!(s.d.r.rays.batch_pacing(12), (Some(4), false));
+
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let plain = HIGH + 0x100;
+    s.d.write(plain, &floats(&corners(0.0, 4.0)));
+    let geom = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+
+    // 12 BLASes in one batch (> 8 burst threshold -> 3 chunks of 4 separated by full `rays::barrier`).
+    let mut records = Vec::with_capacity(12);
+    let mut targets = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let (rec, at) = s.record(4, &[geom], 0);
+        records.push(rec);
+        targets.push(at);
+    }
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&records, &targets, &[0; 12]) };
+    let instances: Vec<(f32, u32, u64)> = (0..8).map(|i| (2.0 * i as f32, (i + 1) as u32, targets[i])).collect();
+    s.top(&instances);
+    let got = s.hits();
+    for i in 0..8 {
+        assert_eq!(got[i], hit(((i + 1) * 10000) as u32, 4.0, 1, 0.0), "ray {i}");
+    }
     s.d.rec.segment();
     s.d.quiet();
 }

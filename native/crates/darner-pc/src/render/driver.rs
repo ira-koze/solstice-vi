@@ -9,6 +9,10 @@
 //! The driver's own is of no use to us: without it everything goes as fast. It opens it at the first pipeline it has to compile, and reads it whole. With
 //! the one of all of the game's pipelines the game stood still for two seconds, and had 3.6 GB less memory from then on. So whoever has had them compiled
 //! deletes it ([`forget`]), and what there is of it the driver has to open while the game starts, for a program nobody needs ([`wake`]).
+//!
+//! AMD's is the other way round: Windows' file has next to nothing (~45 KB for all of the game's pipelines), and the finished ISA lives in the driver's own
+//! `AMD\DxcCache\<program, card, driver>.<number>.parc`. Each concurrent process writes its own numbered `.parc` and reads all existing ones. They vanish on
+//! shader-cache reset or driver eviction, so they are tracked alongside `D3DSCache` ([`Beside`]). Ported from Macko/hustler-amd Beta 5 (`e30f88b`, GPL-3.0-or-later).
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
@@ -154,7 +158,43 @@ pub(super) fn files() -> Vec<String> {
     all.into_iter().collect()
 }
 
+/// [`files`], once AMD's driver has opened its `.parc` cache file (it does so asynchronously shortly after [`wake`]).
+pub(super) fn files_of_amds() -> Vec<String> {
+    let began = Instant::now();
+    loop {
+        let names = files();
+        if names.iter().any(|name| Beside::is_one(name)) || began.elapsed() >= OPENS {
+            return names;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether those of AMD's among these have only just been made (under [`NEW`] bytes total).
+pub(super) fn are_new(names: &[String]) -> bool {
+    local().is_some_and(|local| are_new_in(&local, names))
+}
+
+fn are_new_in(local: &Path, names: &[String]) -> bool {
+    let beside = Beside::among_in(local, names);
+    let bytes: u64 = beside.0.iter().filter_map(|(name, _)| Some(std::fs::metadata(local.join(name)).ok()?.len())).sum();
+    !beside.is_empty() && bytes < NEW
+}
+
+/// Less than this is as good as nothing: a few hundred pipelines are ~16 MiB.
+const NEW: u64 = 1 << 20;
+/// Maximum time to wait for AMD's driver to map a `.parc` file after [`wake`].
+const OPENS: Duration = Duration::from_secs(3);
+
+/// The names with the size of each in MiB, for startup diagnostics.
+pub(super) fn said(names: &[String]) -> String {
+    let local = local().unwrap_or_default();
+    let size = |name: &String| std::fs::metadata(local.join(name)).map_or("?".into(), |m| (m.len() >> 20).to_string());
+    names.iter().map(|name| format!("{name} ({} MiB)", size(name))).collect::<Vec<_>>().join("; ")
+}
+
 const WINDOWS: &str = r"D3DSCache\";
+const AMD: &str = r"AMD\DxcCache\";
 
 fn number(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit())
@@ -162,6 +202,71 @@ fn number(n: &str) -> bool {
 
 fn local() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+}
+
+/// Those of the driver's own files that hold finished native ISA nobody else keeps, with their creation times: AMD's `AMD\DxcCache\*.parc`.
+/// Ported from Macko/hustler-amd Beta 5 (`e30f88b`, GPL-3.0-or-later).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Beside(Vec<(String, u64)>);
+
+impl Beside {
+    fn is_one(name: &str) -> bool {
+        name.strip_prefix(AMD).is_some_and(|file| file.ends_with(".parc") && !file.contains(['\\', '/']))
+    }
+
+    fn made(local: &Path, name: &str) -> Option<u64> {
+        Some(std::fs::metadata(local.join(name)).ok()?.creation_time())
+    }
+
+    /// `DARNER_PC_RENDER_DRIVER_FILES=0`: AMD `.parc` files are not tracked.
+    pub(super) fn among(names: &[String]) -> Beside {
+        local().map_or_else(Beside::default, |local| Self::among_in(&local, names))
+    }
+
+    fn among_in(local: &Path, names: &[String]) -> Beside {
+        if std::env::var("DARNER_PC_RENDER_DRIVER_FILES").is_ok_and(|v| v.trim() == "0") {
+            return Beside::default();
+        }
+        Beside(names.iter().filter(|name| Self::is_one(name)).filter_map(|name| Some((name.clone(), Self::made(local, name)?))).collect())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Those of them that are gone, or recreated with a different creation timestamp.
+    fn gone_in(&self, local: &Path) -> Vec<&str> {
+        self.0.iter().filter(|(name, made)| Self::made(local, name) != Some(*made)).map(|(name, _)| &**name).collect()
+    }
+
+    pub(super) fn gone(&self) -> Vec<&str> {
+        local().map_or(Vec::new(), |local| self.gone_in(&local))
+    }
+
+    /// Merges with entries from `before` that are still present on disk.
+    pub(super) fn with(mut self, before: &Beside) -> Beside {
+        let gone = before.gone();
+        for one in &before.0 {
+            if !gone.contains(&&*one.0) && !self.0.iter().any(|(name, _)| *name == one.0) {
+                self.0.push(one.clone());
+            }
+        }
+        self
+    }
+
+    pub(super) fn lines(&self) -> String {
+        self.0.iter().map(|(name, made)| format!("{made} {name}\n")).collect()
+    }
+
+    /// Parses lines written by [`Self::lines`]. (`None` if malformed or path-traversal.)
+    pub(super) fn of_lines(lines: &str) -> Option<Beside> {
+        let one = |line: &str| {
+            let (made, name) = line.split_once(' ')?;
+            Self::is_one(name).then_some(())?;
+            Some((name.to_owned(), made.parse().ok()?))
+        };
+        lines.lines().map(one).collect::<Option<_>>().map(Beside)
+    }
 }
 
 /// Where Windows keeps the finished code of a program's pipelines: the file of a folder that is named after the card.
@@ -195,12 +300,22 @@ impl Place {
     }
 
     /// It is there still, with all that was in it.
+    #[cfg(test)]
     pub(super) fn is_there(&self) -> bool {
         local().is_some_and(|local| self.is_in(&local))
     }
 
+    /// It is there still, AND every driver cache file tracked beside it (`AMD\DxcCache\*.parc`) still exists with its original creation time.
+    pub(super) fn is_there_with(&self, beside: &Beside) -> bool {
+        local().is_some_and(|local| self.is_in_with(&local, beside))
+    }
+
     fn is_in(&self, local: &Path) -> bool {
         number(&self.name) && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes >= self.bytes)
+    }
+
+    fn is_in_with(&self, local: &Path, beside: &Beside) -> bool {
+        self.is_in(local) && beside.gone_in(local).is_empty()
     }
 }
 
@@ -351,6 +466,44 @@ mod tests {
             assert_eq!(Place::among_in(&local, &[name.to_owned()]), None);
         }
         assert!(!Place { name: "..".into(), made: 0, bytes: 0 }.is_in(&local));
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn what_amds_driver_keeps_itself_has_to_be_there_too() {
+        let local = crate::render::compiled::tests::folder("beside");
+        let file = |name: &str, bytes: usize| {
+            let path = local.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![1; bytes]).unwrap();
+        };
+        let names = [r"AMD\DxcCache\e9bc.ebc6.71ef.14e5.0.parc", r"AMD\DxcCache\e9bc.ebc6.71ef.14e5.1.parc", r"D3DSCache\5b2c\6F75_VEN_1002&DEV_744C.dxcache-shm"].map(str::to_owned);
+        file(r"D3DSCache\5b2c\6F75_VEN_1002&DEV_744C.dxcache", 100);
+        names[..2].iter().for_each(|name| file(name, 100));
+        assert!(are_new_in(&local, &names) && !are_new_in(&local, &names[2..]));
+        file(&names[1], NEW as usize);
+        assert!(!are_new_in(&local, &names));
+        let place = Place::among_in(&local, &names).unwrap();
+        let beside = Beside::among_in(&local, &names);
+        assert_eq!(beside.0.iter().map(|(name, _)| name).collect::<Vec<_>>(), [&names[0], &names[1]]);
+        assert!(place.is_in_with(&local, &beside));
+        // One grew, one was compacted, and a third `.parc` appeared: all tracked ones remain intact.
+        (file(&names[0], 900), file(&names[1], 50), file(r"AMD\DxcCache\e9bc.ebc6.71ef.14e5.2.parc", 10));
+        assert!(place.is_in_with(&local, &beside));
+        // A recreated file with a different creation timestamp invalidates the cache.
+        let mut other = beside.clone();
+        other.0[1].1 -= 1;
+        assert!(!place.is_in_with(&local, &other));
+        assert_eq!(other.gone_in(&local), [&names[1]]);
+        std::fs::remove_file(local.join(&names[0])).unwrap();
+        assert!(!place.is_in_with(&local, &beside));
+        assert_eq!(beside.gone_in(&local), [&names[0]]);
+        // Serialization round-trip and rejection of path-traversal / non-`.parc` lines.
+        assert_eq!(Beside::of_lines(&beside.lines()).as_ref(), Some(&beside));
+        assert_eq!(Beside::of_lines(""), Some(Beside::default()));
+        for lines in ["5", r"x AMD\DxcCache\a.parc", r"5 AMD\DxcCache\..\a.parc", r"5 AMD\DxcCache\a.txt", r"5 Else\a.parc"] {
+            assert_eq!(Beside::of_lines(lines), None, "{lines}");
+        }
         let _ = std::fs::remove_dir_all(&local);
     }
 

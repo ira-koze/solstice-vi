@@ -182,27 +182,8 @@ float ubyte(uint w, uint n) { return float((w >> (8u * n)) & 0xffu); }
 uint mad_u24(uint a, uint b, uint c) { return (a & 0xffffffu) * (b & 0xffffffu) + c; }
 uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
 
-// v_cvt_f16_f32 (round to nearest even), the bits.
-uint f16_bits(float f)
-{
-    uint x = asuint(f);
-    uint s = (x >> 16u) & 0x8000u;
-    uint a = x & 0x7fffffffu;
-    if (a > 0x7f800000u) return s | 0x7e00u | ((a >> 13u) & 0x3ffu);
-    if (a >= 0x477ff000u) return s | 0x7c00u;
-    if (a < 0x38800000u) {
-        uint e = a >> 23u;
-        uint sh = min(126u - e, 31u);
-        uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u);
-        uint r = m >> sh;
-        uint rem = m & ((1u << sh) - 1u);
-        uint half_ = 1u << (sh - 1u);
-        r += (rem > half_ || (rem == half_ && (r & 1u) != 0u)) ? 1u : 0u;
-        return s | r;
-    }
-    uint b = a - 0x38000000u;
-    return s | ((b + 0xfffu + ((b >> 13u) & 1u)) >> 13u);
-}
+// Hardware f32tof16 (1-op v_cvt_f16_f32; monotone key for LDS farthest-pixel sort).
+uint f16_bits(float f) { return f32tof16(f); }
 
 // The console's unsigned division sequence (0x20c0-0x218c: v_rcp_iflag_f32 of the divisor, two corrections).
 uint udiv_c(uint n, uint d)
@@ -400,7 +381,6 @@ struct Setup
     float g750;                      // v40
     float wave_k;                    // v52
     float j49, j50, j51, j53;        // v49, v50, v51, v53
-    uint fx, fy;                     // v31, v35
     bool below;                      // v128 18/19: -cbB1c0[0xc8] >= level
     // uniform values
     float sun_r, sun_g, sun_b;       // s74, s75, s82
@@ -416,6 +396,16 @@ struct Setup
     float4 a20, a230;                // s76..s79 cbB1a0 0x20..0x2c, s88..s91 cbB1a0 0x230..0x23c
 };
 
+// Multi-column froxel edge (`emit/columns.rs`): exact shared boundary between adjacent 8x8 groups
+// so non-console resolutions leave no stale gaps and write no column twice.
+uint water_col_edge(uint group, float pixel, float count)
+{
+    P float width = pixel * 8.0f;
+    P float place = saturate(float(group) * width);
+    P float column = floor(place * count + 0.5f);
+    return uint(column);
+}
+
 Setup setup(uint lx, uint ly, uint3 gid)
 {
     Setup k;
@@ -428,8 +418,10 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.py = (gid.y << 3u) + ly;                                    // 0x50
     P float fy = float(k.py) + 0.5f;                              // 0x88-0x94
     P float fx = float(k.px) + 0.5f;
-    k.v = asfloat(cbv_u(b1e0, 0x2cu)) * fy;                       // 0xb0
-    k.u = asfloat(cbv_u(b1e0, 0x28u)) * fx;                       // 0xb4
+    float pixel_y = asfloat(cbv_u(b1e0, 0x2cu));
+    float pixel_x = asfloat(cbv_u(b1e0, 0x28u));
+    k.v = pixel_y * fy;                                           // 0xb0
+    k.u = pixel_x * fx;                                           // 0xb4
 
     // 0x208-0x384: depths, distance, dither, water level.
     P float ndcx = mad(k.u, 2.0f, -1.0f);                         // v23
@@ -710,7 +702,6 @@ Setup setup(uint lx, uint ly, uint3 gid)
 
     // 0xd28-0x13a8: phases, the sun, the hash, flags.
     Cbv b1a0 = cB_1a0;
-    float2 c1d0 = float2(cbv_f(a980, 0x1d0u), cbv_f(a980, 0x1d4u));
     float s37 = raw_kf(a1e0, 0x608u);
     float s36 = cbv_f(b1a0, 0x3cu);
     float s12a = cbv_f(b1a0, 0x88u), s13a = cbv_f(b1a0, 0x8cu);
@@ -893,8 +884,6 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.casc3 = casc == 3;                                          // 0x11f4
     k.f3c3 = s36 == 3.0f;                                         // 0x136c
     k.f778 = k.s778 > 0.0f;                                       // 0x1380
-    k.fx = uint(lmul(c1d0.x, k.u));                               // 0x1360, 0x1394 v31
-    k.fy = uint(lmul(c1d0.y, k.v));                               // 0x1364, 0x1388 v35
     k.wave_k = sat(lmul(k.c760.x, wk));                           // 0x138c v52
     k.ph_da = mad(asfloat(0x3e0e9a52u), k.s72c, -p48);            // 0x1398 v54
     return k;
@@ -1700,28 +1689,42 @@ int slice_of(float t)
     return int(x);
 }
 
-// The chosen lane's stores of the averages into slices lo..min(hi + 1, 67) (0x41ec-0x4270 and the two after).
-void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx, uint fy)
+// The chosen lane's stores of the averages into slices lo..min(hi + 1, 67) across all
+// froxel columns [fx0, fx1) x [fy0, fy1) covered by this 8x8 group (emit/columns.rs).
+void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint2 gxy)
 {
     int top = min(hi1 + 1, 67);
     if (lo > top) return;
+    float pixel_x = cbv_f(cB_1e0, 0x28u);
+    float pixel_y = cbv_f(cB_1e0, 0x2cu);
+    float count_x = cbv_f(cA_980, 0x1d0u);
+    float count_y = cbv_f(cA_980, 0x1d4u);
+    uint fx0 = water_col_edge(gxy.x, pixel_x, count_x);
+    uint fx1 = water_col_edge(gxy.x + 1u, pixel_x, count_x);
+    uint fy0 = water_col_edge(gxy.y, pixel_y, count_y);
+    uint fy1 = water_col_edge(gxy.y + 1u, pixel_y, count_y);
+    if (fx0 >= fx1 || fy0 >= fy1) return;
     P float r = rcp_c(float(count));
     P float3 aS = float3(lmul(sumS.x, r), lmul(sumS.y, r), lmul(sumS.z, r));
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
     RWTexture3D<float4> v120 = ResourceDescriptorHeap[sB_120];
     RWTexture3D<float4> v140 = ResourceDescriptorHeap[sB_140];
-    int z = lo;
-    for (;;) {                                                    // at most 68 slices
-        v120[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
-        v140[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
-        if (z >= top) break;
-        z++;
+    for (uint fy = fy0; fy < fy1; fy++) {
+        for (uint fx = fx0; fx < fx1; fx++) {
+            int z = lo;
+            for (;;) {                                                    // at most 68 slices
+                v120[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
+                v140[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
+                if (z >= top) break;
+                z++;
+            }
+        }
     }
 }
 
 // One copy of the program (0x1e4-0x4ba4 for the first; 0x4bb0, 0x9568, 0xdef8 the others): every thread of
 // the group calls it, `inc` says whether the thread is one of the copy's lanes.
-void run_copy(bool inc, uint lx, uint ly)
+void run_copy(bool inc, uint lx, uint ly, uint2 gxy)
 {
     if (!meet_any(inc)) return;                                   // s_cbranch_execz before each copy
 
@@ -2226,14 +2229,14 @@ void run_copy(bool inc, uint lx, uint ly)
 
         // 0x3eac-0x415c: the sums over the samples that took the step; 0x4160-0x4270: the chosen lane's slices.
         Sums m = meet_sums(alive, Sn, Tn);
-        if (alive && chosen) store_slices(slice_of(a0), slice_of(a1), m.S, m.T, m.n, K.fx, K.fy);
+        if (alive && chosen) store_slices(slice_of(a0), slice_of(a1), m.S, m.T, m.n, gxy);
         if (alive) { S = Sn; T = Tn; }
     }
 
     // 0x42ac-0x4698: the samples that left the march: their sums, and the chosen lane's slices from its last pass.
     if (meet_any(exited)) {
         Sums m = meet_sums(exited, S, T);
-        if (exited && chosen) store_slices(slice_of(a0x), slice_of(lmul(asfloat(0x3e7851ebu), e1x)), m.S, m.T, m.n, K.fx, K.fy);
+        if (exited && chosen) store_slices(slice_of(a0x), slice_of(lmul(asfloat(0x3e7851ebu), e1x)), m.S, m.T, m.n, gxy);
     }
 
     // 0x46bc-0x4af4: what lies past the march, over all the copy's lanes, and the chosen lane's slices.
@@ -2250,7 +2253,7 @@ void run_copy(bool inc, uint lx, uint ly)
         Sums m = meet_sums(inc, S, T);
         if (chosen) {
             P float far = asfloat(0x437a0000u) + K.dist;          // 0x49f0
-            store_slices(slice_of(K.dist), slice_of(far), m.S, m.T, m.n, K.fx, K.fy);
+            store_slices(slice_of(K.dist), slice_of(far), m.S, m.T, m.n, gxy);
         }
     }
 
@@ -2272,6 +2275,7 @@ void run_copy(bool inc, uint lx, uint ly)
     }
 }
 
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
@@ -2316,5 +2320,5 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 
     K = setup(lx, ly, gid);
     // The four copies are the same code (the listing's instructions, register names aside), run in this order.
-    [loop] for (uint c = 1u; c <= 4u; c++) run_copy(path == c, lx, ly);
+    [loop] for (uint c = 1u; c <= 4u; c++) run_copy(path == c, lx, ly, gid.xy);
 }

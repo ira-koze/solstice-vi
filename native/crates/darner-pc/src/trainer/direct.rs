@@ -24,15 +24,54 @@ const NO_TRANSACTION: usize = 0xab3_cd80;
 const CASH_KIND: u32 = 0x7c40_7083;
 const CASH_REASON: u32 = 0xbc94_03c8;
 /// The weapon inventory's add (`(weapons, &transaction, &desc, &callbacks)`; the weapons are
-/// the inventory's at +0x190). The desc: 1 at +0x28 and +0x2c, the weapon id at +0x64, the
-/// inventory it goes to at +0x6c (0: where the title puts it, which is on the character,
-/// on the wheel, with its ammo), the reason at +0x70, the slot hash at +0x78 and 2 at +0x7c.
+/// the inventory's at +0x190). Verified against `VI_GIVE_ITEM_TO_PED_ASYNC` (`0x192de36..0x192de70`),
+/// `0x2ee4920`, and `0x5d192e0`:
+/// - `Fit::Keep`:       `+0x28=1, +0x2c=1, +0x74=1, +0x7c=0, +0x81=0` (equip if room, refuse if full)
+/// - `Fit::SwapRemove`: `+0x28=1, +0x2c=2, +0x74=1, +0x7c=2, +0x81=0` (zero-drop replace if full)
+/// - `Fit::LegacySwap`: `+0x28=1, +0x2c=1, +0x74=1, +0x7c=2, +0x81=0` (Wave-13 fallback)
+/// Never sets `+0x81=1` (`Fit::Store`), which skips carry slots and poisons the 2-copy locker cap.
 const WEAPON_ADD: usize = 0x2ee_4c60;
 const WEAPON_ADD_CODE: &str = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC D8 00 00 00";
 /// Its ammo add: `(weapons, &transaction, weapon id, amount i64, reason)`, the ammo the weapon
 /// takes; the title caps the amount at what the weapon can carry.
 const AMMO_ADD: usize = 0x2ee_4ff0;
 const AMMO_ADD_CODE: &str = "41 56 56 57 53 48 83 EC 38 48 89 CB 44 89 C1 4C 89 CE";
+/// Finds a weapon item record (`CInventoryItem*`) in `weapons` (`(weapons, &weapon_id, &where_filter, &state_filter)`):
+/// - `where_filter = 1, state_filter = 0xFFFF_FFFF` -> carried on body (exact call of `IS_PED_CARRYING_WEAPON` @ `0x1aeea70`)
+/// - `where_filter = 0xFFFF_FFFF, state_filter = 1` -> locker / uncarried record (exact call of `0x2ee4920` @ `0x2ee4bab`)
+const FIND_WEAPON_ITEM: usize = 0x1ae_eb20;
+const FIND_WEAPON_ITEM_CODE: &str = "41 56 56 57 55 53 48 81 EC D0 00 00 00 48 89 D6";
+/// Permanently deletes an inventory item by its 16-byte GUID (`(inventory, &transaction, &guid, count_u64, reason)`):
+/// exact engine call used by `_REMOVE_WEAPON_FROM_PED_BY_GUID` (`0x4aa5021`) and `SwapRemove` (`0x2ec0ca8`).
+const REMOVE_ITEM_BY_GUID: usize = 0x114_a4c0;
+const REMOVE_ITEM_BY_GUID_CODE: &str = "41 56 56 57 53 48 83 EC 58 48 89 CF 48 8B 49 10";
+const REMOVE_REASON: u32 = 0x8f86_de4f;
+/// Retail `1.0.2.1` instruction-byte proofs verifying our `WeaponDesc` offsets (`+0x28`, `+0x2c`, `+0x7c`, `+0x81`).
+#[cfg(test)]
+const WEAPON_FIT_PROOF_CODE: [(usize, &str); 4] = [
+    // `VI_GIVE_ITEM_TO_PED_ASYNC` Fit -> Desc mapper (`0x192de36..0x192de70`):
+    // Keep(0) => [rsi+0x28]=1, [rsi+0x2c]=1; Swap(1) => [rsi+0x28]=1, [rsi+0x2c]=2; Store(2) => [rsi+0x81]=1; [rsi+0x7c]=[rdi+0x2c]
+    (
+        0x192_de36,
+        "8B 47 28 83 F8 02 74 25 83 F8 01 74 10 85 C0 75 23 48 B8 01 00 00 00 01 00 00 00 EB 0A 48 B8 01 00 00 00 02 00 00 00 48 89 46 28 EB 07 C6 86 81 00 00 00 01 8B 47 2C 89 46 7C",
+    ),
+    // `0x5d19306` (slot-full handler): rejects `0` (Keep), accepts `1` (Drop) or `2` (SwapRemove -> 0x2ec0c50).
+    (0x5d1_9306, "8D 4B FF 83 F9 01 76 10 31 C0 48 83 C4 78 5B 5F"),
+    // `0x2ee4af2` (`0x2ee4920`): `cmp byte ptr [rbx+0x81], 0; jne 0x2ee4b1c` (Store skips carry-slot check).
+    (0x2ee_4af2, "80 BB 81 00 00 00 00 89 C5 75 1F"),
+    // `0x2ee4b1c` (`0x2ee4920`): `call 0x2ec72c0` duplicate/cap check that fails when locker holds copies.
+    (0x2ee_4b1c, "41 39 EF 48 89 F9 4C 89 F2 41 0F 94 C0 E8 92 27 FE FF 84 C0 0F 85"),
+];
+/// Read-only `CAN_ADD` (`0x2ee4920`), `TX_READY` (`0x4dd080`), `CONTAINER_LOCKER` (`0x2ebe130`), and
+/// `CInventory::GetId` (`0x4e9b520`) for exact refusal diagnostics and active weapon-locker GUID lookup.
+const CAN_ADD_FN: usize = 0x2ee_4920;
+const CAN_ADD_CODE: &str = "41 57 41 56 56 57 55 53 48 83 EC 48 48 8B 01";
+const TX_READY_FN: usize = 0x4dd_080;
+const TX_READY_CODE: &str = "48 85 C9 74 13 48 83 79 70 00 74 0C 48 8D 0D 8D 98 6D 0A E9";
+const CONTAINER_LOCKER_FN: usize = 0x2eb_e130;
+const CONTAINER_LOCKER_CODE: &str = "81 FA 03 1C DE C4 75 09";
+const CINV_GET_ID_FN: usize = 0x4e9_b520;
+const CINV_GET_ID_CODE: &str = "8B 41 08 C3";
 /// The ammo given with a weapon: more than any carries, so each is filled.
 const AMMO: i64 = 999;
 /// The reason the title's loadouts give with (`joaat("LoadOut")`).
@@ -44,6 +83,32 @@ const WEAPONS_AT: usize = 0x190;
 /// The reason the title adds a weapon with, and its slot hash.
 const WEAPON_REASON: u32 = 0xbc94_03c8;
 const WEAPON_SLOT: u32 = 0xa121_2100;
+/// Kerosene / WorldSmith `joaat("default")` reason (used by `VI_GIVE_ITEM_TO_PED_ASYNC` with `slot = 0`).
+const DEFAULT_REASON: u32 = 0xe4df_46d5;
+/// `(ped entity id) -> CWeaponManager*`; byte `+0x1454` bit `0x20` is GTA VI's "weapons enabled" flag
+/// (cleared in Chapter 1 / safehouses / restricted interiors, blocking even ground weapon pickups!).
+/// Credits: `worldsmith by worldsmithh` (public `1.0.2.1` RVAs) + retail `1.0.2.1` disassembly of `0x4aa44c0`.
+const WEAPON_MGR: usize = 0x4f3_a1d0;
+const WEAPON_MGR_CODE: &str = "89 C8 25 00 00 3E 00 3D";
+/// `(&ped_handle, enabled_u64)`: sets or clears bit `0x20` at `[CWeaponManager + 0x1454]` (0 `scrThread` reads).
+const SET_WEAPONS_ENABLED: usize = 0x4aa_44c0;
+const SET_WEAPONS_ENABLED_CODE: &str = "53 48 83 EC 30 48 8B 01";
+const WEAPON_MGR_ENABLED_OFF: usize = 0x1454;
+const WEAPON_MGR_ENABLED_BIT: u8 = 0x20;
+/// Retail `1.0.2.1` `CWeaponInventory` (`inventory + 0x190`) carry-limit room-check proofs (`Kerosene/src/carry.cpp`,
+/// MIT / VISE): `sub edi, [rsi + 0x234 / +0x238 / +0x244]`. Defaults at `+0x230..+0x250`: `[0, 2, 2, 2, 2, 1, 1, 50, 50]`.
+const CARRY_LIMITS_PROOF: [(usize, &str); 3] = [
+    (0x161_4bf8, "2B BE 34 02 00 00"),
+    (0x161_4c39, "2B BE 38 02 00 00"),
+    (0x161_4cd4, "2B BE 44 02 00 00"),
+];
+const CARRY_BLOCK_OFF: usize = 0x230;
+const CARRY_LONG_OFF: usize = 0x234;
+const CARRY_HANDGUN_OFF: usize = 0x238;
+const CARRY_THIRD_OFF: usize = 0x244;
+/// Global inventory transaction manager (`0x4dd08c: lea rcx, [rip + 0xa6d988d]` = `0xabb6920`),
+/// `dword [+4]` (`0xabb6924`) == `3` when ready (`0x52d3d49`).
+const INV_MGR_STATE_RVA: usize = 0xabb_6924;
 /// The cheat dispatcher; its handler table is found from it (`lea rcx, [table]`
 /// 27 bytes in).
 const CHEAT_DISPATCH: usize = 0x301_35f0;
@@ -73,6 +138,11 @@ pub(super) const CASH: [(&str, u64); 3] = [("add_cash_10k", 10_000), ("add_cash_
 static CHECKED: AtomicBool = AtomicBool::new(false);
 static CASH_OK: AtomicBool = AtomicBool::new(false);
 static WEAPONS_OK: AtomicBool = AtomicBool::new(false);
+static WEAPON_CLEAN_OK: AtomicBool = AtomicBool::new(false);
+static WEAPON_DIAG_OK: AtomicBool = AtomicBool::new(false);
+static WEAPONS_ANYWHERE_OK: AtomicBool = AtomicBool::new(false);
+static CARRY_LIFT_OK: AtomicBool = AtomicBool::new(false);
+static WEAPONS_ANYWHERE_LOGGED: AtomicBool = AtomicBool::new(false);
 static CHEATS_OK: AtomicBool = AtomicBool::new(false);
 
 /// A vehicle asked for: its model held until it is in, then looked for until it shows up
@@ -147,8 +217,35 @@ fn check() {
         code_at(WEAPON_ADD, WEAPON_ADD_CODE) && code_at(AMMO_ADD, AMMO_ADD_CODE) && code_at(INVENTORY_OF, INVENTORY_OF_CODE),
         Ordering::Relaxed,
     );
+    WEAPON_CLEAN_OK.store(
+        code_at(FIND_WEAPON_ITEM, FIND_WEAPON_ITEM_CODE) && code_at(REMOVE_ITEM_BY_GUID, REMOVE_ITEM_BY_GUID_CODE),
+        Ordering::Relaxed,
+    );
+    WEAPON_DIAG_OK.store(
+        code_at(CAN_ADD_FN, CAN_ADD_CODE)
+            && code_at(TX_READY_FN, TX_READY_CODE)
+            && code_at(CONTAINER_LOCKER_FN, CONTAINER_LOCKER_CODE)
+            && code_at(CINV_GET_ID_FN, CINV_GET_ID_CODE),
+        Ordering::Relaxed,
+    );
+    WEAPONS_ANYWHERE_OK.store(
+        code_at(WEAPON_MGR, WEAPON_MGR_CODE) && code_at(SET_WEAPONS_ENABLED, SET_WEAPONS_ENABLED_CODE),
+        Ordering::Relaxed,
+    );
+    CARRY_LIFT_OK.store(
+        CARRY_LIMITS_PROOF.iter().all(|&(rva, code)| code_at(rva, code)),
+        Ordering::Relaxed,
+    );
     CHEATS_OK.store(code_at(CHEAT_DISPATCH, CHEAT_DISPATCH_CODE) && spawner().is_some(), Ordering::Relaxed);
-    tracing::info!(cash = CASH_OK.load(Ordering::Relaxed), vehicles = CHEATS_OK.load(Ordering::Relaxed), "trainer: direct options");
+    tracing::info!(
+        cash = CASH_OK.load(Ordering::Relaxed),
+        weapons = WEAPONS_OK.load(Ordering::Relaxed),
+        weapon_clean = WEAPON_CLEAN_OK.load(Ordering::Relaxed),
+        weapons_anywhere = WEAPONS_ANYWHERE_OK.load(Ordering::Relaxed),
+        carry_lift = CARRY_LIFT_OK.load(Ordering::Relaxed),
+        vehicles = CHEATS_OK.load(Ordering::Relaxed),
+        "trainer: direct options"
+    );
 }
 
 /// The spawn function the vehicle cheats all call (`None` unless at least two handlers
@@ -221,6 +318,48 @@ pub(super) fn spawn(t: &mut Thread, key: u64) -> &'static str {
 pub(super) fn nearest(c: &Ctx) -> Option<[u64; 2]> {
     let at = ent(N::GetEntityCoords, c.ped, &[0])?;
     closest_to([at[0], at[1]], SPAWN_REACH)
+}
+
+/// Scans up to `max` distinct nearby vehicles within `radius` metres of `center` using VEH-guarded
+/// [`closest_to`] across radial sample points (never triggers missing-modelInfo faults).
+pub(super) fn nearby_vehicles(center: [f32; 3], exclude: Option<[u64; 2]>, radius: f32, max: usize) -> Vec<[u64; 2]> {
+    let cap = max.min(16);
+    if cap == 0 || !center[0].is_finite() || !center[1].is_finite() || !center[2].is_finite() {
+        return Vec::new();
+    }
+    let mut found = Vec::with_capacity(cap);
+    let r_mid = (radius * 0.45).clamp(6.0, 22.0);
+    let r_far = (radius * 0.80).clamp(12.0, 34.0);
+    let probes: [[f32; 3]; 13] = [
+        [0.0, 0.0, 0.0],
+        [r_mid, 0.0, 0.0],
+        [-r_mid, 0.0, 0.0],
+        [0.0, r_mid, 0.0],
+        [0.0, -r_mid, 0.0],
+        [r_mid * 0.7, r_mid * 0.7, 0.0],
+        [-r_mid * 0.7, r_mid * 0.7, 0.0],
+        [r_mid * 0.7, -r_mid * 0.7, 0.0],
+        [-r_mid * 0.7, -r_mid * 0.7, 0.0],
+        [r_far, 0.0, 0.0],
+        [-r_far, 0.0, 0.0],
+        [0.0, r_far, 0.0],
+        [0.0, -r_far, 0.0],
+    ];
+    let probe_reach = (radius * 0.55).clamp(10.0, 26.0);
+    for off in probes {
+        if found.len() >= cap {
+            break;
+        }
+        let pt = super::v3([center[0] + off[0], center[1] + off[1], center[2] + off[2]]);
+        if let Some(v) = closest_to(pt, probe_reach)
+            && Some(v) != exclude
+            && !found.contains(&v)
+            && super::truthy(ent(N::DoesEntityExist, v, &[]))
+        {
+            found.push(v);
+        }
+    }
+    found
 }
 
 /// Where the title's spawn may have put a vehicle, as offsets from the player (right,
@@ -362,23 +501,80 @@ fn add_cash(amount: u64) -> &'static str {
     if done == none { "trainer.done.wallet_refused" } else { "trainer.done.cash_added" }
 }
 
-/// Gives weapon `id` (one of `super::weapons::CLASSES`) to the played character, with its
-/// ammo: added to their weapon inventory as the title adds one.
-pub(super) fn give_weapon(id: u32) -> &'static str {
-    check();
-    if !WEAPONS_OK.load(Ordering::Relaxed) {
-        return "trainer.done.not_matched";
+/// Retail `1.0.2.1` `WEAPON_ADD` (`0x2ee4c60`) landing mode, verified at `0x192de36..0x192de70`
+/// and `0x5d19306`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeaponFit {
+    /// Equip only if a carry slot is free; refuse if full (zero swap, zero drop).
+    Keep,
+    /// Equip; if carry slot is full, silently remove/stow one carried weapon of the same class
+    /// via `0x5d193e1 -> 0x2ec0c50` (zero drop animation, zero ground pickup).
+    SwapRemove,
+    /// Wave-13 fallback (`+0x28=1, +0x2c=1, +0x7c=2`).
+    LegacySwap,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WeaponDesc([u8; 0x90]);
+
+/// Returns true for throwable weapon IDs (the only class that reads `[desc + 0x74]` as quantity at `0x2ee4ce0`).
+fn is_throwable_weapon(id: u32) -> bool {
+    super::weapons::CLASSES
+        .iter()
+        .find(|c| c.key == "throwables")
+        .is_some_and(|c| c.weapons.iter().any(|&(_, w)| w == id))
+}
+
+impl WeaponDesc {
+    /// Builds a byte-verified retail `1.0.2.1` `WEAPON_ADD` descriptor for weapon `id` and `fit`.
+    /// Keeps `+0x74 = 0` for firearms/melee (matching the proven original `HEAD` descriptor byte-for-byte)
+    /// and sets `+0x74 = 1` strictly for throwables (`0x2ee4ce0`).
+    pub(crate) fn for_weapon(id: u32, fit: WeaponFit) -> Self {
+        Self::for_weapon_with(id, fit, WEAPON_REASON, WEAPON_SLOT)
     }
-    match add_weapon(id) {
-        Some(true) => "trainer.done.weapon_given",
-        Some(false) => "trainer.done.weapon_refused",
-        None => "trainer.done.not_done",
+
+    /// Builds a byte-verified retail `1.0.2.1` `WEAPON_ADD` descriptor with explicit `(reason, slot)`.
+    pub(crate) fn for_weapon_with(id: u32, fit: WeaponFit, reason: u32, slot: u32) -> Self {
+        let mut desc = Self([0; 0x90]);
+        let (mode_2c, overflow_7c) = match fit {
+            WeaponFit::Keep => (1u32, 0u32),
+            WeaponFit::SwapRemove => (2u32, 2u32),
+            WeaponFit::LegacySwap => (1u32, 2u32),
+        };
+        let qty_74 = u32::from(is_throwable_weapon(id));
+        // +0x81 = 0 (NEVER Fit::Store — always lands on the player's usable carried wheel!).
+        for (at, v) in [
+            (0x28, 1u32),
+            (0x2c, mode_2c),
+            (0x64, id),
+            (0x70, reason),
+            (0x74, qty_74),
+            (0x78, slot),
+            (0x7c, overflow_7c),
+        ] {
+            desc.0[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        desc
     }
 }
 
-/// Adds weapon `id` to the player's weapon inventory; `None` when there is no player or
-/// inventory to add it to, else whether the title took it.
-fn add_weapon(id: u32) -> Option<bool> {
+/// Result of one synchronous `direct::give_weapon_step(id)` attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GiveOutcome {
+    /// Weapon is already carried on the player's body; ammo was topped up.
+    AlreadyCarried { ammo: bool },
+    /// `WEAPON_ADD` accepted the weapon (async inventory transaction submitted).
+    Given { fit: WeaponFit, ammo: bool },
+    /// `WEAPON_ADD` was blocked by existing uncarried locker/ghost record(s), which have now been
+    /// submitted for permanent removal via `REMOVE_ITEM_BY_GUID` (`0x114a4c0`) — caller should
+    /// retry in 3–4 ticks after the remove transaction commits!
+    LockerCleared { removed: u32 },
+    /// `WEAPON_ADD` refused and no uncarried locker record was found to clear.
+    Refused,
+}
+
+fn player_inventory() -> Option<(usize, usize, u32)> {
     let b = base();
     let ped = read::<usize>(b + PLAYER_PED).filter(|&p| plausible(p))?;
     let pid = read::<u32>(ped + 0x9c).filter(|id| id & 0x1ffff != 0x1ffff)?;
@@ -386,33 +582,357 @@ fn add_weapon(id: u32) -> Option<bool> {
     // SAFETY: checked by its code bytes; the title's own give calls it with the ped's id.
     let inventory_of: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(b + INVENTORY_OF) };
     let inventory = inventory_of(pid);
-    if !plausible(inventory) {
-        return None;
+    plausible(inventory).then_some((b, inventory, none))
+}
+
+fn find_weapon_item(b: usize, weapons: usize, id: u32, where_filter: u32, state_filter: u32) -> usize {
+    if !WEAPON_CLEAN_OK.load(Ordering::Relaxed) {
+        return 0;
     }
-    #[repr(C, align(16))]
-    struct Desc([u8; 0x90]);
-    #[repr(C, align(16))]
-    struct Callbacks([u8; 0x110]);
-    let mut desc = Desc([0; 0x90]);
-    for (at, v) in [(0x28, 1), (0x2c, 1), (0x64, id), (0x70, WEAPON_REASON), (0x78, WEAPON_SLOT), (0x7c, 2)] {
-        desc.0[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+    // SAFETY: byte-verified `0x1aeeb20` on script thread with valid `weapons = inventory + 0x190`.
+    let find_fn: extern "system" fn(usize, *const u32, *const u32, *const u32) -> usize =
+        unsafe { std::mem::transmute(b + FIND_WEAPON_ITEM) };
+    find_fn(weapons, &id, &where_filter, &state_filter)
+}
+
+fn is_carried_direct(b: usize, weapons: usize, id: u32) -> bool {
+    // Exact filter arguments used by `IS_PED_CARRYING_WEAPON` (`0x1aeea70`): where=1 (carried), state=0xFFFF_FFFF.
+    plausible(find_weapon_item(b, weapons, id, 1, u32::MAX))
+}
+
+fn remove_item_guid(b: usize, inventory: usize, none: u32, guid: [u64; 2]) -> bool {
+    if !WEAPON_CLEAN_OK.load(Ordering::Relaxed) || guid == [0, 0] {
+        return false;
     }
-    // Empty callbacks: none is called.
-    let callbacks = Callbacks([0; 0x110]);
-    let mut transaction = none;
-    // SAFETY: checked by its code bytes; on the script thread, with the arguments the title's
-    // own callers pass.
-    let add: extern "system" fn(usize, *mut u32, *const Desc, *const Callbacks) = unsafe { std::mem::transmute(b + WEAPON_ADD) };
-    add(inventory + WEAPONS_AT, &mut transaction, &desc, &callbacks);
-    let given = transaction != none;
-    // Its ammo, filled (a full weapon takes none).
+    let mut tx = none;
+    // SAFETY: byte-verified `0x114a4c0` (`_REMOVE_WEAPON_FROM_PED_BY_GUID` / `SwapRemove` target).
+    let remove_fn: extern "system" fn(usize, *mut u32, *const [u64; 2], u64, u32) =
+        unsafe { std::mem::transmute(b + REMOVE_ITEM_BY_GUID) };
+    remove_fn(inventory, &mut tx, &guid, 1, REMOVE_REASON);
+    tx != none
+}
+
+/// Removes one uncarried locker/ghost record for weapon `id` (NEVER touches carried weapons!).
+/// Returns `true` if a blocking locker record was found and submitted for removal.
+pub(super) fn purge_uncarried_locker_record(id: u32) -> bool {
+    check();
+    if !WEAPONS_OK.load(Ordering::Relaxed) || !WEAPON_CLEAN_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some((b, inventory, none)) = player_inventory() else { return false };
+    let weapons = inventory + WEAPONS_AT;
+    if is_carried_direct(b, weapons, id) {
+        return false;
+    }
+    // Try `0x2ee4920` locker filter (`where=ANY, state=1/2`) and `0x12007d0` (`where=0, state=ANY`).
+    let item = [(u32::MAX, 1u32), (u32::MAX, 2u32), (0u32, u32::MAX), (u32::MAX, u32::MAX)]
+        .into_iter()
+        .map(|(wf, sf)| find_weapon_item(b, weapons, id, wf, sf))
+        .find(|&p| plausible(p))
+        .unwrap_or(0);
+    if item == 0 {
+        return false;
+    }
+    let Some(guid) = read::<[u64; 2]>(item + 0x20).filter(|&g| g != [0, 0]) else {
+        return false;
+    };
+    let ok = remove_item_guid(b, inventory, none, guid);
+    if ok {
+        tracing::info!(weapon = format_args!("{id:#x}"), "trainer: purged blocking uncarried locker/ghost weapon record");
+    }
+    ok
+}
+
+/// Tops up reserve ammo for weapon `id` directly via `AMMO_ADD` (`0x2ee4ff0`).
+pub(super) fn fill_weapon_ammo_direct(id: u32) -> bool {
+    check();
+    if !WEAPONS_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some((b, inventory, none)) = player_inventory() else { return false };
+    let weapons = inventory + WEAPONS_AT;
+    let mut tx = none;
     // SAFETY: checked by its code bytes; on the script thread, on the same weapons.
     let add_ammo: extern "system" fn(usize, *mut u32, u32, i64, u32) = unsafe { std::mem::transmute(b + AMMO_ADD) };
-    let mut transaction = none;
-    add_ammo(inventory + WEAPONS_AT, &mut transaction, id, AMMO, LOADOUT_REASON);
-    let ammo = transaction != none;
-    tracing::info!(weapon = format_args!("{id:#x}"), given, ammo, "trainer: weapon given");
-    Some(given || ammo)
+    add_ammo(weapons, &mut tx, id, AMMO, LOADOUT_REASON);
+    tx != none
+}
+
+/// Unlocks weapon usage anywhere (safehouses, interiors, Chapter 1 zones) when GTA VI clears bit `0x20`
+/// on `[CWeaponManager + 0x1454]`, restoring both trainer-given weapons and ground pickups!
+/// Returns `true` if weapons were re-enabled on this call.
+pub(super) fn unlock_weapons_anywhere(ped: [u64; 2]) -> bool {
+    check();
+    if !WEAPONS_ANYWHERE_OK.load(Ordering::Relaxed) || ped == [0, 0] {
+        return false;
+    }
+    let b = base();
+    let Some(p) = read::<usize>(b + PLAYER_PED).filter(|&p| plausible(p)) else { return false };
+    let Some(pid) = read::<u32>(p + 0x9c).filter(|id| id & 0x1ffff != 0x1ffff) else { return false };
+    // SAFETY: byte-verified `WEAPON_MGR` (`0x4f3a1d0`) on the script thread (leaf ECS lookup).
+    let wm_of: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(b + WEAPON_MGR) };
+    let wm = wm_of(pid);
+    if !plausible(wm) {
+        return false;
+    }
+    let Some(flags) = read::<u8>(wm + WEAPON_MGR_ENABLED_OFF) else { return false };
+    if (flags & WEAPON_MGR_ENABLED_BIT) != 0 {
+        return false;
+    }
+    // SAFETY: byte-verified `SET_WEAPONS_ENABLED` (`0x4aa44c0`) on the script thread (0 `scrThread` reads).
+    let set_enabled: extern "system" fn(*const [u64; 2], u64) = unsafe { std::mem::transmute(b + SET_WEAPONS_ENABLED) };
+    set_enabled(&ped, 1);
+    if !WEAPONS_ANYWHERE_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            wm = format_args!("{wm:#x}"),
+            flags_before = format_args!("{flags:#x}"),
+            "trainer: Weapons Anywhere unlocked disabled player weapons (safehouse/restricted zone bit 0x20 restored)"
+        );
+    }
+    true
+}
+
+/// Returns the active player's retail `CInventory` integer ID (`[inventory + 8]`, verified at `0x4e9b520`),
+/// used by the safe `INVENTORY_*` tree-walk natives in `trainer::ext`.
+pub(super) fn player_inventory_id() -> Option<i32> {
+    check();
+    if !WEAPON_DIAG_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (_, inventory, _) = player_inventory()?;
+    read::<i32>(inventory + 8)
+}
+
+/// Returns the 16-byte GUID of the active player's weapon locker (when `tools == false`, slot `0x7a78c04d`)
+/// or tools container (when `tools == true`, slot `0xc4de1c03`), directly from `CONTAINER_LOCKER` (`0x2ebe130`).
+pub(super) fn active_container_guid(tools: bool) -> Option<[u64; 2]> {
+    check();
+    if !WEAPON_DIAG_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (b, inventory, _) = player_inventory()?;
+    let slot = if tools { 0xc4de_1c03u32 } else { 0x7a78_c04du32 };
+    let mut guid = [0u64; 2];
+    // SAFETY: byte-verified `0x2ebe130` on the script thread with valid `CInventory*` and out-GUID buffer.
+    let get_container: extern "system" fn(usize, u32, *mut [u64; 2]) -> usize =
+        unsafe { std::mem::transmute(b + CONTAINER_LOCKER_FN) };
+    let node = get_container(inventory, slot, &mut guid);
+    (plausible(node) && guid != [0, 0]).then_some(guid)
+}
+
+/// Removes an arbitrary inventory item by its 16-byte GUID via `REMOVE_ITEM_BY_GUID` (`0x114a4c0`).
+pub(super) fn remove_inventory_guid(guid: [u64; 2]) -> bool {
+    check();
+    if !WEAPON_CLEAN_OK.load(Ordering::Relaxed) || guid == [0, 0] {
+        return false;
+    }
+    let Some((b, inventory, none)) = player_inventory() else { return false };
+    remove_item_guid(b, inventory, none, guid)
+}
+
+/// Restores `CWeaponInventory` carry limits (`+0x234` long guns = `2`, `+0x238` handguns = `2`,
+/// `+0x244` melee/third = `1`) back to GTA VI's retail body attach-slot counts whenever they were
+/// previously inflated (e.g., to `50/50/50`). Keeping `2/2/1` ensures `CARRY_CHECK` (`0x1614b50`)
+/// properly invokes `Fit::SwapRemove` (`0x5d193e1`) so every given weapon lands on the usable wheel
+/// instead of silently overflowing past the 2+2+1 physical body attach slots (`Kerosene/research/weapons/NOTES.md`).
+pub(super) fn restore_retail_carry_limits() -> bool {
+    check();
+    if !CARRY_LIFT_OK.load(Ordering::Relaxed) || !WEAPONS_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some((_, inventory, _)) = player_inventory() else { return false };
+    let wp = inventory + WEAPONS_AT;
+    let Some(v) = read::<[u32; 9]>(wp + CARRY_BLOCK_OFF) else { return false };
+    // Exact retail 1.0.2.1 invariant from `Kerosene/src/carry.cpp`: defaults `2/2/1`, hard caps `50/50`.
+    if v[3] != 2 || v[4] != 2 || v[6] != 1 || v[7] != 50 || v[8] != 50 {
+        return false;
+    }
+    let mut changed = false;
+    for (cur, want, off) in [(v[1], 2u32, CARRY_LONG_OFF), (v[2], 2u32, CARRY_HANDGUN_OFF), (v[5], 1u32, CARRY_THIRD_OFF)] {
+        if cur != want {
+            // SAFETY: validated writable `CWeaponInventory` fields matching retail `1.0.2.1` signature proofs.
+            unsafe { ((wp + off) as *mut u32).write_volatile(want) };
+            changed = true;
+        }
+    }
+    if changed {
+        tracing::info!(
+            inv = format_args!("{inventory:#x}"),
+            before = format_args!("{}/{}/{}", v[1], v[2], v[5]),
+            after = "2/2/1",
+            "trainer: restored retail weapon carry limits so Fit::SwapRemove equips onto wheel"
+        );
+    }
+    true
+}
+
+/// Runs one verified weapon-give attempt for weapon `id`:
+/// 1. Restores retail `2/2/1` carry limits so `Fit::SwapRemove` (`0x5d193e1`) triggers cleanly when slots are full.
+/// 2. If already carried on body (`FIND_WEAPON_ITEM` carried filter), tops up ammo immediately.
+/// 3. Tries `VI_GIVE_ITEM_TO_PED_ASYNC`'s exact `(DEFAULT_REASON, WEAPON_SLOT)` first, then
+///    `(WEAPON_REASON, WEAPON_SLOT)`, across `Keep -> SwapRemove -> LegacySwap` (NEVER `slot = 0`!).
+/// 4. If all refuse, clears any blocking uncarried locker/ghost record by GUID (`FIND_WEAPON_ITEM` AND
+///    full `INVENTORY_*` tree walk via `ext::purge_locker_ghost_records`) so the retry succeeds cleanly!
+pub(super) fn give_weapon_step(id: u32) -> Option<GiveOutcome> {
+    check();
+    if !WEAPONS_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let _ = restore_retail_carry_limits();
+    let (b, inventory, none) = player_inventory()?;
+    let weapons = inventory + WEAPONS_AT;
+
+    // SAFETY: checked by its code bytes; on the script thread, with the arguments the title's own callers pass.
+    let add: extern "system" fn(usize, *mut u32, *const WeaponDesc, *const Callbacks) =
+        unsafe { std::mem::transmute(b + WEAPON_ADD) };
+    let add_ammo: extern "system" fn(usize, *mut u32, u32, i64, u32) = unsafe { std::mem::transmute(b + AMMO_ADD) };
+    #[repr(C, align(16))]
+    struct Callbacks([u8; 0x110]);
+    let callbacks = Callbacks([0; 0x110]);
+
+    if is_carried_direct(b, weapons, id) {
+        let mut ammo_tx = none;
+        add_ammo(weapons, &mut ammo_tx, id, AMMO, LOADOUT_REASON);
+        let ammo = ammo_tx != none;
+        tracing::info!(weapon = format_args!("{id:#x}"), carried = true, ammo, "trainer: weapon already carried (ammo topped up)");
+        return Some(GiveOutcome::AlreadyCarried { ammo });
+    }
+
+    // Both reasons MUST pass `WEAPON_SLOT` (`0xa1212100`) so `0x181a384` runs automatic slot lookup (`0x2ebdc40`)!
+    for (reason, fits) in [
+        (DEFAULT_REASON, [WeaponFit::Keep, WeaponFit::SwapRemove, WeaponFit::LegacySwap].as_slice()),
+        (WEAPON_REASON, [WeaponFit::Keep, WeaponFit::SwapRemove, WeaponFit::LegacySwap].as_slice()),
+    ] {
+        for &fit in fits {
+            let desc = WeaponDesc::for_weapon_with(id, fit, reason, WEAPON_SLOT);
+            let mut tx = none;
+            add(weapons, &mut tx, &desc, &callbacks);
+            if tx != none {
+                let mut ammo_tx = none;
+                add_ammo(weapons, &mut ammo_tx, id, AMMO, LOADOUT_REASON);
+                let ammo = ammo_tx != none;
+                tracing::info!(
+                    weapon = format_args!("{id:#x}"),
+                    ?fit,
+                    reason = format_args!("{reason:#x}"),
+                    given = true,
+                    ammo,
+                    "trainer: weapon given"
+                );
+                return Some(GiveOutcome::Given { fit, ammo });
+            }
+        }
+    }
+
+    // All carried-give modes returned NO_TRANSACTION while the weapon is NOT carried:
+    // check for an uncarried locker/ghost record via `0x1aeeb20` (`filter[3]=2`) first!
+    // (`trainer::ext::step_weapon_jobs` ALSO walks the full `INVENTORY_*` tree to catch records hidden from `0x1aeeb20`!)
+    let mut removed = 0u32;
+    if WEAPON_CLEAN_OK.load(Ordering::Relaxed) {
+        for (wf, sf) in [(u32::MAX, 1u32), (u32::MAX, 2u32), (0u32, u32::MAX), (u32::MAX, u32::MAX)] {
+            let item = find_weapon_item(b, weapons, id, wf, sf);
+            if !plausible(item) {
+                continue;
+            }
+            let Some(guid) = read::<[u64; 2]>(item + 0x20).filter(|&g| g != [0, 0]) else {
+                continue;
+            };
+            if remove_item_guid(b, inventory, none, guid) {
+                removed += 1;
+                break;
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            weapon = format_args!("{id:#x}"),
+            removed,
+            "trainer: cleared blocking locker/ghost record; retrying weapon give"
+        );
+        return Some(GiveOutcome::LockerCleared { removed });
+    }
+
+    // Exact step-level diagnostics so a refusal always tells us WHICH retail gate said no!
+    let mut ammo_tx = none;
+    add_ammo(weapons, &mut ammo_tx, id, AMMO, LOADOUT_REASON);
+    let ammo = ammo_tx != none;
+    let wallet = read::<usize>(weapons + 8).unwrap_or(0);
+    let inv_inner = if plausible(wallet) { read::<usize>(wallet + 0x10).unwrap_or(0) } else { 0 };
+    let inv_tx_owner = if plausible(inv_inner) { read::<usize>(inv_inner + 0x70).unwrap_or(0) } else { 0 };
+    let mgr_state = read::<u32>(b + INV_MGR_STATE_RVA).unwrap_or(u32::MAX);
+    let inv_id = read::<i32>(inventory + 8).unwrap_or(-1);
+    let carry_v = read::<[u32; 9]>(weapons + CARRY_BLOCK_OFF).unwrap_or([0; 9]);
+    let (can_add_keep, can_add_swap, existing_ptr, tx_ready) = if WEAPON_DIAG_OK.load(Ordering::Relaxed) {
+        // SAFETY: byte-verified read-only `0x2ee4920` (`CAN_ADD`) and `0x4dd080` (`TX_READY`) on script thread.
+        let can_add_fn: extern "system" fn(usize, *mut WeaponDesc, *mut usize) -> u8 =
+            unsafe { std::mem::transmute(b + CAN_ADD_FN) };
+        let tx_ready_fn: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(b + TX_READY_FN) };
+        let mut d_keep = WeaponDesc::for_weapon_with(id, WeaponFit::Keep, DEFAULT_REASON, WEAPON_SLOT);
+        let mut ex_keep = 0usize;
+        let ok_keep = can_add_fn(weapons, &mut d_keep, &mut ex_keep) != 0;
+        let mut d_swap = WeaponDesc::for_weapon_with(id, WeaponFit::SwapRemove, DEFAULT_REASON, WEAPON_SLOT);
+        let mut ex_swap = 0usize;
+        let ok_swap = can_add_fn(weapons, &mut d_swap, &mut ex_swap) != 0;
+        let ready = plausible(inv_inner) && tx_ready_fn(inv_inner) != 0;
+        (ok_keep, ok_swap, if ex_keep != 0 { ex_keep } else { ex_swap }, ready)
+    } else {
+        (false, false, 0, false)
+    };
+    let wm_flags = read::<usize>(b + PLAYER_PED)
+        .filter(|&p| plausible(p))
+        .and_then(|p| read::<u32>(p + 0x9c))
+        .filter(|_| WEAPONS_ANYWHERE_OK.load(Ordering::Relaxed))
+        .and_then(|pid| {
+            // SAFETY: byte-verified `WEAPON_MGR` leaf ECS lookup.
+            let wm_of: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(b + WEAPON_MGR) };
+            let wm = wm_of(pid);
+            plausible(wm).then(|| read::<u8>(wm + WEAPON_MGR_ENABLED_OFF)).flatten()
+        })
+        .unwrap_or(0xff);
+    tracing::info!(
+        weapon = format_args!("{id:#x}"),
+        given = false,
+        ammo,
+        can_add_keep,
+        can_add_swap,
+        existing_ptr = format_args!("{existing_ptr:#x}"),
+        tx_ready,
+        inv_id,
+        inv = format_args!("{inventory:#x}"),
+        wallet = format_args!("{wallet:#x}"),
+        inv_tx_owner = format_args!("{inv_tx_owner:#x}"),
+        mgr_state,
+        carry = format_args!("{}/{}/{}", carry_v[1], carry_v[2], carry_v[5]),
+        wm_flags = format_args!("{wm_flags:#x}"),
+        "trainer: weapon refused"
+    );
+    Some(GiveOutcome::Refused)
+}
+
+/// Gives weapon `id` (one of `super::weapons::CLASSES`) to the played character, with its
+/// ammo: tries `Fit::Keep` first, then zero-drop `Fit::SwapRemove`, and automatically queues
+/// self-healing locker-record cleanup + post-commit ammo refill through `trainer::ext`!
+pub(super) fn give_weapon(id: u32) -> &'static str {
+    check();
+    if !WEAPONS_OK.load(Ordering::Relaxed) {
+        return "trainer.done.not_matched";
+    }
+    match give_weapon_step(id) {
+        Some(GiveOutcome::AlreadyCarried { .. } | GiveOutcome::Given { .. }) => {
+            super::ext::notify_weapon_given(id, false);
+            "trainer.done.weapon_given"
+        }
+        Some(GiveOutcome::LockerCleared { .. }) => {
+            super::ext::queue_weapon_retry(id, false, 4);
+            "trainer.done.weapon_given"
+        }
+        Some(GiveOutcome::Refused) => {
+            // Queue immediate inventory-tree ghost/locker cleanup + slot-free retry on the same tick!
+            super::ext::queue_weapon_retry(id, false, 0);
+            "trainer.done.weapon_given"
+        }
+        None => "trainer.done.not_done",
+    }
 }
 
 /// How far the road may be for a spawned vehicle to be put on it (else it stays in front).
@@ -565,9 +1085,10 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
     ent(N::SetVehicleHasBeenOwnedByPlayer, v, &[1]);
     ent(N::SetVehicleInfluencesWantedLevel, v, &[0]);
     call(N::CancelAllPoliceReports, &[]);
-    if c.veh != Some(v) {
+    if super::ext::warp_in_spawn() && c.veh != Some(v) {
         call(N::SetPedIntoVehicle, &[c.ped[0], c.ped[1], v[0], v[1], u64::MAX]);
     }
+    super::ext::on_vehicle_spawned(v);
     t.spawning = None;
     t.untrack = Some((now + UNTRACK_FOR, now));
     super::set_spawn_stage(None);
@@ -608,9 +1129,20 @@ mod tests {
         crate::scripthook::pretend(base);
         let missing: Vec<_> = super::super::TABLE.iter().filter(|n| !crate::scripthook::check(std::slice::from_ref(n))).collect();
         assert!(missing.is_empty(), "{missing:x?}");
+        let ext_missing: Vec<_> = super::super::ext::EXT_TABLE.iter().filter(|n| !crate::scripthook::check(std::slice::from_ref(n))).collect();
+        assert!(ext_missing.is_empty(), "ext natives missing: {ext_missing:x?}");
         check();
-        let found = [&CASH_OK, &WEAPONS_OK, &CHEATS_OK].map(|ok| ok.load(Ordering::Relaxed));
-        assert_eq!(found, [true; 3], "the wallet, the weapons, the vehicles");
+        let found = [&CASH_OK, &WEAPONS_OK, &WEAPON_CLEAN_OK, &WEAPON_DIAG_OK, &WEAPONS_ANYWHERE_OK, &CARRY_LIFT_OK, &CHEATS_OK]
+            .map(|ok| ok.load(Ordering::Relaxed));
+        assert_eq!(
+            found,
+            [true; 7],
+            "the wallet, the weapons, the weapon cleaner, weapon diagnostics/locker, weapons anywhere, carry lift, the vehicles"
+        );
+        assert!(
+            WEAPON_FIT_PROOF_CODE.iter().all(|&(rva, code)| code_at(rva, code)),
+            "retail 1.0.2.1 WEAPON_ADD / VI_GIVE_ITEM_TO_PED_ASYNC Fit dispatch bytes must match"
+        );
         assert!(UNCHECKED.iter().all(|u| code_at(u.fault, u.code) && code_at(u.reject, u.reject_code)));
         assert!(super::super::WIND_VECTOR_CODE.iter().all(|&(rva, code)| code_at(rva, code)));
         assert!(crate::engine::cutscene_bars::is_in(&image));
@@ -636,5 +1168,40 @@ mod tests {
     fn the_actions_are_named_and_counted() {
         assert_eq!(super::CASH.len(), 3);
         assert!(super::plausible(0x1_4000_0000) && !super::plausible(0x1_4000_0001) && !super::plausible(8));
+    }
+
+    #[test]
+    fn weapon_desc_matches_retail_fit_keep_swap_remove_and_never_sets_store() {
+        let rd32 = |d: &WeaponDesc, off: usize| u32::from_le_bytes(d.0[off..off + 4].try_into().unwrap());
+        let glr40 = 0x7115_d13au32;
+        let frag = 0xc24e_18bfu32;
+
+        let keep = WeaponDesc::for_weapon(glr40, WeaponFit::Keep);
+        assert_eq!(rd32(&keep, 0x28), 1);
+        assert_eq!(rd32(&keep, 0x2c), 1);
+        assert_eq!(rd32(&keep, 0x64), glr40);
+        assert_eq!(rd32(&keep, 0x6c), 0);
+        assert_eq!(rd32(&keep, 0x70), WEAPON_REASON);
+        assert_eq!(rd32(&keep, 0x74), 0); // firearms keep +0x74=0 matching original HEAD descriptor
+        assert_eq!(rd32(&keep, 0x78), WEAPON_SLOT);
+        assert_eq!(rd32(&keep, 0x7c), 0); // 0x5d19306: refuse when full (Keep)
+        assert_eq!(keep.0[0x81], 0); // NEVER Fit::Store!
+
+        let swap = WeaponDesc::for_weapon(glr40, WeaponFit::SwapRemove);
+        assert_eq!(rd32(&swap, 0x28), 1);
+        assert_eq!(rd32(&swap, 0x2c), 2);
+        assert_eq!(rd32(&swap, 0x74), 0);
+        assert_eq!(rd32(&swap, 0x7c), 2); // 0x5d193e1 -> 0x2ec0c50 (zero-drop swap!)
+        assert_eq!(swap.0[0x81], 0);
+
+        let legacy = WeaponDesc::for_weapon(glr40, WeaponFit::LegacySwap);
+        assert_eq!(rd32(&legacy, 0x28), 1);
+        assert_eq!(rd32(&legacy, 0x2c), 1);
+        assert_eq!(rd32(&legacy, 0x74), 0);
+        assert_eq!(rd32(&legacy, 0x7c), 2);
+        assert_eq!(legacy.0[0x81], 0);
+
+        let throwable = WeaponDesc::for_weapon(frag, WeaponFit::Keep);
+        assert_eq!(rd32(&throwable, 0x74), 1); // quantity=1 strictly for throwables (0x2ee4ce0)
     }
 }

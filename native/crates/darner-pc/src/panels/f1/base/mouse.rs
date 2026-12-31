@@ -302,7 +302,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "screenshot",
         aliases: &["screen_shot"],
         label: "Screenshot",
-        about: "Saves a screenshot as a PNG in the screenshots folder inside the Darner folder (HDR is turned into SDR). Works with mouse and keyboard on or off. F12 by default.",
+        about: "Saves a screenshot as a PNG in the screenshots folder inside the Solstice folder (HDR is turned into SDR). Works with mouse and keyboard on or off. F12 by default.",
         default_text: "F12",
     },
     ControlMeta {
@@ -834,7 +834,7 @@ impl Profile {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Profile::Darner => "Darner (default)",
+            Profile::Darner => "Solstice (default)",
             Profile::Modern => "Modern PC",
             Profile::Classic => "Classic PC",
             Profile::Custom => "Custom",
@@ -1216,6 +1216,83 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
         return truekeys::set_mouse("vehicle_auto_center", mode.as_str());
     }
     mnk::set_vehicle_auto_center_mode(mode)
+}
+
+fn tk_f32(key: &str, default: f32, lo: f32, hi: f32) -> f32 {
+    truekeys::mouse(key)
+        .and_then(|text| text.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(default, |v| v.clamp(lo, hi))
+}
+
+fn set_tk_f32(key: &str, value: f32, lo: f32, hi: f32) -> Result<PathBuf, String> {
+    truekeys::set_mouse(key, &format!("{:.2}", value.clamp(lo, hi)))
+}
+
+fn tk_bool(key: &str, default: bool) -> bool {
+    truekeys::mouse(key).map_or(default, |text| {
+        matches!(text.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+    })
+}
+
+fn set_tk_bool(key: &str, on: bool) -> Result<PathBuf, String> {
+    truekeys::set_mouse(key, if on { "true" } else { "false" })
+}
+
+pub(crate) fn aim_sensitivity() -> f32 {
+    tk_f32("aim_sensitivity", 0.7, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn set_aim_sensitivity(times: f32) -> Result<PathBuf, String> {
+    set_tk_f32("aim_sensitivity", times, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn scope_sensitivity() -> f32 {
+    tk_f32("scope_sensitivity", 1.0, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn set_scope_sensitivity(times: f32) -> Result<PathBuf, String> {
+    set_tk_f32("scope_sensitivity", times, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn vehicle_sensitivity() -> f32 {
+    tk_f32("vehicle_sensitivity", 1.0, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn set_vehicle_sensitivity(times: f32) -> Result<PathBuf, String> {
+    set_tk_f32("vehicle_sensitivity", times, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn vertical_sensitivity() -> f32 {
+    tk_f32("vertical_sensitivity", 1.0, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn set_vertical_sensitivity(times: f32) -> Result<PathBuf, String> {
+    set_tk_f32("vertical_sensitivity", times, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn zoom_scale() -> bool {
+    tk_bool("zoom_scale", true)
+}
+
+pub(crate) fn set_zoom_scale(on: bool) -> Result<PathBuf, String> {
+    set_tk_bool("zoom_scale", on)
+}
+
+pub(crate) fn tk_wheel_sensitivity() -> f32 {
+    tk_f32("wheel_sensitivity", 1.0, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn set_tk_wheel_sensitivity(times: f32) -> Result<PathBuf, String> {
+    set_tk_f32("wheel_sensitivity", times, MIN_SENS, MAX_SENS)
+}
+
+pub(crate) fn phone_navigation_sensitivity() -> f32 {
+    tk_f32("phone_navigation_sensitivity", 0.0, 0.0, 4.0)
+}
+
+pub(crate) fn set_phone_navigation_sensitivity(sens: f32) -> Result<PathBuf, String> {
+    set_tk_f32("phone_navigation_sensitivity", sens, 0.0, 4.0)
 }
 
 /// The numbers of an unknown pad's buttons; none: its maker's layout.

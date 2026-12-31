@@ -16,11 +16,11 @@
 //! preload's lines, printed and logged, are also written to
 //! `<Darner folder>\logs\darner-preload-<time>-<pid>.log`, which a player can attach to a report.
 //!
-//! Drawn by hand with GDI in the colours, face and shapes of the F10 settings menu (`dmenu.rs`),
-//! so it needs no manifest and no common
-//! controls. It follows Windows' light or dark app theme, as the game window's title bar does
-//! (`darner_hle::modules::theme`): chosen when it opens, changed live when the system changes it.
-//! The F10 menu has only the dark look; the light one keeps the two accents.
+//! Drawn by hand with an anti-aliased DIB canvas + GDI text in the 2027 Solstice VI Obsidian Pro
+//! palette (`#07080A` canvas, `#0D0F14` elevated surface, crisp 1px translucent hairlines, refined
+//! warm-titanium/solar-gold + cool-ice accents, tabular monospace counters, tactile `scale(0.98)`
+//! pointer-down feedback, smooth `--ease-out` motion honoring Windows `SPI_GETCLIENTAREAANIMATION`).
+//! Needs no manifest and no common controls, and follows Windows' light or dark app theme live.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,8 @@ pub(crate) struct Look {
     pub(crate) check: bool,
     /// The load presets and the pause.
     pub(crate) controls: bool,
+    /// Keep the popup window hidden unless reported missing pipelines exceed this threshold (`0` = show immediately).
+    pub(crate) defer_until_missing: u64,
 }
 
 /// The preload's.
@@ -54,6 +56,7 @@ static PRELOAD: Look = Look {
     play_about: "preload.play_now_description",
     check: true,
     controls: true,
+    defer_until_missing: 0,
 };
 static LOOK: Mutex<&'static Look> = Mutex::new(&PRELOAD);
 
@@ -144,8 +147,22 @@ static RESUME: Mutex<String> = Mutex::new(String::new());
 static ENDED: AtomicBool = AtomicBool::new(false);
 /// 0: nothing chosen; 1: play now; 2: quit.
 static CHOICE: AtomicU8 = AtomicU8::new(0);
-/// The button under the pointer: 0 none, 1 play now, 2 quit, 3 to 6 the presets, 7 pause.
+/// The button under the pointer: 0 none, 1 play now, 2 quit, 3 to 6 the presets, 7 pause, 8 check.
 static HOVER: AtomicU8 = AtomicU8::new(0);
+/// The button currently pressed down (for instant pointer-down feedback and drag-away cancel).
+static PRESSED: AtomicU8 = AtomicU8::new(0);
+/// Tracks whether `TrackMouseEvent(TME_LEAVE)` is currently armed for the window.
+static TRACKING_LEAVE: AtomicBool = AtomicBool::new(false);
+/// Tracks whether the preload window has actually been shown (supports lazy reveal when `defer_until_missing > 0`).
+static SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window should be revealed now given progress `p` and `Look::defer_until_missing`.
+fn should_show_window(p: &Progress, threshold: u64) -> bool {
+    if threshold == 0 {
+        return true;
+    }
+    p.named.and_then(|n| n.pipelines).is_some_and(|(_, missing)| missing > threshold)
+}
 /// The preload's controls (off with `DARNER_PRELOAD_CONTROLS=0`): the pipe to its stdin, the load
 /// asked for in percent, and whether it is paused. Only the window changes them.
 static CONTROL: Mutex<Option<ChildStdin>> = Mutex::new(None);
@@ -365,6 +382,7 @@ fn clock(secs: u64) -> String {
 /// The line naming what the preload is doing, for the window; `None` when it has nothing to
 /// say. After [`STILL_AFTER`] without a new count of pipelines one in the making is said to
 /// be slow, not stuck.
+#[cfg(test)]
 fn activity_line(p: &Progress, now: Instant) -> Option<String> {
     match p.activity {
         Activity::None => None,
@@ -377,6 +395,7 @@ fn activity_line(p: &Progress, now: Instant) -> Option<String> {
 
 /// The lines of the window for `p`: the step with the time in it, the count under the bar,
 /// and what it is doing.
+#[cfg(test)]
 fn lines(p: &Progress, now: Instant) -> (String, String, String) {
     if p.finished && p.named.is_some() {
         return (tr("preload.done").to_owned(), "100 %".to_owned(), String::new());
@@ -488,6 +507,9 @@ pub(crate) fn show(mut command: Command, look: &'static Look) -> Outcome {
     ENDED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
     HOVER.store(0, Ordering::Relaxed);
+    PRESSED.store(0, Ordering::Relaxed);
+    TRACKING_LEAVE.store(false, Ordering::Relaxed);
+    SHOWN.store(false, Ordering::Relaxed);
     START_WHEN_DONE.store(true, Ordering::Relaxed);
     let controls = look.controls && preload_gate::enabled();
     LOAD.store(preload_gate::start_percent(), Ordering::Relaxed);
@@ -571,46 +593,153 @@ pub(crate) fn show(mut command: Command, look: &'static Look) -> Outcome {
 }
 
 mod window {
-    use super::{CHOICE, ENDED, HOVER, LOAD, Ordering, PAUSED, Progress, START_WHEN_DONE, control, lines, look, preload_gate, progress, stays_open};
+    use super::{
+        Activity, CHOICE, ENDED, HOVER, LOAD, Named, Ordering, PAUSED, PRESSED, Progress, SHOWN, START_WHEN_DONE, STILL_AFTER, STEPS,
+        TRACKING_LEAVE, clock, control, grouped, look, preload_gate, progress, should_show_window, stays_open, time_left,
+    };
     use crate::preload_gate::Control;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE as SIZE_T, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
-        DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetStockObject, GetTextExtentPoint32W, HDC,
-        InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, ReleaseDC, RoundRect, SRCCOPY, SelectClipRgn, SelectObject,
-        SetBkMode, SetTextCharacterExtra, SetTextColor,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, DrawTextW, EndPaint, EnumFontFamiliesExW, GdiFlush, GetDC, GetTextExtentPoint32W, HDC, InvalidateRect, LOGFONTW, PAINTSTRUCT,
+        ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextCharacterExtra, SetTextColor,
     };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, MSG, PostQuitMessage, RegisterClassExW,
-        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX,
-        WS_SYSMENU,
+        AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+        GetSystemMetrics, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, LoadIconW, MSG, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
+        SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE,
+        WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+        WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
     };
 
-    /// The client area at 96 dots an inch.
-    const SIZE: (i32, i32) = (600, 306);
-    const MARGIN: i32 = 26;
-    /// The row of the buttons (at 96 dots an inch): top and bottom. Play now and Quit sit at its
-    /// right, the "start the game when done" box at its left, all on one vertical centre.
-    const ROW: [i32; 2] = [226, 262];
-    /// The box's side, and the room left and right of a button's label.
-    const BOX: i32 = 20;
-    const PAD: i32 = 22;
-    /// The gap between the buttons, and between the box's row and the first button.
-    const GAP: i32 = 12;
-    /// The font size and letter spacing of the two big buttons' labels ([`pill`]).
-    const BIG: i32 = 14;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    const TIMER_IDLE_MS: u32 = 250;
+    const TIMER_ANIM_MS: u32 = 16;
 
-    /// The width of `what` as [`text`] draws it, at 96 dots an inch.
-    fn label_width(what: &str, size: i32, bold: bool, spacing: i32) -> i32 {
+    /// The client area at 96 dots an inch: compact, purposeful Obsidian Pro proportions.
+    const SIZE: (i32, i32) = (580, 286);
+    const MARGIN: i32 = 24;
+    /// The row of the primary actions (at 96 dpi): checkbox at left, Quit and Play now at right.
+    const ROW: [i32; 2] = [206, 242];
+    /// Checkbox side, horizontal button padding, and inter-button gap.
+    const BOX: i32 = 18;
+    const PAD: i32 = 18;
+    const GAP: i32 = 10;
+    /// Font size of the primary and secondary action buttons.
+    const BIG: i32 = 13;
+    /// Height added when CPU load controls (`10% | 50% | 80% | Max` + `Pause`) are visible.
+    const CONTROLS_HEIGHT: i32 = 58;
+    /// Load presets in percent, left to right (the last is "no limit").
+    const PRESETS: [usize; 4] = [10, 50, 80, 100];
+    /// Segmented preset rail (inset capsule) and right-aligned Pause/Resume chip.
+    const RAIL: [i32; 4] = [MARGIN, 222, MARGIN + 276, 252];
+    const PAUSE: [i32; 4] = [SIZE.0 - MARGIN - 108, 222, SIZE.0 - MARGIN, 252];
+
+    const DT_LEFT: u32 = 0x0;
+    const DT_CENTER: u32 = 0x1;
+    const DT_RIGHT: u32 = 0x2;
+    const DT_VCENTER: u32 = 0x4;
+    const DT_SINGLELINE: u32 = 0x20;
+    const DT_NOPREFIX: u32 = 0x800;
+    const DT_PATH_ELLIPSIS: u32 = 0x4000;
+    const DT_END_ELLIPSIS: u32 = 0x8000;
+
+    /// The OS caption bar title: always Solstice VI (never `Darner dev`).
+    pub(super) fn window_title() -> &'static str {
+        "Solstice VI"
+    }
+
+    /// The subtle right-aligned header pill label (`SOLSTICE VI`, never bare `dev`).
+    pub(super) fn edition_tag_for(build: &str) -> String {
+        let trimmed = build.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("dev") || trimmed.to_ascii_lowercase().contains("solstice") {
+            "SOLSTICE VI".to_owned()
+        } else {
+            format!("SOLSTICE VI  \u{00B7}  {}", trimmed.to_ascii_uppercase())
+        }
+    }
+
+    /// Font role: display title, UI body, or tabular monospace numeric metrics.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FontKind {
+        Display,
+        Ui,
+        Mono,
+    }
+
+    /// Checks whether a TrueType/OpenType font family is installed on this Windows machine so
+    /// `CreateFontW` never silently degrades to a bitmap fallback on Win10 or Wine.
+    fn font_installed(name: &str) -> bool {
+        unsafe extern "system" fn probe(
+            _: *const windows_sys::Win32::Graphics::Gdi::LOGFONTW,
+            _: *const windows_sys::Win32::Graphics::Gdi::TEXTMETRICW,
+            _: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            // SAFETY: `lparam` points to the caller's stack `bool` for the synchronous enum call.
+            unsafe { *(lparam as *mut bool) = true };
+            0
+        }
+        let mut found = false;
+        let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
+        lf.lfCharSet = 1; // DEFAULT_CHARSET
+        for (dst, ch) in lf.lfFaceName.iter_mut().zip(name.encode_utf16().take(31)) {
+            *dst = ch;
+        }
+        // SAFETY: screen DC taken and released locally; `found` lives across the synchronous call.
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            if !dc.is_null() {
+                EnumFontFamiliesExW(dc, &lf, Some(probe), (&mut found as *mut bool) as LPARAM, 0);
+                ReleaseDC(std::ptr::null_mut(), dc);
+            }
+        }
+        found
+    }
+
+    struct Faces {
+        display: Vec<u16>,
+        ui: Vec<u16>,
+        mono: Vec<u16>,
+    }
+
+    fn faces() -> &'static Faces {
+        static FACES: OnceLock<Faces> = OnceLock::new();
+        FACES.get_or_init(|| {
+            let pick = |preferred: &str, fallback: &str| wide(if font_installed(preferred) { preferred } else { fallback });
+            Faces {
+                display: pick("Segoe UI Variable Display", "Segoe UI"),
+                ui: pick("Segoe UI Variable Text", "Segoe UI"),
+                mono: pick("Cascadia Mono", "Consolas"),
+            }
+        })
+    }
+
+    /// The font face's UTF-16 name for `kind` (CJK uses Microsoft YaHei UI for prose).
+    fn face_for(kind: FontKind) -> Vec<u16> {
+        if kind != FontKind::Mono && darner_core::i18n::language().starts_with("zh") {
+            return wide("Microsoft YaHei UI");
+        }
+        let f = faces();
+        match kind {
+            FontKind::Display => f.display.clone(),
+            FontKind::Ui => f.ui.clone(),
+            FontKind::Mono => f.mono.clone(),
+        }
+    }
+
+    /// Width of `what` as [`text`] draws it, at 96 dots an inch.
+    fn label_width(what: &str, kind: FontKind, size: i32, weight: i32, spacing: i32) -> i32 {
         // SAFETY: a screen DC taken and given back here; the font is selected out and deleted.
         unsafe {
             let dc = GetDC(std::ptr::null_mut());
-            let font = CreateFontW(-scaled(size), 0, 0, 0, if bold { 700 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, face().as_ptr());
+            let f = face_for(kind);
+            let font = CreateFontW(-scaled(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
             let old = SelectObject(dc, font);
             SetTextCharacterExtra(dc, scaled(spacing));
             let w = wide(what);
@@ -623,120 +752,242 @@ mod window {
         }
     }
 
-    /// Play now's and Quit's places (96 dpi; left, top, right, bottom), each as wide as its label
-    /// and [`PAD`] either side, right-aligned. Lowered by the controls' height when they show.
+    /// Play now's and Quit's places (96 dpi; left, top, right, bottom), right-aligned.
     fn buttons() -> ([i32; 4], [i32; 4]) {
-        let wide_of = |key: &str| label_width(&super::tr(key).to_uppercase(), BIG, true, 1) + 2 * PAD;
-        let play_w = wide_of(look().play);
-        let quit_w = wide_of("preload.quit");
+        let wide_of = |key: &str| label_width(super::tr(key), FontKind::Ui, BIG, 600, 0) + 2 * PAD;
+        let play_w = wide_of(look().play).max(106);
+        let quit_w = wide_of("preload.quit").max(74);
         let right = SIZE.0 - MARGIN;
         let play = [right - play_w, ROW[0] + extra(), right, ROW[1] + extra()];
         let quit = [play[0] - GAP - quit_w, play[1], play[0] - GAP, play[3]];
         (play, quit)
     }
 
-    /// The "start the game when the preload is done" box and the row it can be clicked in (up to
-    /// the Quit button), vertically centred on the buttons' row.
+    /// The "start the game when done" checkbox square and its clickable label row.
     fn check_places() -> ([i32; 4], [i32; 4]) {
         let (_, quit) = buttons();
         let mid = (quit[1] + quit[3]) / 2;
         let boxed = [MARGIN, mid - BOX / 2, MARGIN + BOX, mid + BOX / 2];
         (boxed, [MARGIN, quit[1], quit[0] - GAP, quit[3]])
     }
-    /// With the controls (off with `DARNER_PRELOAD_CONTROLS=0`) the window is this much taller: a line
-    /// with the load and a row of buttons above Play now and Quit.
-    const CONTROLS_HEIGHT: i32 = 52;
-    /// The load presets in percent, left to right (the last is "no limit").
-    const PRESETS: [usize; 4] = [10, 50, 80, 100];
-    /// The pause button, at the right of the preset row.
-    const PAUSE: [i32; 4] = [SIZE.0 - MARGIN - 120, 246, SIZE.0 - MARGIN, 270];
-    /// Preset `i`'s button.
+
+    /// Segment `i` (`0..4`) inside the inset CPU load segmented pill rail.
     fn preset(i: usize) -> [i32; 4] {
-        let left = MARGIN + 64 * i as i32;
-        [left, 246, left + 56, 270]
+        let inner_l = RAIL[0] + 3;
+        let inner_w = RAIL[2] - RAIL[0] - 6;
+        let seg_w = inner_w / PRESETS.len() as i32;
+        let left = inner_l + seg_w * i as i32;
+        let right = if i + 1 == PRESETS.len() { RAIL[2] - 3 } else { left + seg_w };
+        [left, RAIL[1] + 3, right, RAIL[3] - 3]
     }
-    /// What is added to the window's height and to the two buttons' place.
+
+    fn preset_index(load: usize) -> usize {
+        PRESETS.iter().position(|&p| p == load).unwrap_or(PRESETS.len() - 1)
+    }
+
+    /// Height added when CPU load controls are shown.
     fn extra() -> i32 {
         if look().controls && preload_gate::enabled() { CONTROLS_HEIGHT } else { 0 }
     }
-    const DT_LEFT: u32 = 0x0;
-    const DT_CENTER: u32 = 0x1;
-    const DT_RIGHT: u32 = 0x2;
-    const DT_VCENTER: u32 = 0x4;
-    const DT_SINGLELINE: u32 = 0x20;
-    const DT_NOPREFIX: u32 = 0x800;
-    const DT_PATH_ELLIPSIS: u32 = 0x4000;
-    const DT_END_ELLIPSIS: u32 = 0x8000;
 
-    /// A colour (sRGB, 0 to 255 each), as in the settings menu (`darner-gpu` `overlay/dfont.rs`).
+    /// A colour (sRGB, 0 to 255 each).
     type Rgb = (u8, u8, u8);
 
-    /// The colours of the window. Dark is the F10 settings menu's, copied from
-    /// `overlay/dfont.rs` `theme` (that module is private to `darner-gpu`): keep the two in
-    /// step. Light keeps its two accents and turns the ground and the text round; it follows the
-    /// system's app theme (`darner_hle::modules::theme`, as the game window's title bar does).
+    /// 2027 Solstice VI "Obsidian Pro" colour tokens: deep obsidian canvas (`#07080A`), elevated
+    /// surface (`#0D0F14`), hover surface (`#13161E`), crisp 1px translucent hairlines, refined
+    /// warm-titanium/solar-gold primary accent and restrained cool-ice secondary telemetry accent.
     #[derive(Clone, Copy)]
     pub(super) struct Theme {
-        /// The box's background, its border, and the bar behind the row picked.
+        /// Canvas ground, elevated card/button surface, hovered surface, pressed surface, inset track.
         pub(super) bg: Rgb,
-        pub(super) border: Rgb,
-        pub(super) row_hi: Rgb,
-        /// The two accents: the bar on top runs from one to the other.
-        pub(super) pink: Rgb,
-        pub(super) cyan: Rgb,
-        /// On and live; notes.
+        pub(super) surface: Rgb,
+        pub(super) surface_hi: Rgb,
+        pub(super) surface_press: Rgb,
+        pub(super) track: Rgb,
+        /// Translucent hairline ink + resting / focus / divider / specular alphas.
+        pub(super) hairline: Rgb,
+        pub(super) hairline_alpha: f32,
+        pub(super) focus_alpha: f32,
+        pub(super) divider_alpha: f32,
+        pub(super) specular_alpha: f32,
+        /// Windows 11 DWM border colour.
+        pub(super) caption_border: Rgb,
+        /// Refined warm-titanium / solar-gold primary accent and specular highlight.
+        pub(super) accent: Rgb,
+        pub(super) accent_hi: Rgb,
+        /// Restrained cool-ice secondary telemetry accent (paused / focus cues).
+        pub(super) ice: Rgb,
+        /// Completion emerald and calm warm status notice.
         pub(super) mint: Rgb,
         pub(super) amber: Rgb,
-        /// Text, a label beside a value, and what matters less.
+        /// Optical primary ink, secondary telemetry ink, quiet metadata ink.
         pub(super) text: Rgb,
         pub(super) label: Rgb,
         pub(super) muted: Rgb,
-        /// Text and tick on the accents' gradient.
+        /// Deep obsidian ink on solar-gold controls and checkbox ticks.
         pub(super) on_accent: Rgb,
-        /// What a hovered accent is mixed towards.
+        /// Soft ivory hover lift target.
         pub(super) lift: Rgb,
     }
 
     pub(super) const DARK: Theme = Theme {
-        bg: (17, 13, 28),
-        border: (58, 43, 82),
-        row_hi: (35, 26, 56),
-        pink: (255, 79, 163),
-        cyan: (92, 235, 255),
-        mint: (92, 255, 184),
-        amber: (255, 184, 92),
-        text: (232, 226, 244),
-        label: (198, 190, 218),
-        muted: (146, 136, 172),
-        on_accent: (17, 13, 28),
-        lift: (232, 226, 244),
+        bg: (7, 8, 10),
+        surface: (13, 15, 20),
+        surface_hi: (19, 22, 30),
+        surface_press: (10, 12, 16),
+        track: (9, 11, 15),
+        hairline: (255, 255, 255),
+        hairline_alpha: 0.08,
+        focus_alpha: 0.16,
+        divider_alpha: 0.06,
+        specular_alpha: 0.07,
+        caption_border: (34, 37, 46),
+        accent: (217, 164, 78),
+        accent_hi: (238, 204, 138),
+        ice: (143, 180, 216),
+        mint: (52, 211, 153),
+        amber: (235, 199, 130),
+        text: (244, 245, 247),
+        label: (182, 190, 204),
+        muted: (138, 147, 163),
+        on_accent: (7, 8, 10),
+        lift: (252, 244, 226),
     };
 
     pub(super) const LIGHT: Theme = Theme {
-        bg: (250, 247, 253),
-        border: (190, 178, 214),
-        row_hi: (232, 225, 245),
-        pink: (255, 79, 163),
-        cyan: (92, 235, 255),
-        mint: (0, 112, 70),
-        amber: (146, 80, 0),
-        text: (28, 21, 46),
-        label: (62, 52, 90),
-        muted: (96, 85, 126),
-        on_accent: (17, 13, 28),
+        bg: (246, 247, 249),
+        surface: (255, 255, 255),
+        surface_hi: (236, 239, 244),
+        surface_press: (226, 230, 238),
+        track: (229, 232, 239),
+        hairline: (15, 18, 26),
+        hairline_alpha: 0.09,
+        focus_alpha: 0.22,
+        divider_alpha: 0.07,
+        specular_alpha: 0.65,
+        caption_border: (204, 210, 220),
+        accent: (217, 164, 78),
+        accent_hi: (238, 204, 138),
+        ice: (36, 86, 138),
+        mint: (5, 114, 82),
+        amber: (140, 74, 12),
+        text: (11, 13, 18),
+        label: (52, 59, 72),
+        muted: (84, 92, 108),
+        on_accent: (7, 8, 10),
         lift: (255, 255, 255),
     };
 
-    /// Whether the window is drawn dark; set from the system's theme when it is made and when
-    /// the system changes it.
+    /// Whether the window is drawn dark; set from the system's theme when made and on live changes.
     static DARK_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-    /// The colours now.
     fn theme() -> &'static Theme {
         if DARK_NOW.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
     }
 
-    /// Takes the system's theme: the colours, and the title bar's.
+    /// Queries Windows `SPI_GETCLIENTAREAANIMATION` to honor OS `prefers-reduced-motion`.
+    pub(super) fn prefers_reduced_motion() -> bool {
+        let mut enabled: i32 = 1;
+        // SAFETY: `enabled` is a valid out-pointer for a `BOOL` (4-byte `i32`).
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0) };
+        ok != 0 && enabled == 0
+    }
+
+    /// Applies Windows 11 DWM rounded corners + seamless caption/border colours via runtime
+    /// `dwmapi.dll` lookup (no-ops cleanly on Windows 10 / Wine).
+    ///
+    /// # Safety
+    /// `hwnd` is a valid top-level window handle.
+    unsafe fn apply_dwm_chrome(hwnd: HWND, t: &Theme) {
+        type DwmSetAttr = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_CAPTION_COLOR: u32 = 35;
+        const DWMWA_TEXT_COLOR: u32 = 36;
+        const DWMWCP_ROUND: u32 = 2;
+
+        static DWM_FN: OnceLock<Option<DwmSetAttr>> = OnceLock::new();
+        let set_attr = *DWM_FN.get_or_init(|| {
+            // SAFETY: loading standard system DLL and querying documented export symbol.
+            unsafe {
+                let lib = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+                if lib.is_null() {
+                    return None;
+                }
+                let sym = GetProcAddress(lib, c"DwmSetWindowAttribute".as_ptr().cast())?;
+                Some(core::mem::transmute::<unsafe extern "system" fn() -> isize, DwmSetAttr>(sym))
+            }
+        });
+        let Some(set_attr) = set_attr else { return };
+        let round = DWMWCP_ROUND;
+        let caption = col(t.bg);
+        let text_col = col(t.muted);
+        let border = col(t.caption_border);
+        // SAFETY: `hwnd` is valid and each attribute passes a 4-byte `u32` value.
+        unsafe {
+            let _ = set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&round as *const u32).cast(), 4);
+            let _ = set_attr(hwnd, DWMWA_CAPTION_COLOR, (&caption as *const u32).cast(), 4);
+            let _ = set_attr(hwnd, DWMWA_TEXT_COLOR, (&text_col as *const u32).cast(), 4);
+            let _ = set_attr(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
+        }
+    }
+
+    /// Runtime user32 pointer capture / mouse-leave helpers (avoids adding Win32 feature churn).
+    #[repr(C)]
+    struct TrackMouseEventData {
+        cb_size: u32,
+        dw_flags: u32,
+        hwnd_track: HWND,
+        dw_hover_time: u32,
+    }
+
+    unsafe fn set_capture(hwnd: HWND) {
+        type FnSetCapture = unsafe extern "system" fn(HWND) -> HWND;
+        static FN: OnceLock<Option<FnSetCapture>> = OnceLock::new();
+        let f = *FN.get_or_init(|| unsafe {
+            let m = GetModuleHandleW(wide("user32.dll").as_ptr());
+            let sym = if m.is_null() { None } else { GetProcAddress(m, c"SetCapture".as_ptr().cast()) }?;
+            Some(core::mem::transmute::<unsafe extern "system" fn() -> isize, FnSetCapture>(sym))
+        });
+        if let Some(f) = f {
+            unsafe { let _ = f(hwnd); }
+        }
+    }
+
+    unsafe fn release_capture() {
+        type FnReleaseCapture = unsafe extern "system" fn() -> i32;
+        static FN: OnceLock<Option<FnReleaseCapture>> = OnceLock::new();
+        let f = *FN.get_or_init(|| unsafe {
+            let m = GetModuleHandleW(wide("user32.dll").as_ptr());
+            let sym = if m.is_null() { None } else { GetProcAddress(m, c"ReleaseCapture".as_ptr().cast()) }?;
+            Some(core::mem::transmute::<unsafe extern "system" fn() -> isize, FnReleaseCapture>(sym))
+        });
+        if let Some(f) = f {
+            unsafe { let _ = f(); }
+        }
+    }
+
+    unsafe fn track_mouse_leave(hwnd: HWND) {
+        type FnTme = unsafe extern "system" fn(*mut TrackMouseEventData) -> i32;
+        const TME_LEAVE: u32 = 0x0000_0002;
+        static FN: OnceLock<Option<FnTme>> = OnceLock::new();
+        let f = *FN.get_or_init(|| unsafe {
+            let m = GetModuleHandleW(wide("user32.dll").as_ptr());
+            let sym = if m.is_null() { None } else { GetProcAddress(m, c"TrackMouseEvent".as_ptr().cast()) }?;
+            Some(core::mem::transmute::<unsafe extern "system" fn() -> isize, FnTme>(sym))
+        });
+        if let Some(f) = f {
+            let mut data = TrackMouseEventData {
+                cb_size: size_of::<TrackMouseEventData>() as u32,
+                dw_flags: TME_LEAVE,
+                hwnd_track: hwnd,
+                dw_hover_time: 0,
+            };
+            unsafe { let _ = f(&mut data); }
+        }
+    }
+
+    /// Takes the system's theme: the colours, the title bar, and Windows 11 DWM chrome.
     ///
     /// # Safety
     /// `hwnd` is the window's.
@@ -744,26 +995,552 @@ mod window {
         let dark = darner_hle::modules::theme::system_is_dark();
         DARK_NOW.store(dark, Ordering::Relaxed);
         // SAFETY: the caller's window.
-        unsafe { darner_hle::modules::theme::set_title_dark(hwnd, dark) };
+        unsafe {
+            darner_hle::modules::theme::set_title_dark(hwnd, dark);
+            apply_dwm_chrome(hwnd, theme());
+        }
     }
 
-    /// The settings menu's face (`overlay/dfont.rs` `UI`); GDI takes another where it is missing.
-    const FACE: &str = "Bahnschrift";
-    const FACE_CJK: &str = "Microsoft YaHei UI";
+    /// Status line severity for the calm 1-line strip below the progress card.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum StatusKind {
+        Quiet,
+        Notice,
+        Paused,
+    }
+
+    /// Structured, clutter-free display strings for the Obsidian Pro preload card.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct DisplayMetrics {
+        pub(super) step_title: String,
+        pub(super) pct_badge: String,
+        pub(super) count_left: String,
+        pub(super) timing_right: String,
+        pub(super) status_line: String,
+        pub(super) status_kind: StatusKind,
+    }
+
+    /// Formats progress into clean, optical-hierarchy zones with tabular counters and a single
+    /// high-signal status line (cutting redundant multi-sentence helper walls).
+    pub(super) fn display_metrics(p: &Progress, now: Instant, resume: &str, paused: bool, about: &str) -> DisplayMetrics {
+        let (status_line, status_kind) = if paused && !p.finished {
+            ("Paused \u{2014} click Resume to continue".to_owned(), StatusKind::Paused)
+        } else if !p.finished
+            && p.activity == Activity::Building
+            && let Some(quiet) = p.changed.map(|c| now.duration_since(c)).filter(|q| *q >= STILL_AFTER)
+        {
+            (format!("Still working ({} s) \u{2014} large pipeline compiling", quiet.as_secs()), StatusKind::Notice)
+        } else if !p.finished && !resume.is_empty() {
+            (resume.to_owned(), StatusKind::Notice)
+        } else {
+            (about.to_owned(), StatusKind::Quiet)
+        };
+
+        if p.finished {
+            let count_left = if p.named.is_some() {
+                "Complete".to_owned()
+            } else if p.total > 0 {
+                let what = super::tr(if p.step == 1 { "preload.progress.shaders" } else { "preload.progress.pipelines" });
+                format!("{} / {} {what}", grouped(p.total), grouped(p.total))
+            } else {
+                "Complete".to_owned()
+            };
+            return DisplayMetrics {
+                step_title: super::tr("preload.done").to_owned(),
+                pct_badge: "100%".to_owned(),
+                count_left,
+                timing_right: "Ready".to_owned(),
+                status_line,
+                status_kind,
+            };
+        }
+
+        if p.step == 0 {
+            return DisplayMetrics {
+                step_title: super::tr("preload.progress.starting").to_owned(),
+                pct_badge: "\u{00B7}\u{00B7}\u{00B7}".to_owned(),
+                count_left: super::tr("preload.progress.reading_cache").to_owned(),
+                timing_right: if paused { "Paused".to_owned() } else { String::new() },
+                status_line,
+                status_kind,
+            };
+        }
+
+        let (steps, label) = p.named.map_or_else(|| (STEPS.len(), STEPS[p.step - 1]), |n| (n.steps, n.label));
+        let step_title = if steps > 1 {
+            format!("Step {} of {}  \u{00B7}  {}", p.step, steps, super::tr(label))
+        } else {
+            super::tr(label).to_owned()
+        };
+
+        let elapsed = p.step_since.map(|b| clock(now.duration_since(b).as_secs()));
+        if p.total == 0 {
+            return DisplayMetrics {
+                step_title,
+                pct_badge: "\u{00B7}\u{00B7}\u{00B7}".to_owned(),
+                count_left: format!("{}\u{2026}", super::tr("preload.progress.counting")),
+                timing_right: if paused { "Paused".to_owned() } else { elapsed.unwrap_or_default() },
+                status_line,
+                status_kind,
+            };
+        }
+
+        let part = p.done.min(p.total) * 100 / p.total;
+        let what = super::tr(if p.step == 1 { "preload.progress.shaders" } else { "preload.progress.pipelines" });
+        let count_left = match p.named {
+            None => format!("{} / {} {what}", grouped(p.done), grouped(p.total)),
+            Some(Named { pipelines: Some((made, of)), .. }) => {
+                format!("{} / {} {}", grouped(made), grouped(of), super::tr("preload.progress.pipelines"))
+            }
+            Some(_) => format!("{part}%"),
+        };
+
+        let timing_right = if paused {
+            match elapsed {
+                Some(el) => format!("{el}  \u{00B7}  Paused"),
+                None => "Paused".to_owned(),
+            }
+        } else {
+            let eta = time_left(p, now).map(|s| s.strip_prefix("about ").map_or(s.clone(), |rest| format!("~{rest}")));
+            match (elapsed, eta) {
+                (Some(el), Some(left)) => format!("{el}  \u{00B7}  {left}"),
+                (Some(el), None) => el,
+                (None, Some(left)) => left,
+                (None, None) => String::new(),
+            }
+        };
+
+        DisplayMetrics {
+            step_title,
+            pct_badge: format!("{part}%"),
+            count_left,
+            timing_right,
+            status_line,
+            status_kind,
+        }
+    }
+
+    /// Interruptible physical UI motion state (ease-out progress fill, subtle hover blend,
+    /// tactile `scale(0.98)` press feedback, segmented thumb slide, and indeterminate sheen).
+    #[derive(Clone, Debug)]
+    pub(super) struct MotionState {
+        pub(super) visual_frac: f32,
+        pub(super) hover_alpha: [f32; 9],
+        pub(super) press_scale: [f32; 9],
+        pub(super) preset_thumb: f32,
+        pub(super) shimmer_phase: f32,
+        pub(super) reduced_motion: bool,
+        last_step: usize,
+        initialized: bool,
+    }
+
+    impl MotionState {
+        pub(super) fn new(reduced_motion: bool) -> Self {
+            Self {
+                visual_frac: 0.0,
+                hover_alpha: [0.0; 9],
+                press_scale: [1.0; 9],
+                preset_thumb: (PRESETS.len() - 1) as f32,
+                shimmer_phase: 0.0,
+                reduced_motion,
+                last_step: 0,
+                initialized: false,
+            }
+        }
+
+        /// Advances all motion channels by `dt` seconds; returns `true` while any animation is active.
+        pub(super) fn step(
+            &mut self,
+            dt: f32,
+            step_idx: usize,
+            target_frac: f32,
+            indeterminate: bool,
+            paused: bool,
+            hover: u8,
+            pressed: u8,
+            target_preset: usize,
+        ) -> bool {
+            let dt = dt.clamp(0.0, 0.1);
+            let target_frac = target_frac.clamp(0.0, 1.0);
+            let target_thumb = target_preset.min(PRESETS.len() - 1) as f32;
+
+            if !self.initialized || self.last_step != step_idx {
+                self.visual_frac = target_frac;
+                if !self.initialized {
+                    self.preset_thumb = target_thumb;
+                }
+                self.last_step = step_idx;
+                self.initialized = true;
+            }
+
+            let ease_frac = 1.0 - (-dt * 14.0).exp();
+            let ease_hover = 1.0 - (-dt * 20.0).exp();
+            let ease_press = 1.0 - (-dt * 28.0).exp();
+            let ease_thumb = 1.0 - (-dt * 22.0).exp();
+
+            let mut active = false;
+            if self.reduced_motion {
+                self.visual_frac = target_frac;
+                self.preset_thumb = target_thumb;
+                self.shimmer_phase = 0.35;
+                for i in 1..self.hover_alpha.len() {
+                    self.hover_alpha[i] = if hover as usize == i { 1.0 } else { 0.0 };
+                    self.press_scale[i] = if pressed as usize == i && hover as usize == i { 0.985 } else { 1.0 };
+                }
+                return false;
+            }
+
+            let df = target_frac - self.visual_frac;
+            if df.abs() < 0.0008 {
+                self.visual_frac = target_frac;
+            } else {
+                self.visual_frac += df * ease_frac;
+                active = true;
+            }
+
+            let dt_thumb = target_thumb - self.preset_thumb;
+            if dt_thumb.abs() < 0.003 {
+                self.preset_thumb = target_thumb;
+            } else {
+                self.preset_thumb += dt_thumb * ease_thumb;
+                active = true;
+            }
+
+            for i in 1..self.hover_alpha.len() {
+                let th = if hover as usize == i { 1.0 } else { 0.0 };
+                let dh = th - self.hover_alpha[i];
+                if dh.abs() < 0.008 {
+                    self.hover_alpha[i] = th;
+                } else {
+                    self.hover_alpha[i] += dh * ease_hover;
+                    active = true;
+                }
+                let tp = if pressed as usize == i && hover as usize == i { 0.98 } else { 1.0 };
+                let dp = tp - self.press_scale[i];
+                if dp.abs() < 0.0008 {
+                    self.press_scale[i] = tp;
+                } else {
+                    self.press_scale[i] += dp * ease_press;
+                    active = true;
+                }
+            }
+
+            if indeterminate && !paused {
+                self.shimmer_phase = (self.shimmer_phase + dt * 0.62) % 1.0;
+                active = true;
+            }
+            active
+        }
+    }
+
+    static MOTION: Mutex<(MotionState, Option<Instant>, bool)> = Mutex::new((
+        MotionState {
+            visual_frac: 0.0,
+            hover_alpha: [0.0; 9],
+            press_scale: [1.0; 9],
+            preset_thumb: 3.0,
+            shimmer_phase: 0.0,
+            reduced_motion: false,
+            last_step: 0,
+            initialized: false,
+        },
+        None,
+        false,
+    ));
+
+    fn target_progress_frac(p: &Progress) -> (f32, bool) {
+        if p.finished && (p.total > 0 || p.named.is_some()) {
+            (1.0, false)
+        } else if p.total > 0 {
+            ((p.done.min(p.total) as f32 / p.total as f32).clamp(0.0, 1.0), false)
+        } else {
+            (0.0, !p.finished)
+        }
+    }
+
+    /// Commits a button release only when the pointer stayed over the same button pressed down
+    /// (supports cancel-by-dragging-away).
+    pub(super) fn release_action(pressed: u8, released_over: u8) -> u8 {
+        if pressed != 0 && pressed == released_over { pressed } else { 0 }
+    }
 
     /// `a` towards `b` by `t` (0 to 1).
     fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+        let t = t.clamp(0.0, 1.0);
         let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
         (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
     }
+
     /// GDI's COLORREF.
     fn col((r, g, b): Rgb) -> u32 {
         u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16
     }
 
-    /// The face's name, as a wide string.
-    fn face() -> Vec<u16> {
-        wide(if darner_core::i18n::language().starts_with("zh") { FACE_CJK } else { FACE })
+    /// Packs `Rgb` into a top-down 32-bit DIBSection pixel (`0x00RRGGBB`, little-endian BGRA).
+    #[inline]
+    fn bgra((r, g, b): Rgb) -> u32 {
+        u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
+    }
+
+    /// Blends `c` over DIB pixel `dst` with coverage `alpha` in `0.0..=1.0`.
+    #[inline]
+    fn blend_pixel(dst: &mut u32, (r, g, b): Rgb, alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
+        if alpha >= 0.999 {
+            *dst = bgra((r, g, b));
+            return;
+        }
+        let inv = 1.0 - alpha;
+        let dr = ((*dst >> 16) & 0xFF) as f32;
+        let dg = ((*dst >> 8) & 0xFF) as f32;
+        let db = (*dst & 0xFF) as f32;
+        let nr = (dr * inv + f32::from(r) * alpha).round().clamp(0.0, 255.0) as u32;
+        let ng = (dg * inv + f32::from(g) * alpha).round().clamp(0.0, 255.0) as u32;
+        let nb = (db * inv + f32::from(b) * alpha).round().clamp(0.0, 255.0) as u32;
+        *dst = nr << 16 | ng << 8 | nb;
+    }
+
+    /// Scales rectangle `r` around its geometric center by `scale` (for tactile `0.98` press).
+    fn scale_rect((x0, y0, x1, y1): (f32, f32, f32, f32), scale: f32) -> (f32, f32, f32, f32) {
+        if (scale - 1.0).abs() < 1e-4 {
+            return (x0, y0, x1, y1);
+        }
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hx = (x1 - x0) * 0.5 * scale;
+        let hy = (y1 - y0) * 0.5 * scale;
+        (cx - hx, cy - hy, cx + hx, cy + hy)
+    }
+
+    /// Software anti-aliased surface over a 32-bit top-down DIBSection buffer.
+    struct Surface<'a> {
+        pixels: &'a mut [u32],
+        w: i32,
+        h: i32,
+    }
+
+    impl<'a> Surface<'a> {
+        fn new(pixels: &'a mut [u32], w: i32, h: i32) -> Self {
+            Self { pixels, w, h }
+        }
+
+        fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgb) {
+            let (x0, x1) = (x0.clamp(0, self.w), x1.clamp(0, self.w));
+            let (y0, y1) = (y0.clamp(0, self.h), y1.clamp(0, self.h));
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let packed = bgra(c);
+            let stride = self.w as usize;
+            for y in y0..y1 {
+                let row = y as usize * stride;
+                self.pixels[row + x0 as usize..row + x1 as usize].fill(packed);
+            }
+        }
+
+        fn blend_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgb, alpha: f32) {
+            let (x0, x1) = (x0.clamp(0, self.w), x1.clamp(0, self.w));
+            let (y0, y1) = (y0.clamp(0, self.h), y1.clamp(0, self.h));
+            if x0 >= x1 || y0 >= y1 || alpha <= 0.0 {
+                return;
+            }
+            let stride = self.w as usize;
+            for y in y0..y1 {
+                let row = y as usize * stride;
+                for x in x0..x1 {
+                    blend_pixel(&mut self.pixels[row + x as usize], c, alpha);
+                }
+            }
+        }
+
+        /// Horizontal specular hairline fading symmetrically from `peak_alpha` at center to `0` at edges.
+        fn specular_line(&mut self, x0: i32, y: i32, x1: i32, height: i32, c: Rgb, peak_alpha: f32) {
+            let (cx0, cx1) = (x0.clamp(0, self.w), x1.clamp(0, self.w));
+            let (cy0, cy1) = (y.clamp(0, self.h), (y + height).clamp(0, self.h));
+            if cx0 >= cx1 || cy0 >= cy1 || peak_alpha <= 0.0 {
+                return;
+            }
+            let mid = (x0 + x1) as f32 * 0.5;
+            let half = ((x1 - x0) as f32 * 0.5).max(1.0);
+            let stride = self.w as usize;
+            for x in cx0..cx1 {
+                let d = ((x as f32 + 0.5 - mid).abs() / half).clamp(0.0, 1.0);
+                let falloff = (1.0 - d * d).powi(2);
+                let a = peak_alpha * falloff;
+                if a > 0.002 {
+                    for py in cy0..cy1 {
+                        blend_pixel(&mut self.pixels[py as usize * stride + x as usize], c, a);
+                    }
+                }
+            }
+        }
+
+        /// Anti-aliased filled circle (status indicator dot).
+        fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgb, alpha: f32) {
+            let pad = (r + 1.5).ceil() as i32;
+            let px0 = (cx.floor() as i32 - pad).max(0);
+            let px1 = (cx.ceil() as i32 + pad + 1).min(self.w);
+            let py0 = (cy.floor() as i32 - pad).max(0);
+            let py1 = (cy.ceil() as i32 + pad + 1).min(self.h);
+            let stride = self.w as usize;
+            for py in py0..py1 {
+                let fy = py as f32 + 0.5;
+                for px in px0..px1 {
+                    let fx = px as f32 + 0.5;
+                    let cov = (r + 0.5 - (fx - cx).hypot(fy - cy)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel(&mut self.pixels[py as usize * stride + px as usize], c, cov * alpha);
+                    }
+                }
+            }
+        }
+
+        /// Anti-aliased SDF rounded rectangle, filled horizontally from `left` to `right` (or
+        /// outlined `line` pixels thick when `line` is `Some`), optionally clipped to `[clip_x0, clip_x1]`.
+        #[allow(clippy::too_many_arguments)]
+        fn round_rect(
+            &mut self,
+            (x0, y0, x1, y1): (f32, f32, f32, f32),
+            radius: f32,
+            left: Rgb,
+            right: Rgb,
+            alpha: f32,
+            line: Option<f32>,
+            clip_x: Option<(f32, f32)>,
+        ) {
+            let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+            let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            let (hx, hy) = ((x1 - x0) * 0.5 - r, (y1 - y0) * 0.5 - r);
+            let span = (x1 - x0).max(1.0);
+            let (min_x, max_x) = clip_x.map_or((x0, x1), |(a, b)| (a.max(x0), b.min(x1)));
+            if min_x >= max_x || alpha <= 0.0 {
+                return;
+            }
+            let py0 = ((y0.floor() as i32) - 1).max(0);
+            let py1 = ((y1.ceil() as i32) + 1).min(self.h);
+            let px0 = ((min_x.floor() as i32) - 1).max(0);
+            let px1 = ((max_x.ceil() as i32) + 1).min(self.w);
+            let stride = self.w as usize;
+            for py in py0..py1 {
+                let fy = py as f32 + 0.5;
+                let qy = (fy - cy).abs() - hy;
+                for px in px0..px1 {
+                    let fx = px as f32 + 0.5;
+                    let clip_cover = clip_x.map_or(1.0, |(a, b)| (fx - a + 0.5).clamp(0.0, 1.0) * (b - fx + 0.5).clamp(0.0, 1.0));
+                    if clip_cover <= 0.0 {
+                        continue;
+                    }
+                    let qx = (fx - cx).abs() - hx;
+                    let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let inside = (0.5 - outside).clamp(0.0, 1.0);
+                    let cover = match line {
+                        None => inside,
+                        Some(l) => inside * (0.5 + outside + l).clamp(0.0, 1.0),
+                    } * clip_cover;
+                    if cover > 0.0 {
+                        let t = ((fx - x0) / span).clamp(0.0, 1.0);
+                        blend_pixel(&mut self.pixels[py as usize * stride + px as usize], mix(left, right, t), cover * alpha);
+                    }
+                }
+            }
+        }
+
+        /// Anti-aliased capsule segment from `(x0, y0)` to `(x1, y1)` with half-width `half_w`.
+        fn segment(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), half_w: f32, c: Rgb) {
+            let pad = half_w + 1.5;
+            let px0 = (x0.min(x1) - pad).floor().max(0.0) as i32;
+            let px1 = (x0.max(x1) + pad).ceil().min(self.w as f32) as i32;
+            let py0 = (y0.min(y1) - pad).floor().max(0.0) as i32;
+            let py1 = (y0.max(y1) + pad).ceil().min(self.h as f32) as i32;
+            let (vx, vy) = (x1 - x0, y1 - y0);
+            let len_sq = (vx * vx + vy * vy).max(1e-6);
+            let stride = self.w as usize;
+            for py in py0..py1 {
+                let fy = py as f32 + 0.5;
+                for px in px0..px1 {
+                    let fx = px as f32 + 0.5;
+                    let t = (((fx - x0) * vx + (fy - y0) * vy) / len_sq).clamp(0.0, 1.0);
+                    let dist = (fx - (x0 + vx * t)).hypot(fy - (y0 + vy * t));
+                    let a = (half_w + 0.5 - dist).clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        blend_pixel(&mut self.pixels[py as usize * stride + px as usize], c, a);
+                    }
+                }
+            }
+        }
+
+        /// Procedural anti-aliased Solstice VI Solar-Eclipse Emblem in restrained warm-titanium
+        /// and brushed solar-gold (zero garish neon/magenta).
+        fn draw_solstice_emblem(&mut self, cx: f32, cy: f32, radius: f32, t: &Theme) {
+            if radius < 2.0 {
+                return;
+            }
+            let pad = (radius * 1.30).ceil() as i32;
+            let x0 = (cx.floor() as i32 - pad).max(0);
+            let x1 = (cx.ceil() as i32 + pad + 1).min(self.w);
+            let y0 = (cy.floor() as i32 - pad).max(0);
+            let y1 = (cy.ceil() as i32 + pad + 1).min(self.h);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let solar = t.accent;
+            let gold = t.accent_hi;
+            let crest = t.lift;
+            let r_out = radius;
+            let r_in = radius * 0.62;
+            let hy = cy + radius * 0.12;
+            let gap = (radius * 0.16).max(1.5);
+            let beam_hx = radius * 1.14;
+            let beam_hy = (radius * 0.09).max(0.95);
+            let ec_cx = cx + radius * 0.12;
+            let ec_cy = cy + radius * 0.085;
+            let ec_r = r_in;
+            let stride = self.w as usize;
+            for py in y0..y1 {
+                let fy = py as f32 + 0.5;
+                for px in x0..x1 {
+                    let fx = px as f32 + 0.5;
+                    let dx = fx - cx;
+                    let dy = fy - cy;
+                    let dist = dx.hypot(dy);
+                    let dst = &mut self.pixels[py as usize * stride + px as usize];
+                    // Upper brushed titanium-gold eclipse crescent arch above horizon split.
+                    if fy < hy {
+                        let ec_d = (fx - ec_cx).hypot(fy - ec_cy) - ec_r;
+                        let ring_sdf = (dist - r_out).max((r_in - dist).max(-ec_d));
+                        let arch_sdf = ring_sdf.max(fy - (hy - gap * 0.55));
+                        let a = (0.5 - arch_sdf).clamp(0.0, 1.0);
+                        if a > 0.0 {
+                            let tx = ((dx + r_out) / (2.0 * r_out)).clamp(0.0, 1.0);
+                            let mut c = mix(solar, gold, tx * 0.85);
+                            let hi = (1.0 - (dx + radius * 0.12).hypot(dy + radius * 0.76) / (radius * 0.82)).clamp(0.0, 1.0);
+                            c = mix(c, crest, hi * 0.50);
+                            blend_pixel(dst, c, a);
+                        }
+                    }
+                    // Lower quiet reflection arc below horizon.
+                    if fy > hy {
+                        let low_sdf = (dist - r_out).max((r_in + radius * 0.09) - dist).max((hy + gap * 0.65) - fy);
+                        let a = (0.5 - low_sdf).clamp(0.0, 1.0);
+                        if a > 0.0 {
+                            let tx = ((dx + r_out) / (2.0 * r_out)).clamp(0.0, 1.0);
+                            blend_pixel(dst, mix(solar, gold, tx * 0.45), a * 0.46);
+                        }
+                    }
+                    // Crisp horizontal pill horizon beam.
+                    let qx = dx.abs() - (beam_hx - beam_hy).max(0.0);
+                    let qy = (fy - hy).abs();
+                    let beam_sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - beam_hy;
+                    let ba = (0.5 - beam_sdf).clamp(0.0, 1.0);
+                    if ba > 0.0 {
+                        let center = (1.0 - dx.abs() / beam_hx.max(1.0)).clamp(0.0, 1.0);
+                        blend_pixel(dst, mix(solar, crest, center.powf(0.75)), ba);
+                    }
+                }
+            }
+        }
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -779,8 +1556,25 @@ mod window {
         v * dpi() / 96
     }
 
+    fn scaled_f(v: f32) -> f32 {
+        v * dpi() as f32 / 96.0
+    }
+
     fn rect(at: [i32; 4]) -> RECT {
         RECT { left: scaled(at[0]), top: scaled(at[1]), right: scaled(at[2]), bottom: scaled(at[3]) }
+    }
+
+    fn frect(at: [i32; 4]) -> (f32, f32, f32, f32) {
+        let r = rect(at);
+        (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32)
+    }
+
+    /// Right-aligned header pill rect sized to `tag` plus status dot.
+    fn header_pill(tag: &str) -> [i32; 4] {
+        let text_w = label_width(tag, FontKind::Ui, 10, 600, 1);
+        let pill_w = (text_w + 30).max(94);
+        let right = SIZE.0 - MARGIN;
+        [right - pill_w, 24, right, 46]
     }
 
     /// The button at a point of the client area (pixels): 1 play now, 2 quit, 3 to 6 the load
@@ -816,135 +1610,86 @@ mod window {
         }
     }
 
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn fill(dc: HDC, r: &RECT, colour: Rgb) {
-        // SAFETY: `dc` is valid for the call (the function's contract); the brush is made here, used by FillRect
-        // while alive, and deleted before returning, so no handle leaks or outlives its use. `r` is a live reference.
-        unsafe {
-            let brush = CreateSolidBrush(col(colour));
-            FillRect(dc, r, brush);
-            DeleteObject(brush);
+    /// Draws the primary solar-gold CTA or calm obsidian secondary button with smooth hover blend
+    /// and tactile `scale(0.98)` press compression.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button_bg(
+        surf: &mut Surface<'_>,
+        t: &Theme,
+        at: [i32; 4],
+        radius_dp: f32,
+        primary: bool,
+        ice_accent: bool,
+        hover_t: f32,
+        scale: f32,
+    ) {
+        let fr = scale_rect(frect(at), scale);
+        let radius = scaled_f(radius_dp) * scale;
+        let stroke = scaled_f(1.0).max(1.0);
+        let pressed = scale < 0.995;
+        if primary {
+            let lift = if pressed { -0.04 } else { 0.14 * hover_t };
+            let a = if lift >= 0.0 { mix(t.accent, t.lift, lift) } else { mix(t.accent, t.bg, -lift) };
+            let b = if lift >= 0.0 { mix(t.accent_hi, t.lift, lift) } else { mix(t.accent_hi, t.bg, -lift) };
+            surf.round_rect(fr, radius, a, b, 1.0, None, None);
+            surf.round_rect(fr, radius, t.lift, t.lift, 0.24 + 0.10 * hover_t, Some(stroke), None);
+        } else if ice_accent {
+            let fill = if pressed { t.surface_press } else { mix(t.surface, t.surface_hi, hover_t) };
+            surf.round_rect(fr, radius, fill, fill, 1.0, None, None);
+            surf.round_rect(fr, radius, t.ice, t.ice, 0.45 + 0.20 * hover_t, Some(stroke), None);
+        } else {
+            let fill = if pressed { t.surface_press } else { mix(t.surface, t.surface_hi, hover_t) };
+            let edge_alpha = t.hairline_alpha + (t.focus_alpha - t.hairline_alpha) * hover_t;
+            surf.round_rect(fr, radius, fill, fill, 1.0, None, None);
+            surf.round_rect(fr, radius, t.hairline, t.hairline, edge_alpha, Some(stroke), None);
         }
     }
 
-    /// `r` from `a` at its left to `b` at its right (a column at a time).
-    ///
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn gradient(dc: HDC, r: &RECT, a: Rgb, b: Rgb) {
-        let w = (r.right - r.left).max(1);
-        for x in 0..w {
-            let t = if w > 1 { x as f32 / (w - 1) as f32 } else { 0.0 };
-            // SAFETY: as the function's.
-            unsafe { fill(dc, &RECT { left: r.left + x, right: r.left + x + 1, ..*r }, mix(a, b, t)) };
-        }
-    }
-
-    /// `draw` with its drawing cut to `r` with round ends (a radius of half its height is a pill).
-    ///
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn rounded(dc: HDC, r: &RECT, radius: i32, draw: impl FnOnce()) {
-        // SAFETY: the region is made, selected and deleted here; `dc` is the caller's.
-        unsafe {
-            let region = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, radius * 2, radius * 2);
-            SelectClipRgn(dc, region);
-            draw();
-            SelectClipRgn(dc, std::ptr::null_mut());
-            DeleteObject(region);
-        }
-    }
-
-    /// A rounded outline `width` thick, filled with `ground` when given.
-    ///
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn outline(dc: HDC, r: &RECT, radius: i32, colour: Rgb, width: i32, ground: Option<Rgb>) {
-        // SAFETY: the pen and brush are made here, selected out again and deleted; `dc` is the caller's.
-        unsafe {
-            const NULL_BRUSH: i32 = 5;
-            let pen = CreatePen(0, width.max(1), col(colour));
-            let brush = ground.map(|g| CreateSolidBrush(col(g)));
-            let old_pen = SelectObject(dc, pen);
-            let old_brush = SelectObject(dc, brush.unwrap_or_else(|| GetStockObject(NULL_BRUSH)));
-            RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            DeleteObject(pen);
-            if let Some(brush) = brush {
-                DeleteObject(brush);
-            }
-        }
-    }
-
-    /// A pill with a label, as the menu's buttons: pink to cyan with dark text when `on` (the
-    /// menu's picked button), an outline in `ink` otherwise. `hot`: under the pointer.
-    ///
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn pill(dc: HDC, at: [i32; 4], label: &str, on: bool, hot: bool, ink: Rgb, size: i32) {
-        // SAFETY: only the drawing helpers above, on the caller's `dc`.
-        unsafe {
-            let r = rect(at);
-            let radius = (r.bottom - r.top) / 2;
-            let upper = label.to_uppercase();
-            if on {
-                let lift = if hot { 0.22 } else { 0.0 };
-                let (a, b) = (mix(theme().pink, theme().lift, lift), mix(theme().cyan, theme().lift, lift));
-                rounded(dc, &r, radius, || gradient(dc, &r, a, b));
-                text(dc, &upper, at, size, true, theme().on_accent, DT_CENTER | DT_VCENTER, 1);
-            } else {
-                outline(dc, &r, radius, if hot { theme().text } else { ink }, scaled(2), hot.then_some(theme().row_hi));
-                text(dc, &upper, at, size, true, if hot { theme().text } else { ink }, DT_CENTER | DT_VCENTER, 1);
-            }
-        }
-    }
-
-    /// The "start the game when the preload is done" box and its label.
-    ///
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn check(dc: HDC, on: bool, hot: bool) {
-        // SAFETY: GDI calls on the caller's `dc` with pens, brushes and regions made and freed here.
-        unsafe {
-            let (box_at, row) = check_places();
-            let r = rect(box_at);
-            let radius = scaled(5);
-            if on {
-                rounded(dc, &r, radius, || gradient(dc, &r, theme().pink, theme().cyan));
-                // The tick, in the ground's colour.
-                let pen = CreatePen(0, scaled(2).max(2), col(theme().on_accent));
-                let old = SelectObject(dc, pen);
-                let (w, h) = (r.right - r.left, r.bottom - r.top);
-                let at = |fx: i32, fy: i32| (r.left + w * fx / 100, r.top + h * fy / 100);
-                let (x0, y0) = at(24, 52);
-                let (x1, y1) = at(43, 70);
-                let (x2, y2) = at(76, 32);
-                MoveToEx(dc, x0, y0, std::ptr::null_mut());
-                LineTo(dc, x1, y1);
-                LineTo(dc, x2, y2);
-                SelectObject(dc, old);
-                DeleteObject(pen);
-            } else {
-                outline(dc, &r, radius, if hot { theme().pink } else { theme().label }, 2, Some(if hot { theme().row_hi } else { theme().bg }));
-            }
-            let label = [box_at[2] + 10, row[1], row[2], row[3]];
-            text(dc, super::tr("preload.start_when_done"), label, 13, false, if hot || on { theme().text } else { theme().label }, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, 0);
+    /// Draws the vector checkbox (`on`: filled solar-gold + crisp obsidian tick; tactile press scale).
+    fn draw_check_bg(surf: &mut Surface<'_>, t: &Theme, on: bool, hover_t: f32, scale: f32) {
+        let (box_at, _) = check_places();
+        let fr = scale_rect(frect(box_at), scale);
+        let radius = scaled_f(5.0) * scale;
+        let stroke = scaled_f(1.1).max(1.0);
+        if on {
+            let a = mix(t.accent, t.lift, 0.12 * hover_t);
+            let b = mix(t.accent_hi, t.lift, 0.12 * hover_t);
+            surf.round_rect(fr, radius, a, b, 1.0, None, None);
+            let (w, h) = (fr.2 - fr.0, fr.3 - fr.1);
+            let pt = |fx: f32, fy: f32| (fr.0 + w * fx, fr.1 + h * fy);
+            let p0 = pt(0.24, 0.53);
+            let p1 = pt(0.43, 0.71);
+            let p2 = pt(0.76, 0.33);
+            let hw = scaled_f(1.0).max(1.0);
+            surf.segment(p0, p1, hw, t.on_accent);
+            surf.segment(p1, p2, hw, t.on_accent);
+        } else {
+            let fill = mix(t.surface, t.surface_hi, hover_t);
+            let edge_alpha = t.hairline_alpha + (t.focus_alpha - t.hairline_alpha) * hover_t;
+            surf.round_rect(fr, radius, fill, fill, 1.0, None, None);
+            surf.round_rect(fr, radius, t.hairline, t.hairline, edge_alpha, Some(stroke), None);
         }
     }
 
     /// # Safety
     /// `dc` is a device context to draw into.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn text(dc: HDC, what: &str, at: [i32; 4], size: i32, bold: bool, colour: Rgb, format: u32, spacing: i32) {
-        // SAFETY: `dc` is valid (the function's contract). `face` (NUL-terminated by `wide`) and `w` (the same)
-        // outlive the CreateFontW and DrawTextW calls that read them; length -1 tells DrawTextW to stop at the NUL.
-        // `r` is a local RECT, writable for DrawTextW. The font is selected out (`old` restored) before DeleteObject,
-        // and the text colour and character extra are reset or left only on the caller's `dc`.
+    unsafe fn text(
+        dc: HDC,
+        what: &str,
+        at: [i32; 4],
+        kind: FontKind,
+        size: i32,
+        weight: i32,
+        colour: Rgb,
+        format: u32,
+        spacing: i32,
+    ) {
+        // SAFETY: `dc` is valid; `f` and `w` live across `CreateFontW` and `DrawTextW`;
+        // GDI state is restored and the temporary font object deleted before returning.
         unsafe {
-            let face = face();
-            let font = CreateFontW(-scaled(size), 0, 0, 0, if bold { 700 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            let f = face_for(kind);
+            let font = CreateFontW(-scaled(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
             let old = SelectObject(dc, font);
             SetTextColor(dc, col(colour));
             SetTextCharacterExtra(dc, scaled(spacing));
@@ -967,107 +1712,329 @@ mod window {
         pub(super) load: usize,
         pub(super) paused: bool,
         pub(super) start_when_done: bool,
+        pub(super) motion: MotionState,
         pub(super) now: Instant,
     }
 
     impl View {
-        fn current() -> View {
+        fn current(hwnd: HWND) -> View {
+            let p = progress();
+            let hover = HOVER.load(Ordering::Relaxed);
+            let pressed = PRESSED.load(Ordering::Relaxed);
+            let load = LOAD.load(Ordering::Relaxed);
+            let paused = PAUSED.load(Ordering::Relaxed);
+            let now = Instant::now();
+            let (target_frac, indeterminate) = target_progress_frac(&p);
+            let motion = {
+                let mut guard = super::lock(&MOTION);
+                let dt = guard.1.map_or(0.0, |prev| now.duration_since(prev).as_secs_f32());
+                guard.1 = Some(now);
+                let animating = guard.0.step(dt, p.step, target_frac, indeterminate, paused, hover, pressed, preset_index(load));
+                if guard.2 != animating && !hwnd.is_null() {
+                    guard.2 = animating;
+                    let period = if animating { TIMER_ANIM_MS } else { TIMER_IDLE_MS };
+                    // SAFETY: `hwnd` is the live window on this UI thread.
+                    unsafe { SetTimer(hwnd, 1, period, None) };
+                }
+                guard.0.clone()
+            };
             View {
-                progress: progress(),
+                progress: p,
                 log: super::lock(&super::LOG_PATH).clone(),
                 resume: super::lock(&super::RESUME).clone(),
-                hover: HOVER.load(Ordering::Relaxed),
-                load: LOAD.load(Ordering::Relaxed),
-                paused: PAUSED.load(Ordering::Relaxed),
+                hover,
+                load,
+                paused,
                 start_when_done: START_WHEN_DONE.load(Ordering::Relaxed),
-                now: Instant::now(),
+                motion,
+                now,
             }
         }
     }
 
-    /// # Safety
-    /// `dc` is a device context the size of the client area.
-    pub(super) unsafe fn paint(dc: HDC, client: &RECT, v: &View) {
+    /// Renders all 2027 Solstice Obsidian Pro vector chrome into a 32-bit BGRA pixel buffer.
+    pub(super) fn paint_chrome(pixels: &mut [u32], w: i32, h: i32, t: &Theme, v: &View) {
+        let mut surf = Surface::new(pixels, w, h);
         let p = &v.progress;
-        let (mut step, count, activity) = lines(p, v.now);
-        if !v.resume.is_empty() {
-            step = format!("{step}  -  {}", v.resume);
+        let right = SIZE.0 - MARGIN;
+        let stroke = scaled_f(1.0).max(1.0);
+
+        // True deep obsidian canvas (#07080A in dark mode).
+        surf.fill_rect(0, 0, w, h, t.bg);
+        // Subtle 1px translucent outer edge + soft centered top specular light catch.
+        let b = scaled(1).max(1);
+        surf.blend_rect(0, 0, w, b, t.hairline, t.hairline_alpha);
+        surf.blend_rect(0, h - b, w, h, t.hairline, t.hairline_alpha);
+        surf.blend_rect(0, 0, b, h, t.hairline, t.hairline_alpha);
+        surf.blend_rect(w - b, 0, w, h, t.hairline, t.hairline_alpha);
+        surf.specular_line(w / 10, 0, w - w / 10, b, t.accent_hi, 0.34);
+
+        // Procedural Solstice VI Solar-Eclipse Emblem beside header title.
+        surf.draw_solstice_emblem(scaled_f(MARGIN as f32 + 12.0), scaled_f(35.0), scaled_f(11.5), t);
+
+        // Right-aligned status pill (`SOLSTICE VI`) with calm 5px status dot.
+        let tag = edition_tag_for(crate::header::build_name());
+        let pill = header_pill(&tag);
+        let pill_f = frect(pill);
+        let pill_r = (pill_f.3 - pill_f.1) * 0.5;
+        surf.round_rect(pill_f, pill_r, t.surface, t.surface, 1.0, None, None);
+        surf.round_rect(pill_f, pill_r, t.hairline, t.hairline, t.hairline_alpha, Some(stroke), None);
+        let dot_col = if p.finished {
+            t.mint
+        } else if v.paused {
+            t.ice
+        } else {
+            t.accent_hi
+        };
+        surf.circle(pill_f.0 + scaled_f(11.5), (pill_f.1 + pill_f.3) * 0.5, scaled_f(2.6), dot_col, 1.0);
+
+        // Elevated obsidian progress card (#0D0F14) with 1px translucent hairline + top specular edge.
+        let card = frect([MARGIN, 64, right, 166]);
+        let card_r = scaled_f(12.0);
+        surf.round_rect(card, card_r, t.surface, t.surface, 1.0, None, None);
+        surf.round_rect(card, card_r, t.hairline, t.hairline, t.hairline_alpha, Some(stroke), None);
+        surf.specular_line(card.0 as i32 + scaled(14), card.1 as i32, card.2 as i32 - scaled(14), b, t.hairline, t.specular_alpha);
+
+        // Precision 7px pill progress track + smooth interpolated fill.
+        let card_l = MARGIN + 18;
+        let card_r_x = right - 18;
+        let bar = frect([card_l, 112, card_r_x, 119]);
+        let bar_r = (bar.3 - bar.1) * 0.5;
+        surf.round_rect(bar, bar_r, t.track, t.track, 1.0, None, None);
+
+        let (target_frac, indeterminate) = target_progress_frac(p);
+        let frac = if v.motion.initialized { v.motion.visual_frac } else { target_frac };
+        if indeterminate {
+            let span = bar.2 - bar.0;
+            if v.motion.reduced_motion || v.paused {
+                let c = if v.paused { t.ice } else { t.accent };
+                surf.round_rect(bar, bar_r, c, c, 0.35, None, Some((bar.0, bar.0 + span * 0.22)));
+            } else {
+                let pill_w = span * 0.24;
+                let travel = span + pill_w;
+                let x0 = bar.0 - pill_w + travel * v.motion.shimmer_phase;
+                let x1 = x0 + pill_w;
+                surf.round_rect(bar, bar_r, t.accent, t.accent_hi, 0.85, None, Some((x0, x1)));
+            }
+        } else if frac > 0.001 {
+            let fill_w = ((bar.2 - bar.0) * frac).max(bar_r * 1.8).min(bar.2 - bar.0);
+            let clip_x1 = bar.0 + fill_w;
+            let (left_c, right_c) = if p.finished {
+                (mix(t.mint, t.accent_hi, 0.12), t.mint)
+            } else if v.paused {
+                (mix(t.ice, t.surface_hi, 0.15), t.ice)
+            } else {
+                (t.accent, t.accent_hi)
+            };
+            surf.round_rect(bar, bar_r, left_c, right_c, 1.0, None, Some((bar.0, clip_x1)));
+            // Subtle luminous leading tip while actively compiling.
+            if !p.finished && !v.paused && frac < 0.995 {
+                let glint_w = scaled_f(6.0);
+                surf.round_rect(bar, bar_r, right_c, t.lift, 0.55, None, Some(((clip_x1 - glint_w).max(bar.0), clip_x1)));
+            }
         }
+        surf.round_rect(bar, bar_r, t.hairline, t.hairline, t.hairline_alpha, Some(stroke), None);
+
+        // Optional CPU load segmented pill rail + Pause/Resume chip.
+        if extra() > 0 {
+            let rail = frect(RAIL);
+            let rail_r = scaled_f(9.0);
+            surf.round_rect(rail, rail_r, t.track, t.track, 1.0, None, None);
+            surf.round_rect(rail, rail_r, t.hairline, t.hairline, t.hairline_alpha, Some(stroke), None);
+
+            // Subtle hover highlight on non-active segments.
+            let active_idx = preset_index(v.load);
+            for i in 0..PRESETS.len() {
+                let ht = v.motion.hover_alpha[3 + i];
+                if i != active_idx && ht > 0.01 {
+                    let sr = scale_rect(frect(preset(i)), v.motion.press_scale[3 + i]);
+                    surf.round_rect(sr, scaled_f(6.5), t.surface, t.surface, ht * 0.85, None, None);
+                }
+            }
+
+            // Smooth sliding active thumb pill across the segmented rail.
+            let thumb_pos = if v.motion.initialized { v.motion.preset_thumb } else { active_idx as f32 };
+            let p0 = frect(preset(0));
+            let p_last = frect(preset(PRESETS.len() - 1));
+            let seg_step = (p_last.0 - p0.0) / (PRESETS.len() - 1) as f32;
+            let seg_w = p0.2 - p0.0;
+            let tx0 = p0.0 + seg_step * thumb_pos;
+            let thumb_rect = scale_rect((tx0, p0.1, tx0 + seg_w, p0.3), v.motion.press_scale[3 + active_idx]);
+            surf.round_rect(thumb_rect, scaled_f(6.5), t.surface_hi, t.surface_hi, 1.0, None, None);
+            surf.round_rect(thumb_rect, scaled_f(6.5), t.hairline, t.hairline, t.focus_alpha, Some(stroke), None);
+            // Restrained 2px solar-gold indicator tick centered at bottom of active thumb.
+            let ind_hw = seg_w * 0.22;
+            let ind_cx = (thumb_rect.0 + thumb_rect.2) * 0.5;
+            let ind_h = scaled_f(2.0).max(2.0);
+            let ind = (ind_cx - ind_hw, thumb_rect.3 - ind_h - scaled_f(1.5), ind_cx + ind_hw, thumb_rect.3 - scaled_f(1.5));
+            surf.round_rect(ind, ind_h * 0.5, t.accent, t.accent_hi, 0.95, None, None);
+
+            draw_button_bg(&mut surf, t, PAUSE, 8.0, false, v.paused, v.motion.hover_alpha[7], v.motion.press_scale[7]);
+        }
+
+        // Subtle hairline above footer when controls are not shown.
+        if extra() == 0 {
+            let fy = scaled(199);
+            surf.blend_rect(scaled(MARGIN), fy, scaled(right), fy + b, t.hairline, t.divider_alpha);
+        }
+
+        // Checkbox.
+        if look().check {
+            draw_check_bg(&mut surf, t, v.start_when_done, v.motion.hover_alpha[8], v.motion.press_scale[8]);
+        }
+
+        // Action buttons: calm obsidian Quit + refined solar-gold Play now.
+        let (play, quit) = buttons();
+        draw_button_bg(&mut surf, t, play, 8.0, true, false, v.motion.hover_alpha[1], v.motion.press_scale[1]);
+        draw_button_bg(&mut surf, t, quit, 8.0, false, false, v.motion.hover_alpha[2], v.motion.press_scale[2]);
+    }
+
+    /// Draws all GDI text layers cleanly on top of the vector DIB buffer.
+    ///
+    /// # Safety
+    /// `dc` is a valid device context backed by the DIB canvas of `client`'s size.
+    unsafe fn paint_labels(dc: HDC, t: &Theme, v: &View) {
+        let p = &v.progress;
+        let about = if v.hover == 1 { super::tr(look().play_about) } else { super::tr(look().about) };
+        let m = display_metrics(p, v.now, &v.resume, v.paused, about);
         let hover = v.hover;
-        // SAFETY: `dc` is valid and the size of `client` (the function's contract), so drawing at `client`'s
-        // coordinates stays inside it. The frame brush is made and deleted here; `client` and every RECT passed on
-        // are live references; the helpers are called with that same `dc`, as their contracts need. The closures only
-        // call helpers on the same `dc` and borrow locals that outlive each `rounded` call.
+        let right = SIZE.0 - MARGIN;
+        let card_l = MARGIN + 18;
+        let card_r_x = right - 18;
+        let tag = edition_tag_for(crate::header::build_name());
+        let pill = header_pill(&tag);
+
+        // SAFETY: `dc` is the caller's live DIB memory DC; all helpers restore and delete their GDI objects.
         unsafe {
-            // The menu's ground: dark, a little more violet to the right, a frame, the gradient on top.
-            gradient(dc, client, theme().bg, theme().row_hi);
-            let frame = CreateSolidBrush(col(theme().border));
-            FrameRect(dc, client, frame);
-            DeleteObject(frame);
-            gradient(dc, &RECT { left: 0, top: 0, right: client.right, bottom: scaled(4) }, theme().pink, theme().cyan);
             SetBkMode(dc, 1);
-            let right = SIZE.0 - MARGIN;
-            // The header, small caps style: capitals, spaced.
-            text(dc, &super::tr(look().title).to_uppercase(), [MARGIN, 18, right, 50], 21, true, theme().text, DT_LEFT | DT_VCENTER, 2);
-            text(dc, crate::header::build_name(), [MARGIN, 30, right, 50], 13, false, theme().muted, DT_RIGHT, 0);
-            gradient(dc, &rect([MARGIN, 54, right, 55]), theme().pink, theme().cyan);
-            let step_colour = if p.finished { theme().mint } else { theme().label };
-            text(dc, &step, [MARGIN, 62, right, 84], 15, false, step_colour, DT_LEFT | DT_END_ELLIPSIS, 0);
-            // The bar: a rounded track, filled pink to cyan.
-            let bar = rect([MARGIN, 94, right, 108]);
-            let radius = (bar.bottom - bar.top) / 2;
-            rounded(dc, &bar, radius, || fill(dc, &bar, theme().row_hi));
-            let full = p.finished && p.total > 0;
-            let width = if p.total > 0 && !full { i64::from(bar.right - bar.left) * p.done.min(p.total) as i64 / p.total as i64 } else { 0 };
-            let width = if full { bar.right - bar.left } else { width as i32 };
-            if width > 0 {
-                let part = RECT { right: bar.left + width, ..bar };
-                rounded(dc, &part, radius, || gradient(dc, &part, theme().pink, theme().cyan));
+
+            // Header: clean sentence/title case Display title + right status pill.
+            text(dc, super::tr(look().title), [MARGIN + 32, 18, pill[0] - 12, 52], FontKind::Display, 18, 600, t.text, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, 0);
+            text(dc, &tag, [pill[0] + 19, pill[1], pill[2] - 10, pill[3]], FontKind::Ui, 10, 600, t.label, DT_LEFT | DT_VCENTER, 1);
+
+            // Progress card: step title (left) + tabular percentage hero (right).
+            let step_colour = if p.finished { t.mint } else { t.text };
+            text(dc, &m.step_title, [card_l, 78, card_r_x - 76, 102], FontKind::Ui, 13, 600, step_colour, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, 0);
+            let pct_colour = if p.finished {
+                t.mint
+            } else if v.paused {
+                t.ice
+            } else {
+                t.text
+            };
+            text(dc, &m.pct_badge, [card_r_x - 74, 76, card_r_x, 102], FontKind::Mono, 15, 700, pct_colour, DT_RIGHT | DT_VCENTER, 0);
+
+            // Progress card: tabular counters (left) + elapsed / ETA (right).
+            text(dc, &m.count_left, [card_l, 130, card_l + 270, 152], FontKind::Mono, 12, 400, t.label, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, 0);
+            if !m.timing_right.is_empty() {
+                let time_col = if p.finished {
+                    t.mint
+                } else if v.paused {
+                    t.ice
+                } else {
+                    t.muted
+                };
+                text(dc, &m.timing_right, [card_l + 250, 130, card_r_x, 152], FontKind::Mono, 12, 400, time_col, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS, 0);
             }
-            outline(dc, &bar, radius, theme().border, 1, None);
-            text(dc, &count, [MARGIN, 116, right, 138], 15, false, theme().text, DT_LEFT, 0);
-            text(dc, &activity, [MARGIN, 140, right, 160], 13, false, theme().amber, DT_LEFT, 0);
-            text(dc, super::tr(look().about), [MARGIN, 172, right, 192], 13, false, theme().muted, DT_LEFT, 0);
-            text(dc, super::tr(look().play_about), [MARGIN, 192, right, 212], 13, false, theme().muted, DT_LEFT, 0);
-            if look().check {
-                check(dc, v.start_when_done, hover == 8);
-            }
-            if !v.log.is_empty() {
-                let shown = super::tr_format("preload.log", &[&v.log]);
-                text(dc, &shown, [MARGIN, 276 + extra(), right, 296 + extra()], 11, false, theme().muted, DT_LEFT | DT_PATH_ELLIPSIS, 0);
-            }
+
+            // Single calm 1-line status strip (high-signal; cuts multi-sentence helper clutter).
+            let status_col = match m.status_kind {
+                StatusKind::Quiet => t.muted,
+                StatusKind::Notice => t.amber,
+                StatusKind::Paused => t.ice,
+            };
+            text(dc, &m.status_line, [MARGIN, 174, right, 194], FontKind::Ui, 12, 400, status_col, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, 0);
+
+            // Optional CPU load segmented rail + Pause/Resume chip.
             if extra() > 0 {
                 let (load, paused) = (v.load, v.paused);
-                let now = if paused {
+                let now_label = if paused {
                     super::tr_format("preload.load_paused", &[&load])
                 } else if load >= 100 {
                     super::tr("preload.load_max").to_string()
                 } else {
                     super::tr_format("preload.load_now", &[&load])
                 };
-                text(dc, &now, [MARGIN, 218, right, 240], 13, false, theme().label, DT_LEFT, 0);
-                for (i, p) in PRESETS.iter().enumerate() {
-                    let label = if *p >= 100 { super::tr("preload.load_max_button").to_string() } else { format!("{p} %") };
-                    pill(dc, preset(i), &label, load == *p, hover as usize == 3 + i, theme().label, 12);
+                text(dc, &now_label, [MARGIN, 200, right, 218], FontKind::Ui, 11, 600, t.muted, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, 0);
+                for (i, preset_pct) in PRESETS.iter().enumerate() {
+                    let label = if *preset_pct >= 100 {
+                        super::tr("preload.load_max_button").to_string()
+                    } else {
+                        format!("{preset_pct}%")
+                    };
+                    let active = load == *preset_pct;
+                    let hot = hover as usize == 3 + i;
+                    let ink = if active { t.text } else if hot { t.text } else { t.muted };
+                    let kind = if *preset_pct >= 100 { FontKind::Ui } else { FontKind::Mono };
+                    text(dc, &label, preset(i), kind, 11, if active { 600 } else { 400 }, ink, DT_CENTER | DT_VCENTER, 0);
                 }
-                let label = super::tr(if paused { "preload.resume_button" } else { "preload.pause" });
-                pill(dc, PAUSE, label, paused, hover == 7, theme().label, 12);
+                let pause_label = super::tr(if paused { "preload.resume_button" } else { "preload.pause" });
+                let pause_ink = if paused { t.ice } else if hover == 7 { t.text } else { t.label };
+                text(dc, pause_label, PAUSE, FontKind::Ui, 12, 600, pause_ink, DT_CENTER | DT_VCENTER, 0);
             }
+
+            // Checkbox label.
+            if look().check {
+                let (box_at, row) = check_places();
+                let label = [box_at[2] + 10, row[1], row[2], row[3]];
+                let ink = if hover == 8 || v.start_when_done { t.text } else { t.label };
+                text(dc, super::tr("preload.start_when_done"), label, FontKind::Ui, 12, 400, ink, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, 0);
+            }
+
+            // Action buttons.
             let (play, quit) = buttons();
-            pill(dc, play, super::tr(look().play), true, hover == 1, theme().on_accent, BIG);
-            pill(dc, quit, super::tr("preload.quit"), false, hover == 2, theme().text, BIG);
+            text(dc, super::tr(look().play), play, FontKind::Ui, BIG, 600, t.on_accent, DT_CENTER | DT_VCENTER, 0);
+            let quit_ink = if hover == 2 { t.text } else { t.label };
+            text(dc, super::tr("preload.quit"), quit, FontKind::Ui, BIG, 600, quit_ink, DT_CENTER | DT_VCENTER, 0);
+
+            // Whisper-quiet log path footer.
+            if !v.log.is_empty() {
+                let shown = super::tr_format("preload.log", &[&v.log]);
+                text(dc, &shown, [MARGIN, 254 + extra(), right, 274 + extra()], FontKind::Mono, 10, 400, t.muted, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS, 0);
+            }
+        }
+    }
+
+    /// # Safety
+    /// `dc` is the window's device context and `client` its client area.
+    pub(super) unsafe fn paint(dc: HDC, client: &RECT, v: &View) {
+        let (w, h) = (client.right.max(1), client.bottom.max(1));
+        // SAFETY: `dc` is valid for the call; DIBSection memory is valid until `bitmap` is deleted,
+        // selected out before deletion, and `BitBlt` copies the completed frame in one flicker-free blit.
+        unsafe {
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mem = CreateCompatibleDC(dc);
+            let bitmap = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(mem);
+                return;
+            }
+            let old = SelectObject(mem, bitmap);
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
+            let t = theme();
+            paint_chrome(pixels, w, h, t, v);
+            paint_labels(mem, t, v);
+            GdiFlush();
+            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bitmap);
+            DeleteDC(mem);
         }
     }
 
     unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let point = || ((lparam & 0xFFFF) as i16 as i32, (lparam >> 16 & 0xFFFF) as i16 as i32);
-        // SAFETY: the system calls this window procedure on the thread that made the window, with the `hwnd` of
-        // that window, which stays valid for the whole call (DestroyWindow's WM_DESTROY comes through here before it
-        // goes). `ps` and `client` are zeroed locals (plain C structs, valid all-zero) that BeginPaint and
-        // GetClientRect fill and that outlive their uses; BeginPaint and EndPaint are paired in WM_PAINT. The memory
-        // DC and bitmap are made from `dc`, the bitmap is selected out again before being deleted, and `mem` is the
-        // client's size, as `paint` requires. Nothing else holds a pointer past its call; null RECT for
-        // InvalidateRect means the whole client area. Unhandled messages go to DefWindowProcW with the original arguments.
+        // SAFETY: called on the window's owning UI thread with valid `hwnd`.
         unsafe {
             match message {
                 WM_ERASEBKGND => return 1,
@@ -1076,27 +2043,34 @@ mod window {
                     let dc = BeginPaint(hwnd, &mut ps);
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut client);
-                    // Drawn off screen and copied over, so nothing flickers.
-                    let mem = CreateCompatibleDC(dc);
-                    let bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
-                    let old = SelectObject(mem, bitmap);
-                    paint(mem, &client, &View::current());
-                    BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-                    SelectObject(mem, old);
-                    DeleteObject(bitmap);
-                    DeleteDC(mem);
+                    paint(dc, &client, &View::current(hwnd));
                     EndPaint(hwnd, &ps);
                     return 0;
                 }
                 WM_TIMER => {
-                    if ENDED.load(Ordering::Relaxed) && !stays_open(true, progress().finished, START_WHEN_DONE.load(Ordering::Relaxed)) {
+                    let p = progress();
+                    let shown = SHOWN.load(Ordering::Relaxed);
+                    if ENDED.load(Ordering::Relaxed)
+                        && (!shown || !stays_open(true, p.finished, START_WHEN_DONE.load(Ordering::Relaxed)))
+                    {
                         DestroyWindow(hwnd);
+                    } else if !shown {
+                        if should_show_window(&p, look().defer_until_missing) {
+                            SHOWN.store(true, Ordering::Relaxed);
+                            SetTimer(hwnd, 1, TIMER_IDLE_MS, None);
+                            ShowWindow(hwnd, SW_SHOW);
+                            SetForegroundWindow(hwnd);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     } else {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     return 0;
                 }
                 WM_MOUSEMOVE => {
+                    if !TRACKING_LEAVE.swap(true, Ordering::Relaxed) {
+                        track_mouse_leave(hwnd);
+                    }
                     let (x, y) = point();
                     let over = button_at(x, y);
                     if HOVER.swap(over, Ordering::Relaxed) != over {
@@ -1104,29 +2078,63 @@ mod window {
                     }
                     return 0;
                 }
-                WM_LBUTTONUP => {
+                WM_MOUSELEAVE => {
+                    TRACKING_LEAVE.store(false, Ordering::Relaxed);
+                    if HOVER.swap(0, Ordering::Relaxed) != 0 {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                WM_SETCURSOR if (lparam & 0xFFFF) == 1 => {
+                    let cursor = if HOVER.load(Ordering::Relaxed) != 0 { IDC_HAND } else { IDC_ARROW };
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
+                    return 1;
+                }
+                WM_LBUTTONDOWN => {
                     let (x, y) = point();
-                    let pressed = button_at(x, y);
-                    if pressed == 8 {
-                        // The box: the window stays.
+                    let hit = button_at(x, y);
+                    HOVER.store(hit, Ordering::Relaxed);
+                    if hit != 0 {
+                        PRESSED.store(hit, Ordering::Relaxed);
+                        set_capture(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                WM_LBUTTONUP => {
+                    let was_pressed = PRESSED.swap(0, Ordering::Relaxed);
+                    if was_pressed != 0 {
+                        release_capture();
+                    }
+                    let (x, y) = point();
+                    let over = button_at(x, y);
+                    HOVER.store(over, Ordering::Relaxed);
+                    let committed = release_action(was_pressed, over);
+                    if committed == 8 {
                         START_WHEN_DONE.fetch_xor(true, Ordering::Relaxed);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
-                    } else if pressed >= 3 {
-                        // A load preset or pause: the window stays.
-                        pressed_control(pressed);
+                    } else if committed >= 3 {
+                        pressed_control(committed);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
-                    } else if pressed != 0 {
-                        CHOICE.store(pressed, Ordering::Relaxed);
+                    } else if committed != 0 {
+                        CHOICE.store(committed, Ordering::Relaxed);
                         DestroyWindow(hwnd);
+                    } else if was_pressed != 0 {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                WM_CAPTURECHANGED => {
+                    if PRESSED.swap(0, Ordering::Relaxed) != 0 {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     return 0;
                 }
                 // No key plays now: the window comes to the front when it opens, and an Enter
-                // meant for another window (2026-12-10: 2.3 min into 83,495 pipelines) skipped
-                // the preload and left them all to the game's loading screen. Play now is a click.
+                // meant for another window skipped the preload. Play now is an explicit click.
                 WM_SETTINGCHANGE if darner_hle::modules::theme::is_setting_change(lparam) => {
-                    // The system's theme changed: take it and draw again.
                     follow_system(hwnd);
+                    super::lock(&MOTION).0.reduced_motion = prefers_reduced_motion();
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
@@ -1149,6 +2157,10 @@ mod window {
     /// Shows the window and returns once it is gone: the preload ended, or a choice was made.
     /// Without a window it waits for the preload's end.
     pub(super) fn show() {
+        {
+            let mut m = super::lock(&MOTION);
+            *m = (MotionState::new(prefers_reduced_motion()), None, false);
+        }
         // SAFETY: a window of our own class on this thread, with its message loop.
         let made = unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
@@ -1170,7 +2182,7 @@ mod window {
             AdjustWindowRect(&mut r, style, 0);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-            let title = wide(&format!("Darner {}", crate::header::build_name()));
+            let title = wide(window_title());
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -1194,9 +2206,15 @@ mod window {
                 );
             } else {
                 follow_system(hwnd);
-                SetTimer(hwnd, 1, 250, None);
-                ShowWindow(hwnd, SW_SHOW);
-                SetForegroundWindow(hwnd);
+                if look().defer_until_missing == 0 {
+                    SHOWN.store(true, Ordering::Relaxed);
+                    SetTimer(hwnd, 1, TIMER_IDLE_MS, None);
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
+                } else {
+                    SHOWN.store(false, Ordering::Relaxed);
+                    SetTimer(hwnd, 1, 50, None);
+                }
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
@@ -1247,16 +2265,15 @@ mod tests {
     #[test]
     fn both_themes_read_at_wcag_aa() {
         for (name, t) in [("dark", &window::DARK), ("light", &window::LIGHT)] {
-            // every text colour on both grounds it is drawn on (the page's gradient runs bg to
-            // row_hi; the hovered button is row_hi)
-            for (what, ink) in [("text", t.text), ("label", t.label), ("muted", t.muted), ("mint", t.mint), ("amber", t.amber)] {
-                for ground in [t.bg, t.row_hi] {
+            // Every text colour on every surface it is drawn on (window bg, card surface, hovered surface).
+            for (what, ink) in [("text", t.text), ("label", t.label), ("muted", t.muted), ("ice", t.ice), ("mint", t.mint), ("amber", t.amber)] {
+                for ground in [t.bg, t.surface, t.surface_hi] {
                     let c = contrast(ink, ground);
                     assert!(c >= 4.5, "{name} {what} {ink:?} on {ground:?}: {c:.2}");
                 }
             }
-            // the buttons' label and the tick on the accents' gradient
-            for accent in [t.pink, t.cyan] {
+            // Deep obsidian ink on warm solar-gold buttons and checkbox ticks.
+            for accent in [t.accent, t.accent_hi] {
                 let c = contrast(t.on_accent, accent);
                 assert!(c >= 4.5, "{name} on_accent on {accent:?}: {c:.2}");
             }
@@ -1266,9 +2283,155 @@ mod tests {
     #[test]
     fn the_light_theme_is_light_and_keeps_the_accents() {
         let (d, l) = (&window::DARK, &window::LIGHT);
-        assert_eq!((l.pink, l.cyan), (d.pink, d.cyan));
+        assert_eq!((l.accent, l.accent_hi), (d.accent, d.accent_hi));
         assert!(contrast(l.bg, (255, 255, 255)) < contrast(d.bg, (255, 255, 255)));
         assert!(contrast(l.text, l.bg) > 10.0);
+    }
+
+    #[test]
+    fn solstice_vi_branding_and_obsidian_pro_chrome_render_cleanly() {
+        assert_eq!(window::window_title(), "Solstice VI");
+        assert!(!window::window_title().contains("Darner"));
+        assert!(!window::window_title().contains("dev"));
+        assert_eq!(window::edition_tag_for("dev"), "SOLSTICE VI");
+        assert_eq!(window::edition_tag_for(""), "SOLSTICE VI");
+        assert_eq!(window::edition_tag_for("solstice-v16"), "SOLSTICE VI");
+        assert_eq!(window::edition_tag_for("v2.0.0"), "SOLSTICE VI  \u{00B7}  V2.0.0");
+
+        let (w, h) = (580, 344);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut motion = window::MotionState::new(false);
+        motion.step(0.016, 2, 0.42, false, false, 0, 0, 3);
+        let v = window::View {
+            progress: Progress { step: 2, done: 4200, total: 10000, ..Progress::NEW },
+            log: String::new(),
+            resume: String::new(),
+            hover: 0,
+            load: 100,
+            paused: false,
+            start_when_done: true,
+            motion,
+            now: Instant::now(),
+        };
+        window::paint_chrome(&mut pixels, w, h, &window::DARK, &v);
+        let rgb = |x: i32, y: i32| {
+            let p = pixels[(y * w + x) as usize];
+            (((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8)
+        };
+        // Deep obsidian canvas (#07080A) and elevated card (#0D0F14).
+        assert_eq!(window::DARK.bg, (7, 8, 10));
+        assert_eq!(window::DARK.surface, (13, 15, 20));
+        assert_eq!(window::DARK.surface_hi, (19, 22, 30));
+        assert_eq!(rgb(10, 180), window::DARK.bg);
+        assert_eq!(rgb(80, 90), window::DARK.surface);
+        // Subtle warm top specular highlight at center (refined, never loud full-width neon).
+        let top_mid = rgb(w / 2, 0);
+        assert!(top_mid.0 > window::DARK.bg.0 + 40 && top_mid.0 > top_mid.2, "expected warm top specular, got {top_mid:?}");
+        // Zero 2024 pink/magenta (#FF4FA3) or neon cyan (#5CEBFF) pixels anywhere in the rendered frame.
+        assert!(
+            pixels.iter().all(|&p| {
+                let (r, g, b) = (((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8);
+                !(r > 200 && b > 140 && g < 120) && !(b > 220 && g > 200 && r < 140)
+            }),
+            "unexpected 2024 neon pink/cyan pixel in Solstice Obsidian Pro chrome"
+        );
+        // Procedural Solar-Eclipse Emblem painted refined warm titanium-gold pixels in header.
+        let emblem_warm = (22..48)
+            .flat_map(|y| (22..50).map(move |x| rgb(x, y)))
+            .filter(|&(r, g, b)| r > 160 && g > 110 && r > b)
+            .count();
+        assert!(emblem_warm > 40, "expected Solar-Eclipse Emblem pixels, found {emblem_warm}");
+    }
+
+    #[test]
+    fn motion_state_eases_progress_and_honors_reduced_motion() {
+        let mut m = window::MotionState::new(false);
+        // First frame initializes to current progress cleanly.
+        m.step(0.016, 2, 0.20, false, false, 0, 0, 3);
+        assert!((m.visual_frac - 0.20).abs() < 1e-5);
+        // Progress advances smoothly via ease-out rather than jumping in 1 frame.
+        let active = m.step(0.016, 2, 0.80, false, false, 1, 1, 1);
+        assert!(active);
+        assert!(m.visual_frac > 0.20 && m.visual_frac < 0.80);
+        assert!(m.hover_alpha[1] > 0.0 && m.hover_alpha[1] < 1.0);
+        assert!(m.press_scale[1] < 1.0 && m.press_scale[1] >= 0.98);
+        assert!(m.preset_thumb < 3.0 && m.preset_thumb > 1.0);
+        // Settling across ~350ms lands cleanly on exact target.
+        for _ in 0..40 {
+            m.step(0.016, 2, 0.80, false, false, 1, 0, 1);
+        }
+        assert!((m.visual_frac - 0.80).abs() < 0.002);
+        assert!((m.press_scale[1] - 1.0).abs() < 0.002);
+        assert!((m.preset_thumb - 1.0).abs() < 0.01);
+
+        // Reduced motion snaps immediately and never drives indeterminate animation loops.
+        let mut rm = window::MotionState::new(true);
+        assert!(!rm.step(0.016, 1, 0.0, true, false, 2, 2, 0));
+        assert!(!rm.step(0.016, 2, 0.65, false, false, 2, 2, 2));
+        assert!((rm.visual_frac - 0.65).abs() < 1e-5);
+        assert_eq!(rm.hover_alpha[2], 1.0);
+        assert_eq!(rm.preset_thumb, 2.0);
+    }
+
+    #[test]
+    fn pointer_release_cancels_when_dragged_off_button() {
+        assert_eq!(window::release_action(1, 1), 1);
+        assert_eq!(window::release_action(1, 0), 0);
+        assert_eq!(window::release_action(1, 2), 0);
+        assert_eq!(window::release_action(0, 1), 0);
+    }
+
+    #[test]
+    fn deferred_window_stays_hidden_for_small_delta_and_reveals_above_threshold() {
+        let p_none = Progress::NEW;
+        assert!(should_show_window(&p_none, 0));
+        assert!(!should_show_window(&p_none, 32));
+        let p_small = after(&[&step_line(1, 1, "preload.step.build", (10, 100), Some((0, 32)))]);
+        assert!(!should_show_window(&p_small, 32));
+        let p_large = after(&[&step_line(1, 1, "preload.step.build", (10, 100), Some((0, 33)))]);
+        assert!(should_show_window(&p_large, 32));
+    }
+
+    #[test]
+    fn display_metrics_formats_tabular_counts_eta_and_cuts_clutter() {
+        let now = Instant::now();
+        let ago = |s: u64| now.checked_sub(Duration::from_secs(s));
+        let p = Progress {
+            step: 2,
+            done: 21000,
+            total: 84000,
+            step_since: ago(125),
+            pace: [ago(100).map(|w| (w, 17500)), None],
+            changed: ago(10),
+            activity: Activity::Building,
+            ..Progress::NEW
+        };
+        let dm = window::display_metrics(&p, now, "", false, "Built once.");
+        assert_eq!(dm.step_title, "Step 2 of 2  \u{00B7}  Building pipelines");
+        assert_eq!(dm.pct_badge, "25%");
+        assert_eq!(dm.count_left, "21,000 / 84,000 pipelines");
+        assert_eq!(dm.timing_right, "2:05  \u{00B7}  ~30 min left");
+        assert_eq!(dm.status_line, "Built once.");
+        assert_eq!(dm.status_kind, window::StatusKind::Quiet);
+
+        // Paused overrides quiet status cleanly.
+        let paused = window::display_metrics(&p, now, "", true, "Built once.");
+        assert_eq!(paused.timing_right, "2:05  \u{00B7}  Paused");
+        assert_eq!(paused.status_kind, window::StatusKind::Paused);
+
+        // Slow pipeline (>60s) surfaces calm high-signal notice.
+        let slow = Progress { changed: ago(90), ..p.clone() };
+        let slow_dm = window::display_metrics(&slow, now, "", false, "Built once.");
+        assert!(slow_dm.status_line.contains("90 s"));
+        assert_eq!(slow_dm.status_kind, window::StatusKind::Notice);
+
+        // Finished state shows 100% + Ready.
+        let done = Progress { done: 84000, finished: true, ..p };
+        let done_dm = window::display_metrics(&done, now, "", false, "Built once.");
+        assert_eq!(done_dm.step_title, "Done");
+        assert_eq!(done_dm.pct_badge, "100%");
+        assert_eq!(done_dm.count_left, "84,000 / 84,000 pipelines");
+        assert_eq!(done_dm.timing_right, "Ready");
     }
 
     #[test]

@@ -419,6 +419,147 @@ impl Repress {
     }
 }
 
+/// Minimum trigger pressure level considered "full" when closing the meter; closing below this
+/// posts a brief warning toast so a lowered throttle level is never silently left behind.
+pub const PARTIAL_THROTTLE_WARN: f32 = 0.99;
+
+/// Result of advancing [`ThrottleSession`] for one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThrottleEvent {
+    /// No noteworthy transition this tick.
+    None,
+    /// The meter was aborted (focus loss, host overlay, or `Alt+Tab`/`Alt+Enter`/`Alt+F4` chord)
+    /// and `throttle` was rolled back to the value it held before the meter opened.
+    RolledBack,
+    /// The meter closed intentionally while `throttle < PARTIAL_THROTTLE_WARN`.
+    ClosedPartial(f32),
+}
+
+/// Per-frame inputs for [`ThrottleSession::step`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThrottleStep {
+    /// Whether the meter is open this frame (after tap/hold toggle and abort gating).
+    pub open: bool,
+    /// Whether the physical `pressure_key` is currently held down.
+    pub key_down: bool,
+    /// Whether the game window has focus.
+    pub focused: bool,
+    /// Whether the host overlay (F1) holds the pointer.
+    pub held_out: bool,
+    /// Whether an `Alt+Tab` / `Alt+Enter` / `Alt+F4` system chord fired.
+    pub alt_chord: bool,
+    /// Whether triggers are currently split (`Split::levels.is_some()`).
+    pub split: bool,
+    /// Mouse vertical delta taken this tick (+ down, - up).
+    pub dy: i32,
+    /// Mouse counts from 0% to 100%.
+    pub counts: f32,
+}
+
+/// Guards `throttle` against accidental drops during `Alt+Tab`, focus loss, F1, or stale
+/// pre-press mouse motion on the opening frame.
+#[derive(Clone, Copy, Debug)]
+pub struct ThrottleSession {
+    was_open: bool,
+    saved_throttle: f32,
+    chord_aborted: bool,
+}
+
+impl Default for ThrottleSession {
+    fn default() -> Self {
+        Self { was_open: false, saved_throttle: 1.0, chord_aborted: false }
+    }
+}
+
+impl ThrottleSession {
+    /// Clears open/abort state (e.g. on vehicle entry/exit reset).
+    pub fn reset(&mut self) {
+        self.was_open = false;
+        self.saved_throttle = 1.0;
+        self.chord_aborted = false;
+    }
+
+    /// True while an aborted Alt chord (`Alt+Tab` / `Alt+Enter` / `Alt+F4`) is still held down.
+    pub fn chord_aborted(&self) -> bool {
+        self.chord_aborted
+    }
+
+    /// Advances one tick, mutating `throttle` only on intentional steady-state movement and
+    /// rolling back `throttle` to its pre-open snapshot if the session is aborted.
+    pub fn step(&mut self, throttle: &mut f32, i: ThrottleStep) -> ThrottleEvent {
+        if !i.key_down && !i.alt_chord {
+            self.chord_aborted = false;
+        }
+        if i.alt_chord {
+            self.chord_aborted = true;
+        }
+        let aborted = !i.focused || i.held_out || i.alt_chord || self.chord_aborted;
+        if aborted {
+            if self.was_open {
+                *throttle = self.saved_throttle;
+                self.was_open = false;
+                return ThrottleEvent::RolledBack;
+            }
+            return ThrottleEvent::None;
+        }
+        if !self.was_open && i.open {
+            // Snapshot pre-open throttle and discard any stale camera mouse delta on frame 1.
+            self.saved_throttle = *throttle;
+            self.was_open = true;
+            return ThrottleEvent::None;
+        }
+        if self.was_open && !i.open {
+            self.was_open = false;
+            return if *throttle < PARTIAL_THROTTLE_WARN {
+                ThrottleEvent::ClosedPartial(*throttle)
+            } else {
+                ThrottleEvent::None
+            };
+        }
+        if self.was_open && i.open && i.dy != 0 && !i.split && i.counts > 0.0 {
+            *throttle = (*throttle - i.dy as f32 / i.counts).clamp(0.0, 1.0);
+        }
+        ThrottleEvent::None
+    }
+}
+
+/// Resets `throttle` back to full (100%) on vehicle entry, vehicle exit, or switching to a
+/// different vehicle kind so a partial trigger pressure level never leaks across cars.
+/// Returns the previous throttle level if it was below full (`< 0.999`).
+pub fn reset_throttle_on_vehicle_transition(
+    throttle: &mut f32,
+    session: &mut ThrottleSession,
+    was_in_vehicle: &mut bool,
+    was_kind: u8,
+    in_vehicle: bool,
+    kind: u8,
+) -> Option<f32> {
+    let changed = in_vehicle != *was_in_vehicle || (in_vehicle && kind != was_kind);
+    *was_in_vehicle = in_vehicle;
+    if !changed {
+        return None;
+    }
+    let prev = *throttle;
+    *throttle = 1.0;
+    session.reset();
+    (prev < 0.999).then_some(prev)
+}
+
+/// Brief HUD warning shown when the trigger pressure meter closes below full power so a
+/// lowered car throttle is never silently left behind.
+pub fn partial_throttle_toast(level: f32, key: &str) -> String {
+    let pct = if level.is_finite() {
+        (level.clamp(0.0, 1.0) * 100.0 + 0.5) as u32
+    } else {
+        100
+    };
+    let mut s = String::from("Trigger pressure at ");
+    let _ = write!(s, "{pct}% - hold ");
+    s.push_str(&key_label(key));
+    s.push_str(" + mouse up for 100%");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +852,93 @@ mod tests {
         for (name, how) in SIDES {
             assert!(width(name, 24.0) + width("100%", 30.0) + 12.0 < each && width(how, 15.0) < each);
         }
+    }
+
+    #[test]
+    fn opening_frame_discards_stale_mouse_delta_while_intentional_drag_works() {
+        let mut s = ThrottleSession::default();
+        let mut throttle = 1.0f32;
+        // Frame 1: LAlt goes down while buffered camera motion (+250 counts down) is still queued.
+        let ev1 = s.step(
+            &mut throttle,
+            ThrottleStep { open: true, key_down: true, focused: true, held_out: false, alt_chord: false, split: false, dy: 250, counts: 500.0 },
+        );
+        assert_eq!(ev1, ThrottleEvent::None);
+        assert_eq!(throttle, 1.0, "stale pre-press camera delta must be discarded on open");
+
+        // Frame 2: intentional downward drag lowers throttle smoothly to 60%.
+        let ev2 = s.step(
+            &mut throttle,
+            ThrottleStep { open: true, key_down: true, focused: true, held_out: false, alt_chord: false, split: false, dy: 200, counts: 500.0 },
+        );
+        assert_eq!(ev2, ThrottleEvent::None);
+        assert!((throttle - 0.60).abs() < 1e-4, "throttle={throttle}");
+
+        // Frame 3: clean release reports ClosedPartial(0.60) so the HUD warning toast fires.
+        let ev3 = s.step(
+            &mut throttle,
+            ThrottleStep { open: false, key_down: false, focused: true, held_out: false, alt_chord: false, split: false, dy: 0, counts: 500.0 },
+        );
+        assert!(matches!(ev3, ThrottleEvent::ClosedPartial(v) if (v - 0.60).abs() < 1e-4), "{ev3:?}");
+        assert_eq!(partial_throttle_toast(0.60, "LAlt"), "Trigger pressure at 60% - hold ALT + mouse up for 100%");
+    }
+
+    #[test]
+    fn alt_tab_focus_loss_and_f1_roll_back_throttle_without_capping_cars() {
+        // Case A: Alt+Tab chord after brief mouse drift while reaching for Tab.
+        let mut s = ThrottleSession::default();
+        let mut throttle = 1.0f32;
+        s.step(&mut throttle, ThrottleStep { open: true, key_down: true, focused: true, counts: 500.0, ..Default::default() });
+        s.step(&mut throttle, ThrottleStep { open: true, key_down: true, focused: true, dy: 180, counts: 500.0, ..Default::default() });
+        assert!(throttle < 0.70);
+        let ev = s.step(&mut throttle, ThrottleStep { open: false, key_down: true, focused: true, alt_chord: true, dy: 100, counts: 500.0, ..Default::default() });
+        assert_eq!(ev, ThrottleEvent::RolledBack);
+        assert_eq!(throttle, 1.0, "Alt+Tab must restore pre-open throttle");
+        assert!(s.chord_aborted());
+        // Still blocked until LAlt is released, even if Tab is released first.
+        s.step(&mut throttle, ThrottleStep { open: true, key_down: true, focused: true, dy: 150, counts: 500.0, ..Default::default() });
+        assert_eq!(throttle, 1.0);
+        // Releasing LAlt clears chord_aborted.
+        s.step(&mut throttle, ThrottleStep { open: false, key_down: false, focused: true, counts: 500.0, ..Default::default() });
+        assert!(!s.chord_aborted());
+
+        // Case B: Focus loss mid-adjustment rolls back cleanly.
+        s.step(&mut throttle, ThrottleStep { open: true, key_down: true, focused: true, counts: 500.0, ..Default::default() });
+        s.step(&mut throttle, ThrottleStep { open: true, key_down: true, focused: true, dy: 250, counts: 500.0, ..Default::default() });
+        assert!((throttle - 0.50).abs() < 1e-4);
+        let ev_blur = s.step(&mut throttle, ThrottleStep { open: false, key_down: false, focused: false, counts: 500.0, ..Default::default() });
+        assert_eq!(ev_blur, ThrottleEvent::RolledBack);
+        assert_eq!(throttle, 1.0, "focus loss must restore pre-open throttle");
+
+        // Case C: Opening F1 (held_out) mid-adjustment rolls back cleanly.
+        s.step(&mut throttle, ThrottleStep { open: true, key_down: true, focused: true, counts: 500.0, ..Default::default() });
+        s.step(&mut throttle, ThrottleStep { open: true, key_down: true, focused: true, dy: 125, counts: 500.0, ..Default::default() });
+        let ev_f1 = s.step(&mut throttle, ThrottleStep { open: false, key_down: false, focused: true, held_out: true, counts: 500.0, ..Default::default() });
+        assert_eq!(ev_f1, ThrottleEvent::RolledBack);
+        assert_eq!(throttle, 1.0, "opening F1 must restore pre-open throttle");
+    }
+
+    #[test]
+    fn vehicle_transitions_reset_throttle_to_full_while_staying_in_same_car_keeps_it() {
+        let mut s = ThrottleSession::default();
+        let mut throttle = 0.55f32;
+        let mut was_in_vehicle = true;
+        // Same car (e.g. pausing in-car or driving normally): preserved.
+        assert_eq!(reset_throttle_on_vehicle_transition(&mut throttle, &mut s, &mut was_in_vehicle, 0, true, 0), None);
+        assert!((throttle - 0.55).abs() < 1e-4);
+        // Exiting vehicle resets to 100% and reports previous 55%.
+        assert_eq!(reset_throttle_on_vehicle_transition(&mut throttle, &mut s, &mut was_in_vehicle, 0, false, 0), Some(0.55));
+        assert_eq!(throttle, 1.0);
+        assert!(!was_in_vehicle);
+        // Lowering on foot then entering a car resets to 100%.
+        throttle = 0.40;
+        assert_eq!(reset_throttle_on_vehicle_transition(&mut throttle, &mut s, &mut was_in_vehicle, 0, true, 0), Some(0.40));
+        assert_eq!(throttle, 1.0);
+        assert!(was_in_vehicle);
+        // Switching vehicle kind (car -> boat) also resets to 100%.
+        throttle = 0.65;
+        assert_eq!(reset_throttle_on_vehicle_transition(&mut throttle, &mut s, &mut was_in_vehicle, 0, true, 9), Some(0.65));
+        assert_eq!(throttle, 1.0);
     }
 }
 

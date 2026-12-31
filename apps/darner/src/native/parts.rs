@@ -36,20 +36,91 @@ const LIBRARY: &str = "darner_native.dll";
 /// device.
 const DIRECT3D: u32 = 620;
 
+/// Metadata stamp `(len, modified_nanos_since_epoch)` for fast warm-start change detection.
+pub(super) fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), mtime))
+}
+
+fn format_stamp((len, mtime): (u64, u128)) -> String {
+    format!("{len}:{mtime}")
+}
+
 /// Puts every part there that is missing or another one than ours; those written. A build that carries none takes the ones that are there.
 pub(super) fn write(folder: &Path, parts: &[Part]) -> Result<Vec<&'static str>> {
+    write_with_stamp(folder, parts, None)
+}
+
+/// Warm-start variant of [`write`]: caches `(name, len, mtime, hash)` under `stamp_dir` (outside
+/// `folder`) so unchanged native binaries skip reading and hashing ~30 MB on every launch.
+pub(super) fn write_cached(folder: &Path, parts: &[Part], stamp_dir: &Path) -> Result<Vec<&'static str>> {
+    write_with_stamp(folder, parts, Some(stamp_dir))
+}
+
+fn write_with_stamp(folder: &Path, parts: &[Part], stamp_dir: Option<&Path>) -> Result<Vec<&'static str>> {
     std::fs::create_dir_all(folder).with_context(|| format!("making {}", folder.display()))?;
+    let stamp_file = stamp_dir.map(|d| d.join("parts.stamp"));
+    let folder_key = folder.to_string_lossy().to_ascii_lowercase();
+    let mut cached = std::collections::HashMap::<String, (String, String)>::new();
+    if let Some(sf) = &stamp_file
+        && let Ok(text) = std::fs::read_to_string(sf)
+    {
+        let mut lines = text.lines();
+        if lines.next().is_some_and(|head| head == folder_key) {
+            for line in lines {
+                let mut cols = line.split('\t');
+                if let (Some(name), Some(stamp), Some(hash)) = (cols.next(), cols.next(), cols.next()) {
+                    cached.insert(name.to_owned(), (stamp.to_owned(), hash.to_owned()));
+                }
+            }
+        }
+    }
     let mut written = Vec::new();
+    let mut next_entries = Vec::with_capacity(parts.len());
+    let mut stamp_dirty = false;
     for part in parts {
         let to = folder.join(part.name);
+        let cur_stamp = file_stamp(&to).map(format_stamp);
+        if let Some(cur) = &cur_stamp
+            && cached.get(part.name).is_some_and(|(s, h)| s == cur && h == part.hash)
+        {
+            next_entries.push(format!("{}\t{cur}\t{}", part.name, part.hash));
+            continue;
+        }
+        stamp_dirty = true;
         if std::fs::read(&to).is_ok_and(|have| blake3::hash(&have).to_hex().as_str() == part.hash) {
+            if let Some(cur) = cur_stamp {
+                next_entries.push(format!("{}\t{cur}\t{}", part.name, part.hash));
+            }
             continue;
         }
         super::put(&to, &part.bytes()?).with_context(|| format!("writing {}", to.display()))?;
         written.push(part.name);
+        if let Some(cur) = file_stamp(&to).map(format_stamp) {
+            next_entries.push(format!("{}\t{cur}\t{}", part.name, part.hash));
+        }
     }
     if let Some(missing) = [LIBRARY, MAKER].into_iter().find(|name| !folder.join(name).is_file()) {
         bail!("{} lacks {missing}, and this darner.exe does not carry it", folder.display());
+    }
+    if stamp_dirty
+        && !parts.is_empty()
+        && let Some(sf) = &stamp_file
+        && let Some(parent) = sf.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let mut body = String::with_capacity(256);
+        body.push_str(&folder_key);
+        body.push('\n');
+        for entry in &next_entries {
+            body.push_str(entry);
+            body.push('\n');
+        }
+        let _ = super::put(sf, body.as_bytes());
     }
     Ok(written)
 }
@@ -62,6 +133,30 @@ pub(super) fn runtime(folder: &Path, beside: &Path) -> Result<()> {
     };
     let ours = ours.filter(|(core, _)| crate::agility::agility_version(core) == Some(DIRECT3D));
     put_runtime(&folder.join("D3D12"), ours)
+}
+
+/// Warm-start variant of [`runtime`]: skips inflating & byte-comparing `D3D12Core.dll` when the
+/// target DLL, current executable, and beside runtime metadata stamps all match the last check.
+pub(super) fn runtime_cached(folder: &Path, beside: &Path, stamp_dir: &Path) -> Result<()> {
+    let target = folder.join("D3D12/D3D12Core.dll");
+    let exe_stamp = std::env::current_exe().ok().and_then(|p| file_stamp(&p)).map(format_stamp).unwrap_or_default();
+    let beside_stamp = file_stamp(&beside.join("D3D12/D3D12Core.dll")).map(format_stamp).unwrap_or_default();
+    let stamp_file = stamp_dir.join("runtime.stamp");
+    let expected_key = |tgt: (u64, u128)| {
+        format!("{}\t{}\t{exe_stamp}\t{beside_stamp}\t{DIRECT3D}", folder.to_string_lossy().to_ascii_lowercase(), format_stamp(tgt))
+    };
+    if let Some(tgt) = file_stamp(&target)
+        && std::fs::read_to_string(&stamp_file).ok().is_some_and(|s| s.trim() == expected_key(tgt))
+    {
+        return Ok(());
+    }
+    runtime(folder, beside)?;
+    if let Some(tgt) = file_stamp(&target)
+        && std::fs::create_dir_all(stamp_dir).is_ok()
+    {
+        let _ = super::put(&stamp_file, expected_key(tgt).as_bytes());
+    }
+    Ok(())
 }
 
 fn put_runtime(to: &Path, ours: Option<(Vec<u8>, Option<Vec<u8>>)>) -> Result<()> {
@@ -164,5 +259,25 @@ pub(super) mod tests {
         put_runtime(&at.0, Some((version(620), Some(b"terms".to_vec())))).unwrap();
         assert_eq!(have(), version(620));
         put_runtime(&at.0, None).unwrap();
+    }
+
+    #[test]
+    fn write_cached_skips_unchanged_parts_and_replaces_when_changed() {
+        let at = Scratch::new("parts-cached");
+        let (folder, stamps) = (at.0.join("native"), at.0.join("stamps"));
+        let one = [part(LIBRARY, b"dll-v1"), part(MAKER, b"maker-v1")];
+        let two = [part(LIBRARY, b"dll-v2"), part(MAKER, b"maker-v1")];
+        assert_eq!(write_cached(&folder, &one, &stamps).unwrap(), [LIBRARY, MAKER]);
+        assert!(stamps.join("parts.stamp").is_file());
+        // Native folder itself stays clean (only the 2 binaries).
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        // Warm hit: zero writes.
+        assert!(write_cached(&folder, &one, &stamps).unwrap().is_empty());
+        // Truncating a binary changes its (len, mtime) stamp -> rewritten immediately.
+        std::fs::write(folder.join(MAKER), b"bad").unwrap();
+        assert_eq!(write_cached(&folder, &one, &stamps).unwrap(), [MAKER]);
+        // Updating a carried hash invalidates that part cleanly.
+        assert_eq!(write_cached(&folder, &two, &stamps).unwrap(), [LIBRARY]);
+        assert_eq!(std::fs::read(folder.join(LIBRARY)).unwrap(), b"dll-v2");
     }
 }

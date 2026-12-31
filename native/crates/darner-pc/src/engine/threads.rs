@@ -64,6 +64,14 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+/// Number of recording workers installed (`> BUILT`, e.g. 6..=8), or `0` if keeping stock 5.
+static INSTALLED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Active expanded recording-worker count (`Some(6..=8)`), or `None` when stock 5 threads stay.
+pub(super) fn installed_workers() -> Option<usize> {
+    let n = INSTALLED_WORKERS.load(Ordering::Acquire);
+    (n > BUILT).then_some(n)
+}
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -621,7 +629,14 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    if super::split::active() {
+        super::split::begin(list);
+        let result = original(list, b, c, d);
+        super::split::end();
+        result
+    } else {
+        original(list, b, c, d)
+    }
 }
 
 /// The function of `reset` as it was.
@@ -853,12 +868,45 @@ fn asked(most: usize) -> Option<usize> {
     resolve_workers(std::env::var("DARNER_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
+/// Decides whether to keep stock [`BUILT`] (`5`) recording threads so the title's native Async Compute
+/// switch (`g_rdev_async_compute_enabled_q = 1`) runs safely within the title's 12 context track slots
+/// (`1` render + `5 * 2` Direct/Async contexts = `11 <= 12`).
+///
+/// If the user explicitly passed `DARNER_SUBRENDER_WORKERS > 5` without explicitly forcing
+/// `DARNER_ASYNC_COMPUTE=1`, the explicit worker count wins; otherwise `async_compute_on` keeps 5 threads
+/// and activates real hardware ACE async compute queues.
+fn keep_async_compute_for(async_compute_on: bool, async_env_explicit: bool, workers_env: Option<&str>) -> bool {
+    if !async_compute_on {
+        return false;
+    }
+    if async_env_explicit {
+        return true;
+    }
+    let explicit_extra_workers = workers_env.and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > BUILT);
+    !explicit_extra_workers
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(base: usize) {
+    // Relocate the scene draw-list queue (`0x940BFF0`, 47,500 -> 1,048,576 entries) FIRST, before any
+    // other `move_data` or detour touches code referencing it (`engine/scene_queue.rs`).
+    // SAFETY: `base` is the mapped build image and no title code or detour has run yet.
+    unsafe { super::scene_queue::room(base) };
+
+    let async_on = crate::render::bisect::async_compute();
+    let async_explicit = std::env::var("DARNER_ASYNC_COMPUTE").ok().is_some_and(|v| !v.trim().is_empty());
+    let workers_env = std::env::var("DARNER_SUBRENDER_WORKERS").ok();
+    if keep_async_compute_for(async_on, async_explicit, workers_env.as_deref()) {
+        tracing::info!(
+            "recording threads: keeping stock {BUILT} threads so native Async Compute runs on hardware ACEs (1 + 2*{BUILT} = 11 <= 12 track slots; set DARNER_ASYNC_COMPUTE=0 for 6-8 recording threads)"
+        );
+        return;
+    }
+
     let Some(s) = darner_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
@@ -898,9 +946,12 @@ pub fn recording_threads(base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            INSTALLED_WORKERS.store(threads, Ordering::Release);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
@@ -1012,4 +1063,23 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod async_compute_tests {
+    use super::*;
+
+    #[test]
+    fn wave13_async_compute_gate_respects_12_slot_track_limit_and_env_overrides() {
+        // Default AMD with async_compute ON & no explicit workers override -> keeps 5 threads so ACE async compute runs safely.
+        assert!(keep_async_compute_for(true, false, None));
+        // Explicit DARNER_ASYNC_COMPUTE=0 -> allows 6-8 recording threads.
+        assert!(!keep_async_compute_for(false, true, None));
+        // Explicit DARNER_SUBRENDER_WORKERS=8 without explicit DARNER_ASYNC_COMPUTE -> honors explicit workers.
+        assert!(!keep_async_compute_for(true, false, Some("8")));
+        // Explicit DARNER_SUBRENDER_WORKERS=5 with async_compute ON -> keeps async compute ON.
+        assert!(keep_async_compute_for(true, false, Some("5")));
+        // Explicit DARNER_ASYNC_COMPUTE=1 overrides DARNER_SUBRENDER_WORKERS=8 to prevent 12-slot track overflow!
+        assert!(keep_async_compute_for(true, true, Some("8")));
+    }
 }

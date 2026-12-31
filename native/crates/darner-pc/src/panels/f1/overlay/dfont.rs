@@ -21,34 +21,33 @@ const CJK: &str = "Microsoft YaHei UI";
 /// The settings menu's face (Windows' own; GDI falls back to another where it is missing).
 pub(in crate::panels) const UI: &str = "Bahnschrift";
 
-/// The colours of every box.
+/// The colours of every box (2027 Solstice Obsidian Pro — deep obsidian + brushed titanium gold + cool ice).
 pub(in crate::panels) mod theme {
     use super::Rgb;
-    /// The box's background, its border, and the line between its parts.
-    pub const BG: Rgb = (17, 13, 28);
-    pub const BORDER: Rgb = (58, 43, 82);
-    pub const DIVIDER: Rgb = (42, 32, 61);
-    /// The bar behind the row picked, and behind a graph.
-    pub const ROW_HI: Rgb = (35, 26, 56);
-    pub const GRAPH_BG: Rgb = (24, 18, 40);
-    /// The two accents: the bar on top runs from one to the other.
-    pub const PINK: Rgb = (255, 79, 163);
-    pub const CYAN: Rgb = (92, 235, 255);
-    /// On and live; changed and notes; warnings.
-    pub const MINT: Rgb = (92, 255, 184);
-    pub const AMBER: Rgb = (255, 184, 92);
-    pub const CORAL: Rgb = (255, 110, 140);
-    /// Text, a label beside a value, and what matters less (hints, off, the link).
-    pub const TEXT: Rgb = (232, 226, 244);
-    pub const LABEL: Rgb = (198, 190, 218);
-    pub const MUTED: Rgb = (146, 136, 172);
-    /// The shadow under every text.
-    pub const SHADOW: Rgb = (5, 3, 10);
-    /// White, laid over at a part (the settings menu's action bar: its pills' outline, the
-    /// focus' fill, a menu's border and dividers).
+    /// Obsidian base canvas (`#07080A`), crisp translucent-calibrated hairline border & divider.
+    pub const BG: Rgb = (7, 8, 10);
+    pub const BORDER: Rgb = (31, 34, 42);
+    pub const DIVIDER: Rgb = (21, 24, 31);
+    /// Elevated surface (`#0D0F14`) and hover/active surface (`#13161E`).
+    pub const GRAPH_BG: Rgb = (13, 15, 20);
+    pub const ROW_HI: Rgb = (19, 22, 30);
+    /// Restrained 2027 Warm Titanium / Solar Gold primary & Cool Ice secondary choice accents.
+    pub const PINK: Rgb = (232, 184, 98);
+    pub const CYAN: Rgb = (186, 214, 247);
+    /// Semantic status pills: live/on, warn/pending, danger/over-budget.
+    pub const MINT: Rgb = (52, 211, 153);
+    pub const AMBER: Rgb = (245, 184, 78);
+    pub const CORAL: Rgb = (244, 114, 130);
+    /// Optical typography ink hierarchy.
+    pub const TEXT: Rgb = (244, 246, 250);
+    pub const LABEL: Rgb = (156, 166, 184);
+    pub const MUTED: Rgb = (102, 112, 132);
+    /// Subtle text anchor shadow.
+    pub const SHADOW: Rgb = (3, 4, 6);
+    /// Pure white for crisp translucent 1px hairline strokes (0.08 resting / 0.16 focus).
     pub const WHITE: Rgb = (255, 255, 255);
-    /// The ground of a menu opened from the settings menu's action bar.
-    pub const MENU_BG: Rgb = (27, 21, 43);
+    /// Elevated popover/menu surface (`#13161E`).
+    pub const MENU_BG: Rgb = (19, 22, 30);
 }
 
 /// The scale of every box in percent for a picture `height` lines high: 100 at about 920
@@ -507,6 +506,81 @@ impl Canvas {
         }
     }
 
+    /// Draws the procedural anti-aliased Solstice VI Solar-Eclipse Emblem centered at `(cx, cy)`
+    /// with outer radius `radius` (in pixels): split solar-eclipse ring in solar-gold -> sunset-coral
+    /// + crisp ivory/amber horizon beam + quiet lower mirror arc.
+    pub(in crate::panels) fn draw_solstice_emblem(&mut self, cx: f32, cy: f32, radius: f32) {
+        if radius < 2.0 {
+            return;
+        }
+        let (w, h) = (self.width as i32, self.height as i32);
+        let pad = (radius * 1.30).ceil() as i32;
+        let x0 = (cx.floor() as i32 - pad).max(0);
+        let x1 = (cx.ceil() as i32 + pad + 1).min(w);
+        let y0 = (cy.floor() as i32 - pad).max(0);
+        let y1 = (cy.ceil() as i32 + pad + 1).min(h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        const SOLAR: Rgb = (232, 184, 98);
+        const CORAL: Rgb = (218, 138, 116);
+        const CREST: Rgb = (250, 240, 214);
+        const IVORY: Rgb = (248, 250, 252);
+        let r_out = radius;
+        let r_in = radius * 0.615;
+        let hy = cy + radius * 0.12;
+        let gap = (radius * 0.16).max(1.5);
+        let beam_hx = radius * 1.16;
+        let beam_hy = (radius * 0.095).max(1.0);
+        let ec_cx = cx + radius * 0.125;
+        let ec_cy = cy + radius * 0.085;
+        let ec_r = r_in;
+        let buf = self.pixels_mut();
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let dx = fx - cx;
+                let dy = fy - cy;
+                let dist = dx.hypot(dy);
+                let at = (py * w + px) as usize * 4;
+                let p = &mut buf[at..at + 4];
+                // Upper solar-eclipse crescent arch above horizon split.
+                if fy < hy {
+                    let ec_d = (fx - ec_cx).hypot(fy - ec_cy) - ec_r;
+                    let ring_sdf = (dist - r_out).max((r_in - dist).max(-ec_d));
+                    let arch_sdf = ring_sdf.max(fy - (hy - gap * 0.55));
+                    let a = (0.5 - arch_sdf).clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        let tx = ((dx + r_out) / (2.0 * r_out)).clamp(0.0, 1.0);
+                        let mut col = mix(SOLAR, CORAL, tx * 0.82);
+                        let crest = (1.0 - (dx + radius * 0.10).hypot(dy + radius * 0.78) / (radius * 0.80)).clamp(0.0, 1.0);
+                        col = mix(col, CREST, crest * 0.60);
+                        over(p, col, a);
+                    }
+                }
+                // Lower quiet reflection arc below horizon.
+                if fy > hy {
+                    let low_sdf = (dist - r_out).max((r_in + radius * 0.09) - dist).max((hy + gap * 0.65) - fy);
+                    let a = (0.5 - low_sdf).clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        let tx = ((dx + r_out) / (2.0 * r_out)).clamp(0.0, 1.0);
+                        over(p, mix(SOLAR, CORAL, tx * 0.45), a * 0.58);
+                    }
+                }
+                // Bold horizontal pill horizon beam.
+                let qx = dx.abs() - (beam_hx - beam_hy).max(0.0);
+                let qy = (fy - hy).abs();
+                let beam_sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - beam_hy;
+                let ba = (0.5 - beam_sdf).clamp(0.0, 1.0);
+                if ba > 0.0 {
+                    let center = (1.0 - dx.abs() / beam_hx.max(1.0)).clamp(0.0, 1.0);
+                    over(p, mix(SOLAR, IVORY, center.powf(0.7)), ba);
+                }
+            }
+        }
+    }
+
     /// How wide and how high `text` is in `face`, in pixels.
     pub(in crate::panels) fn text_size(&mut self, text: &str, face: Face) -> (i32, i32) {
         let utf16: Vec<u16> = if text.is_empty() { "Hg".encode_utf16().collect() } else { text.encode_utf16().collect() };
@@ -725,6 +799,64 @@ impl Canvas {
         }
     }
 
+    /// A rectangular straight-alpha BGRA picture (`src_w` × `src_h`), bilinearly scaled into
+    /// `(x0, y0, dst_w, dst_h)` with anti-aliased rounded corners of `radius`.
+    pub(in crate::panels) fn image_rect(&mut self, bgra: &[u8], src_w: u32, src_h: u32, (x0, y0, dst_w, dst_h): (f32, f32, f32, f32), radius: f32) {
+        if src_w == 0 || src_h == 0 || dst_w < 1.0 || dst_h < 1.0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+            return;
+        }
+        let (w, h) = (self.width as i32, self.height as i32);
+        let (left, top) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
+        let (right, bottom) = (((x0 + dst_w).ceil() as i32).min(w), ((y0 + dst_h).ceil() as i32).min(h));
+        let width = self.width as usize;
+        let px = self.pixels_mut();
+        let sx = src_w as f32 / dst_w;
+        let sy = src_h as f32 / dst_h;
+        let r = radius.min(dst_w * 0.5).min(dst_h * 0.5).max(0.0);
+        let sw = src_w as usize;
+        for y in top..bottom {
+            for x in left..right {
+                let (cx, cy) = (x as f32 + 0.5 - x0, y as f32 + 0.5 - y0);
+                if cx < 0.0 || cy < 0.0 || cx >= dst_w || cy >= dst_h {
+                    continue;
+                }
+                let edge = if r <= 0.0 {
+                    1.0
+                } else {
+                    let dx = (r - cx).max(cx - (dst_w - r)).max(0.0);
+                    let dy = (r - cy).max(cy - (dst_h - r)).max(0.0);
+                    (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0)
+                };
+                if edge <= 0.0 {
+                    continue;
+                }
+                let u = (cx * sx - 0.5).max(0.0);
+                let v = (cy * sy - 0.5).max(0.0);
+                let u0 = (u as u32).min(src_w - 1);
+                let v0 = (v as u32).min(src_h - 1);
+                let u1 = (u0 + 1).min(src_w - 1);
+                let v1 = (v0 + 1).min(src_h - 1);
+                let (fu, fv) = (u - u0 as f32, v - v0 as f32);
+                let at = |uu: u32, vv: u32, c: usize| f32::from(bgra[(vv as usize * sw + uu as usize) * 4 + c]);
+                let mut c = [0f32; 4];
+                for (k, ck) in c.iter_mut().enumerate() {
+                    let top_s = at(u0, v0, k) * (1.0 - fu) + at(u1, v0, k) * fu;
+                    let bot_s = at(u0, v1, k) * (1.0 - fu) + at(u1, v1, k) * fu;
+                    *ck = top_s * (1.0 - fv) + bot_s * fv;
+                }
+                let alpha = (c[3] / 255.0) * edge;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let i = (y as usize * width + x as usize) * 4;
+                for (k, val) in c[..3].iter().enumerate() {
+                    px[i + k] = (f32::from(px[i + k]) * (1.0 - alpha) + val * alpha).round().clamp(0.0, 255.0) as u8;
+                }
+                px[i + 3] = 0xFF;
+            }
+        }
+    }
+
     /// Fills the whole canvas from `bgr` (3 bytes a pixel, the canvas's size).
     pub(in crate::panels) fn fill_bgr(&mut self, bgr: &[u8]) {
         let n = (self.width * self.height) as usize;
@@ -737,6 +869,46 @@ impl Canvas {
         }
     }
 
+    /// Crisp 1px anti-aliased translucent hairline border around a rounded rectangle.
+    pub(in crate::panels) fn hairline_rect(&mut self, rect: (f32, f32, f32, f32), radius: f32, colour: Rgb, alpha: f32) {
+        self.round_rect(rect, radius, colour, colour, alpha, Some(1.0));
+    }
+
+    /// Obsidian Pro pill/badge: subtle translucent fill + crisp 1px translucent hairline stroke.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::panels) fn pill(&mut self, rect: (f32, f32, f32, f32), radius: f32, fill: Rgb, fill_alpha: f32, stroke: Rgb, stroke_alpha: f32) {
+        if fill_alpha > 0.0 {
+            self.round_rect(rect, radius, fill, fill, fill_alpha, None);
+        }
+        if stroke_alpha > 0.0 {
+            self.round_rect(rect, radius, stroke, stroke, stroke_alpha, Some(1.0));
+        }
+    }
+
+    /// Subtle 1px top specular hairline with a quiet centered titanium-gold sheen (no heavy top neon bar).
+    pub(in crate::panels) fn top_specular(&mut self, y: f32, x0: f32, x1: f32, accent: Rgb) {
+        let span = (x1 - x0).max(1.0);
+        let (w, h) = (self.width as i32, self.height as i32);
+        let py = y.round() as i32;
+        if py < 0 || py >= h {
+            return;
+        }
+        let from = (x0.floor() as i32).max(0);
+        let to = (x1.ceil() as i32).min(w);
+        if from >= to {
+            return;
+        }
+        let buf = self.pixels_mut();
+        for px in from..to {
+            let t = ((px as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+            let center = (1.0 - (t * 2.0 - 1.0).abs()).powf(1.8);
+            let at = (py * w + px) as usize * 4;
+            let col = mix(theme::WHITE, accent, center * 0.85);
+            let alpha = 0.08 + center * 0.34;
+            over(&mut buf[at..at + 4], col, alpha);
+        }
+    }
+
     pub(in crate::panels) fn rgba(&self, ground: Rgb, ground_alpha: u8) -> Vec<[u8; 4]> {
         self.pixels()
             .chunks_exact(4)
@@ -745,6 +917,51 @@ impl Canvas {
                 [rgb.0, rgb.1, rgb.2, if rgb == ground { ground_alpha } else { 0xFF }]
             })
             .collect()
+    }
+
+    /// Converts canvas pixels into premultiplied-BGRA `u32` texels with true SDF anti-aliased
+    /// rounded outer corners and a crisp 1px translucent hairline outer stroke.
+    pub(in crate::panels) fn to_rounded_pane_texels(&self, ground: Rgb, ground_alpha: u8, radius: f32, edge: Rgb, edge_alpha: f32) -> Vec<u32> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (wf, hf) = (w as f32, h as f32);
+        let r = radius.min(wf * 0.5).min(hf * 0.5).max(0.0);
+        let (cx, cy) = (wf * 0.5, hf * 0.5);
+        let (hx, hy) = (wf * 0.5 - r, hf * 0.5 - r);
+        let raw = self.pixels();
+        let mut out = Vec::with_capacity(w * h);
+        for py in 0..h {
+            let fy = py as f32 + 0.5;
+            for px in 0..w {
+                let fx = px as f32 + 0.5;
+                let qx = (fx - cx).abs() - hx;
+                let qy = (fy - cy).abs() - hy;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                let mask = (0.5 - outside).clamp(0.0, 1.0);
+                if mask <= 0.0 {
+                    out.push(0);
+                    continue;
+                }
+                let idx = (py * w + px) * 4;
+                let (mut r_c, mut g_c, mut b_c) = (f32::from(raw[idx + 2]), f32::from(raw[idx + 1]), f32::from(raw[idx]));
+                let is_ground = (raw[idx + 2], raw[idx + 1], raw[idx]) == ground;
+                let base_a = if is_ground { f32::from(ground_alpha) / 255.0 } else { 1.0 };
+                let border_cov = if edge_alpha > 0.0 {
+                    (mask * (0.5 + outside + 1.0).clamp(0.0, 1.0) * edge_alpha).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if border_cov > 0.0 {
+                    r_c = r_c + (f32::from(edge.0) - r_c) * border_cov;
+                    g_c = g_c + (f32::from(edge.1) - g_c) * border_cov;
+                    b_c = b_c + (f32::from(edge.2) - b_c) * border_cov;
+                }
+                let final_a = (base_a.max(border_cov) * mask).clamp(0.0, 1.0);
+                let a8 = (final_a * 255.0).round() as u32;
+                let pm = |c: f32| (c * final_a).round().clamp(0.0, 255.0) as u32;
+                out.push((a8 << 24) | (pm(r_c) << 16) | (pm(g_c) << 8) | pm(b_c));
+            }
+        }
+        out
     }
 }
 

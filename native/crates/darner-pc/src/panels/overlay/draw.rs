@@ -8,25 +8,25 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use super::super::page::Colour;
 use super::super::paint::Canvas;
 
-/// The colours of every box.
+/// The colours of every box (2027 Solstice Obsidian Pro — deep obsidian + brushed titanium gold + cool ice).
 pub(super) mod theme {
     use super::Colour;
-    pub const BG: Colour = [17, 13, 28];
-    pub const BORDER: Colour = [58, 43, 82];
-    pub const DIVIDER: Colour = [42, 32, 61];
-    pub const GRAPH_BG: Colour = [24, 18, 40];
-    /// The bar on top runs from one to the other.
-    pub const PINK: Colour = [255, 79, 163];
-    pub const CYAN: Colour = [92, 235, 255];
+    pub const BG: Colour = [7, 8, 10];
+    pub const BORDER: Colour = [31, 34, 42];
+    pub const DIVIDER: Colour = [21, 24, 31];
+    pub const GRAPH_BG: Colour = [13, 15, 20];
+    /// Refined titanium-gold to cool-ice hairline accent.
+    pub const PINK: Colour = [232, 184, 98];
+    pub const CYAN: Colour = [186, 214, 247];
     /// On; changed; too much.
-    pub const MINT: Colour = [92, 255, 184];
-    pub const AMBER: Colour = [255, 184, 92];
-    pub const CORAL: Colour = [255, 110, 140];
+    pub const MINT: Colour = [52, 211, 153];
+    pub const AMBER: Colour = [245, 184, 78];
+    pub const CORAL: Colour = [244, 114, 130];
     /// A value, the name beside it, and what matters less.
-    pub const TEXT: Colour = [232, 226, 244];
-    pub const LABEL: Colour = [198, 190, 218];
-    pub const MUTED: Colour = [146, 136, 172];
-    pub const SHADOW: Colour = [5, 3, 10];
+    pub const TEXT: Colour = [244, 246, 250];
+    pub const LABEL: Colour = [152, 162, 180];
+    pub const MUTED: Colour = [98, 108, 126];
+    pub const SHADOW: Colour = [3, 4, 6];
 }
 
 /// The scale of a box in percent for a picture so many lines high.

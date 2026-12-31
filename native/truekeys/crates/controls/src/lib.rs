@@ -23,14 +23,19 @@ mod camera;
 mod config;
 #[cfg(not(test))]
 mod devtools;
+#[cfg_attr(test, allow(dead_code))]
+mod door;
+#[cfg_attr(test, allow(dead_code))]
+mod gym;
 #[cfg(not(test))]
 mod hooks;
-#[cfg(not(test))]
 mod menu;
 mod meter;
 #[cfg_attr(test, allow(dead_code))]
 mod meditation;
 mod meter_font;
+#[cfg_attr(test, allow(dead_code))]
+mod pause_scroll;
 mod runfiles;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toast;
@@ -57,12 +62,187 @@ mod phone_call;
 #[cfg(not(test))]
 mod phone_hud;
 mod phone_navigation;
+#[cfg_attr(test, allow(dead_code))]
+mod viewfinder;
 mod tap_hold;
 #[cfg_attr(test, allow(dead_code))]
 mod vodka;
 /// The native mouse look's call sites are redirected (camera.rs).
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Drop a previous page's wheel keys and release them for one frame.
+/// Keep only a fresh sample taken on the frame that changed pages (FiveNine/truekeys PR #280).
+pub(crate) fn discard_old_wheel(
+    fresh: i32,
+    held: &mut alloc::vec::Vec<u16>,
+    queue: &mut i32,
+    until: &mut [u64; 2],
+    next: &mut u64,
+) {
+    held.retain(|&key| !matches!(key, config::WHEEL_UP | config::WHEEL_DOWN));
+    *queue = fresh.clamp(-2, 2);
+    *until = [0; 2];
+    *next = 0;
+}
+
+/// Maximum tap duration and inter-tap gap (ms) for opt-in double-tap-W sprint.
+pub(crate) const DOUBLE_TAP_WINDOW_MS: u64 = 280;
+
+/// Opt-in double-tap forward key to sprint on foot (`[options] double_tap_sprint = on`).
+/// Requires a short first tap (<= 280 ms) followed quickly (<= 280 ms) by a second hold so normal
+/// walking stops and resumes never trigger accidental sprinting.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DoubleTapSprint {
+    was_down: bool,
+    press_ms: u64,
+    armed_release_ms: Option<u64>,
+    latched: bool,
+}
+
+impl DoubleTapSprint {
+    pub(crate) fn reset(&mut self) {
+        self.armed_release_ms = None;
+        self.latched = false;
+    }
+
+    pub(crate) fn step(&mut self, forward_down: bool, now_ms: u64, allow_on_foot: bool, manual_sprint: bool) -> bool {
+        if !allow_on_foot {
+            self.was_down = forward_down;
+            self.armed_release_ms = None;
+            self.latched = false;
+            return false;
+        }
+        if manual_sprint {
+            self.latched = false;
+            self.armed_release_ms = None;
+        }
+        if forward_down && !self.was_down {
+            if self.armed_release_ms.is_some_and(|t| now_ms.saturating_sub(t) <= DOUBLE_TAP_WINDOW_MS) {
+                self.latched = true;
+                self.armed_release_ms = None;
+            } else {
+                self.press_ms = now_ms;
+                self.armed_release_ms = None;
+            }
+        } else if !forward_down && self.was_down {
+            if !self.latched && now_ms.saturating_sub(self.press_ms) <= DOUBLE_TAP_WINDOW_MS {
+                self.armed_release_ms = Some(now_ms);
+            } else {
+                self.armed_release_ms = None;
+            }
+            self.latched = false;
+        }
+        self.was_down = forward_down;
+        self.latched && forward_down && !manual_sprint
+    }
+}
+
+/// Fast `e^x` approximation for `x <= 0` (`no_std`).
+fn exp_neg_f32(x: f32) -> f32 {
+    if x <= -12.0 {
+        return 0.0;
+    }
+    let s = x * 0.25;
+    let p = 1.0 + s * (1.0 + s * (0.5 + s * (1.0 / 6.0 + s / 24.0)));
+    let p2 = p * p;
+    (p2 * p2).clamp(0.0, 1.0)
+}
+
+/// Spring-centered virtual flight stick for opt-in `[mouse] mouse_flight` in planes & helicopters.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MouseFlightStick {
+    x: f32,
+    y: f32,
+}
+
+impl MouseFlightStick {
+    pub(crate) fn reset(&mut self) {
+        self.x = 0.0;
+        self.y = 0.0;
+    }
+
+    /// Advances the virtual flight stick (`x`: right `+`, `y`: pitch up `+` / pitch down `-`).
+    pub(crate) fn step(&mut self, dx: i32, dy: i32, sens: f32, invert_y: bool, dt_ms: u64) -> (f32, f32) {
+        let decay = exp_neg_f32(-(dt_ms.min(100) as f32) / 220.0);
+        let gain = 0.0028 * sens.clamp(0.1, 5.0);
+        let y_sign = if invert_y { 1.0 } else { -1.0 };
+        let mut x = self.x * decay + dx as f32 * gain;
+        let mut y = self.y * decay + dy as f32 * gain * y_sign;
+        let len = fast_sqrt(x * x + y * y);
+        if len > 1.0 {
+            x /= len;
+            y /= len;
+        }
+        if x.abs() < 0.015 {
+            x = 0.0;
+        }
+        if y.abs() < 0.015 {
+            y = 0.0;
+        }
+        self.x = x;
+        self.y = y;
+        (x, y)
+    }
+}
+
+/// Drives aircraft pitch + roll (`PitchRoll`) or pitch + yaw (`PitchYaw`) from [`MouseFlightStick`]
+/// without fighting simultaneous numpad/rudder overrides (larger magnitude wins).
+pub(crate) fn apply_mouse_flight(
+    values: &mut alloc::collections::BTreeMap<usize, f32>,
+    mode: config::MouseFlight,
+    stick: (f32, f32),
+    is_plane: bool,
+) {
+    if mode == config::MouseFlight::Off {
+        return;
+    }
+    let merge = |values: &mut alloc::collections::BTreeMap<usize, f32>, id: usize, v: f32| {
+        if v.abs() < 1e-4 {
+            return;
+        }
+        let cur = values.get(&id).copied().unwrap_or(0.0);
+        if v.abs() > cur.abs() {
+            values.insert(id, v);
+        }
+    };
+    let (x, y) = stick;
+    if y.abs() >= 0.015 {
+        // Matches @PITCH_UP (+1) / @PITCH_DOWN (-1) in truekeys.ini.
+        for id in [0x0E0usize, 0x0E3, 0x09B, 0x042] {
+            merge(values, id, y);
+        }
+        if y > 0.0 {
+            merge(values, if is_plane { 0x0E4 } else { 0x0E1 }, y);
+        } else {
+            merge(values, if is_plane { 0x0E5 } else { 0x0E2 }, -y);
+        }
+    }
+    if x.abs() >= 0.015 {
+        match mode {
+            config::MouseFlight::PitchRoll => {
+                for id in [0x0DAusize, 0x0DD, 0x09A, 0x041] {
+                    merge(values, id, x);
+                }
+                if x > 0.0 {
+                    merge(values, if is_plane { 0x0DF } else { 0x0DC }, x);
+                } else {
+                    merge(values, if is_plane { 0x0DE } else { 0x0DB }, -x);
+                }
+            }
+            config::MouseFlight::PitchYaw => {
+                if x > 0.0 {
+                    merge(values, 0x0B7, x); // VEH_FLY_YAW_RIGHT
+                    merge(values, 0x0B9, x); // VEH_PLANE_YAW_RIGHT
+                } else {
+                    merge(values, 0x0B6, -x); // VEH_FLY_YAW_LEFT
+                    merge(values, 0x0B8, -x); // VEH_PLANE_YAW_LEFT
+                }
+            }
+            config::MouseFlight::Off => {}
+        }
+    }
+}
 
 /// The navigation key a numpad key doubles as with NumLock off (Num6 = Right, Num0 = Insert, ...).
 /// Some hosts put an arrow / navigation press in the game's keyboard table as this numpad key too.
@@ -82,15 +262,990 @@ pub(crate) fn numpad_twin(numpad: u16) -> Option<u16> {
     })
 }
 
+/// Weapon-wheel radial puck deadzone (0.08 / 0.004 = 20 counts at wheel_sensitivity = 1.0).
+pub(crate) const WHEEL_DEADZONE: f32 = 0.08;
+/// Compact internal tracking puck radius (3.3x tighter than 1.0 -> 4.2x faster opposite-slot switches).
+pub(crate) const WHEEL_TRACK_RADIUS: f32 = 0.30;
+/// Angular release-jitter hysteresis (~3 degrees: cos(3°) ≈ 0.99863).
+pub(crate) const WHEEL_HYSTERESIS_COS: f32 = 0.9986;
+
+/// Normalized compact radial puck for the weapon wheel.
+///
+/// Retail `game_scarlett_master.exe` (`0x036ABF40` / `0x036AC044`) silently rejects all radial
+/// stick vectors with `|v| <= 0.60` and holds the stale slot for 201 ms (`0x036AC095`) before
+/// zeroing it. Clamping the internal puck to `R = 0.30` and always emitting a unit-length output
+/// (`|out| = 1.0 > 0.60`) once engaged cuts first selection from 150 -> 20 counts (7.5x) and
+/// opposite-sector switches from 400 -> 95 counts (4.2x) with zero deadzone stall or release slip.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WheelRadial {
+    ptr: (f32, f32),
+    locked: Option<(f32, f32)>,
+}
+
+impl WheelRadial {
+    pub(crate) fn reset(&mut self) {
+        self.ptr = (0.0, 0.0);
+        self.locked = None;
+    }
+
+    pub(crate) fn step(&mut self, dx: i32, dy: i32, wheel_sens: f32) -> Option<(f32, f32)> {
+        let motion = dx.saturating_abs().saturating_add(dy.saturating_abs());
+        // Tiny 1-2 count tremor while lifting off Tab never drifts an already-selected sector.
+        if self.locked.is_some() && motion <= 2 {
+            return self.locked;
+        }
+        let s = 0.004 * wheel_sens.max(0.05);
+        let (mut x, mut y) = (self.ptr.0 + dx as f32 * s, self.ptr.1 + dy as f32 * s);
+        let mut len = fast_sqrt(x * x + y * y);
+        if len > WHEEL_TRACK_RADIUS {
+            let k = WHEEL_TRACK_RADIUS / len;
+            x *= k;
+            y *= k;
+            len = WHEEL_TRACK_RADIUS;
+        }
+        self.ptr = (x, y);
+        if len > WHEEL_DEADZONE {
+            let (ux, uy) = (x / len, y / len);
+            let keep_locked = self.locked.is_some_and(|(lx, ly)| {
+                motion <= 8 && (ux * lx + uy * ly) >= WHEEL_HYSTERESIS_COS
+            });
+            if !keep_locked {
+                self.locked = Some((ux, uy));
+            }
+        }
+        self.locked
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr(&self) -> (f32, f32) {
+        self.ptr
+    }
+}
+
+/// Immediate initial steering bite on tap so keyboard steering never feels sluggish.
+pub(crate) const STEER_INITIAL_BITE: f32 = 0.28;
+/// Fall-to-center time ratio relative to rise time (55 ms fall at default 120 ms rise).
+const STEER_FALL_RATIO: f32 = 55.0 / 120.0;
+/// Counter-steer reversal multiplier (2.5x snappy snap when flipping Left <-> Right).
+const STEER_COUNTER_MULT: f32 = 2.5;
+
+/// Counter-steer-aware analog steering ramp for keyboard vehicle driving.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SteerRamp {
+    value: f32,
+    last_ms: u64,
+}
+
+impl SteerRamp {
+    pub(crate) fn reset(&mut self) {
+        self.value = 0.0;
+        self.last_ms = 0;
+    }
+
+    pub(crate) fn step(&mut self, target: f32, now_ms: u64, rise_ms: u64) -> f32 {
+        let target = if target.is_finite() { target.clamp(-1.0, 1.0) } else { 0.0 };
+        if rise_ms == 0 {
+            self.value = target;
+            self.last_ms = 0;
+            return self.value;
+        }
+        let raw_dt = now_ms.saturating_sub(self.last_ms);
+        let dt = if self.last_ms == 0 || raw_dt > 100 { 16 } else { raw_dt } as f32;
+        self.last_ms = now_ms;
+        let rise = rise_ms as f32;
+        let fall = (rise * STEER_FALL_RATIO).max(16.0);
+        if target.abs() < 1e-4 {
+            let step = dt / fall;
+            if self.value.abs() <= step {
+                self.value = 0.0;
+            } else {
+                self.value -= self.value.signum() * step;
+            }
+        } else if target * self.value < 0.0 {
+            // Reversing steering direction: fast 2.5x counter-steer snap across zero.
+            let step = (dt / rise) * STEER_COUNTER_MULT;
+            let sign = target.signum();
+            let next = self.value + sign * step;
+            if next * sign >= 0.0 {
+                self.value = next.abs().max(STEER_INITIAL_BITE.min(target.abs())) * sign;
+            } else {
+                self.value = next;
+            }
+        } else {
+            let sign = target.signum();
+            if self.value.abs() < STEER_INITIAL_BITE && target.abs() >= STEER_INITIAL_BITE {
+                self.value = STEER_INITIAL_BITE * sign;
+            }
+            let step = (1.0 - STEER_INITIAL_BITE) * (dt / rise);
+            let diff = target - self.value;
+            if diff.abs() <= step {
+                self.value = target;
+            } else {
+                self.value += diff.signum() * step;
+            }
+        }
+        self.value = self.value.clamp(-1.0, 1.0);
+        self.value
+    }
+}
+
+/// Applies [`SteerRamp`] to ground/boat vehicle steering actions while strictly resetting when off
+/// or outside land/boat vehicles.
+pub(crate) fn apply_vehicle_steer_ramp(
+    values: &mut alloc::collections::BTreeMap<usize, f32>,
+    ramp: &mut SteerRamp,
+    active: bool,
+    now_ms: u64,
+    rise_ms: u64,
+) {
+    const LR_IDS: [usize; 4] = [0x09A, 0x122, 0x112, 0x041]; // VEH_MOVE_LR, VEH_CAR_TURN_LR, VEH_BOAT_TURN_LR, MOVE_LR
+    const LEFT_IDS: [usize; 4] = [0x09E, 0x123, 0x113, 0x045];
+    const RIGHT_IDS: [usize; 4] = [0x09F, 0x124, 0x114, 0x046];
+    if !active || rise_ms == 0 {
+        ramp.reset();
+        return;
+    }
+    let raw = LR_IDS
+        .iter()
+        .find_map(|id| values.get(id).copied().filter(|v| v.abs() > 1e-4))
+        .unwrap_or_else(|| {
+            let r = RIGHT_IDS.iter().filter_map(|id| values.get(id).copied()).fold(0.0f32, f32::max);
+            let l = LEFT_IDS.iter().filter_map(|id| values.get(id).copied()).fold(0.0f32, f32::max);
+            r - l
+        });
+    let out = ramp.step(raw, now_ms, rise_ms);
+    if out.abs() < 1e-4 {
+        return;
+    }
+    for id in LR_IDS {
+        values.insert(id, out);
+    }
+    let (left, right) = ((-out).max(0.0), out.max(0.0));
+    for id in LEFT_IDS {
+        if left > 0.0 {
+            values.insert(id, left);
+        } else {
+            values.remove(&id);
+        }
+    }
+    for id in RIGHT_IDS {
+        if right > 0.0 {
+            values.insert(id, right);
+        } else {
+            values.remove(&id);
+        }
+    }
+}
+
+/// On-foot slow-walk state (toggle or hold; auto-clears on sprint, vehicle entry, or menu).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WalkState {
+    active: bool,
+    was_down: bool,
+}
+
+impl WalkState {
+    pub(crate) fn step(&mut self, key_down: bool, toggle_mode: bool, allow_on_foot: bool, sprinting: bool) -> bool {
+        if !allow_on_foot || sprinting {
+            self.active = false;
+            self.was_down = key_down;
+            return false;
+        }
+        if toggle_mode {
+            if key_down && !self.was_down {
+                self.active = !self.active;
+            }
+            self.was_down = key_down;
+            self.active
+        } else {
+            self.was_down = key_down;
+            self.active = key_down;
+            self.active
+        }
+    }
+}
+
+/// Scales on-foot movement actions (`MOVE_LR`, `MOVE_UD`, `MOVE_*_ONLY`) by `walk_scale`.
+pub(crate) fn apply_walk_scale(values: &mut alloc::collections::BTreeMap<usize, f32>, scale: f32) {
+    let scale = if scale.is_finite() { scale.clamp(0.1, 1.0) } else { 0.38 };
+    if scale >= 0.999 {
+        return;
+    }
+    for id in [0x041usize, 0x042, 0x043, 0x044, 0x045, 0x046] {
+        if let Some(v) = values.get_mut(&id) {
+            *v *= scale;
+        }
+    }
+}
+
+fn fast_sqrt(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let mut x = f32::from_bits((v.to_bits() >> 1) + 0x1FBD_1DF5);
+    for _ in 0..3 {
+        x = 0.5 * (x + v / x);
+    }
+    x
+}
+
+/// Release-gated mouse-button swallow across weapon-wheel open/close: any click held while the
+/// wheel is open stays suppressed until physically released (zero stray gunfire, zero fixed post-Tab
+/// lockout for fresh shots).
+pub(crate) fn update_wheel_swallow(swallow: &mut [bool; 2], wheel_held: bool, lmb: bool, rmb: bool) {
+    for (slot, down) in swallow.iter_mut().zip([lmb, rmb]) {
+        *slot = down && (wheel_held || *slot);
+    }
+}
+
+pub(crate) fn wheel_button_suppressed(swallow: [bool; 2], vk: u16) -> bool {
+    match vk {
+        0x01 => swallow[0],
+        0x02 => swallow[1],
+        _ => false,
+    }
+}
+
+/// Whether the open phone takes over relative mouse camera movement (`phone_navigation_sensitivity > 0`).
+/// Phone button/wheel routing and gunfire suppression always run whenever the phone is visible.
+pub(crate) fn phone_takes_camera(phone_here: bool, phone_sensitivity: f32) -> bool {
+    phone_here && phone_sensitivity > 0.0
+}
+
+/// Action-table IDs for contextual & scripted trigger prompts (`CONTEXT_LT`, `CONTEXT_RT`,
+/// `SCRIPT_LT`, `SCRIPT_RT`).
+pub(crate) const CONTEXT_TRIGGER_IDS: [usize; 4] = [0x097, 0x098, 0x2C3, 0x2C4];
+
+/// Maximum source-list entries rebound natively by `KEYBIND` and `srclookup`.
+pub(crate) const KEYBIND_MAX_ENTRIES: usize = 8;
+
+/// Computes the effective `[left, right, shared]` trigger-pressure levels sent to `hooks::set_pressure`.
+///
+/// Outside a vehicle (on foot), sub-100% pressure ONLY applies while the trigger-pressure meter is
+/// open (`meter_open`) or the safe drill's rings are active (`rings_up`). Otherwise returns full
+/// `[1.0; 3]` so foot chores/QTEs (`CONTEXT_LT`/`CONTEXT_RT`/`SCRIPT_LT`/`SCRIPT_RT`) are never
+/// silently scaled down or zeroed. Vehicle cruise-throttle persists normally while `in_vehicle`.
+pub(crate) fn effective_trigger_pressure(
+    pad_mode: bool,
+    in_vehicle: bool,
+    meter_open: bool,
+    rings_up: bool,
+    split: Option<[f32; 2]>,
+    throttle: f32,
+) -> [f32; 3] {
+    if pad_mode || (!in_vehicle && !meter_open && !rings_up) {
+        return [1.0; 3];
+    }
+    let [left, right] = split.unwrap_or([throttle; 2]);
+    [left, right, throttle]
+}
+
+/// Resets `throttle` back to 100% (`1.0`) when closing the trigger-pressure meter outside a
+/// vehicle (and outside active safe-drill rings), returning the previous sub-100% level if reset.
+pub(crate) fn reset_foot_throttle_on_meter_close(
+    throttle: &mut f32,
+    was_open: bool,
+    is_open: bool,
+    in_vehicle: bool,
+    rings_up: bool,
+) -> Option<f32> {
+    if was_open && !is_open && !in_vehicle && !rings_up {
+        let prev = *throttle;
+        *throttle = 1.0;
+        return (prev < 0.999).then_some(prev);
+    }
+    None
+}
+
+/// Suppresses unarmed `[melee]` (`F23`) injection while both mouse buttons are held simultaneously
+/// (dual-trigger chords like Fix Steps `PULL` / gym lift) or while any `CONTEXT_LT/RT` /
+/// `SCRIPT_LT/RT` trigger prompt is actively polled by the game.
+pub(crate) fn suppress_unarmed_melee(lmb: bool, rmb: bool, context_trigger_polled: bool) -> bool {
+    (lmb && rmb) || context_trigger_polled
+}
+
+/// Configured native VKs used when rebinding hidden context mappings discovered by `srclookup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HiddenKeys {
+    pub wheel: Option<u16>,
+    pub focus: Option<u16>,
+    pub left_dpad: u16,
+    pub rt: u16,
+    pub lt: u16,
+    pub rb: u16,
+    pub a: u16,
+    pub b: u16,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// Native key assignment chosen for a hidden context mapping (outside the player's action table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HiddenBind {
+    /// Every entry in the mapping's source list gets the same VK.
+    Single(&'static str, u16),
+    /// Distinct per-source VKs for a 2-source `LT + RT` (`0x3009` + `0x300C`) chord mapping.
+    LtRtCombo(&'static str, u16, u16),
+}
+
+/// Classifies a hidden context mapping's pad sources into its native PC binding.
+pub(crate) fn classify_hidden_mapping(
+    srcs: &[u32],
+    by_binding: Option<u16>,
+    keypad: Option<u16>,
+    keys: HiddenKeys,
+) -> Option<HiddenBind> {
+    if srcs.is_empty() {
+        return None;
+    }
+    if let Some(vk) = by_binding {
+        return Some(HiddenBind::Single("DPADMAP", vk));
+    }
+    if let Some(vk) = keypad {
+        return Some(HiddenBind::Single("KEYPADMAP", vk));
+    }
+    let only = |src: u32| srcs.iter().all(|&v| v == src);
+    let focus = srcs.contains(&0x300A) && srcs.contains(&0x300D) && srcs.iter().all(|&v| v == 0x300A || v == 0x300D);
+    let lt_rt = srcs.contains(&0x3009) && srcs.contains(&0x300C) && srcs.iter().all(|&v| v == 0x3009 || v == 0x300C);
+    if only(0x3008) {
+        keys.wheel.map(|k| HiddenBind::Single("WHEELMAP", k))
+    } else if focus {
+        keys.focus.map(|k| HiddenBind::Single("FOCUSMAP", k))
+    } else if lt_rt && keys.lt != keys.rt {
+        Some(HiddenBind::LtRtCombo("CTXCOMBO", keys.lt, keys.rt))
+    } else if only(0x3003) {
+        Some(HiddenBind::Single("RADIOMAP", keys.left_dpad))
+    } else if only(0x3000) {
+        Some(HiddenBind::Single("DPADMAP", 0x26))
+    } else if only(0x3002) {
+        Some(HiddenBind::Single("DPADMAP", 0x28))
+    } else if only(0x3001) {
+        Some(HiddenBind::Single("DPADMAP", 0x27))
+    } else if only(0x300C) {
+        Some(HiddenBind::Single("CTXMAP", keys.rt))
+    } else if only(0x3009) {
+        Some(HiddenBind::Single("CTXMAP", keys.lt))
+    } else if only(0x300B) {
+        Some(HiddenBind::Single("CTXMAP", keys.rb))
+    } else if only(0x3006) {
+        Some(HiddenBind::Single("CTXMAP", keys.a))
+    } else if only(0x3005) {
+        Some(HiddenBind::Single("CTXMAP", keys.b))
+    } else if only(0x3007) {
+        Some(HiddenBind::Single("CTXMAP", keys.x))
+    } else if only(0x3004) {
+        Some(HiddenBind::Single("CTXMAP", keys.y))
+    } else {
+        None
+    }
+}
+
+/// The door / safe keypad's buttons: hidden mappings on one D-pad direction each, made when a
+/// keypad opens. They go to the walk keys (`Config::walk_keys`, as the stick prompts do:
+/// W / S / A / D, or Z / S / Q / D where the player walks with those) instead of the arrows: the
+/// player can't walk while a keypad is open, and Space presses the digit. Its left (0x2014A)
+/// would otherwise go with the other D-pad-left-only mappings to the radio menu's key (F15).
+/// Each entry: binding id, walk direction (up, down, left, right), fallback VK when none is bound.
+const KEYPAD_BY_BINDING: [(u32, usize, u16); 4] = [(0x201F6, 0, 0x57), (0x2010E, 1, 0x53), (0x2014A, 2, 0x41), (0x20269, 3, 0x44)];
+
+/// Resolves a hidden keypad direction binding to the player's configured walk key, falling back
+/// to W / S / A / D when a walk direction is unbound (`Darner 17fabb2c`, Badjo).
+pub(crate) fn keypad_key_for(binding: u32, walk: [Option<u16>; 4]) -> Option<u16> {
+    KEYPAD_BY_BINDING.iter().find(|&&(b, ..)| b == binding).map(|&(_, way, vk)| walk[way].unwrap_or(vk))
+}
+
+#[cfg(test)]
+mod keypad_tests {
+    use super::keypad_key_for;
+    use crate::config::{Config, key_code};
+
+    #[test]
+    fn keypad_directions_follow_custom_walk_keys_and_fall_back_to_wasd() {
+        let zqsd = [key_code("Z"), key_code("S"), key_code("Q"), key_code("D")];
+        assert_eq!(keypad_key_for(0x201F6, zqsd), key_code("Z"));
+        assert_eq!(keypad_key_for(0x2010E, zqsd), key_code("S"));
+        assert_eq!(keypad_key_for(0x2014A, zqsd), key_code("Q"));
+        assert_eq!(keypad_key_for(0x20269, zqsd), key_code("D"));
+        assert_eq!(keypad_key_for(0x99999, zqsd), None);
+
+        // Unbound walk directions fall back cleanly to W / S / A / D.
+        let partial = [None, key_code("K"), None, key_code("L")];
+        assert_eq!(keypad_key_for(0x201F6, partial), Some(0x57));
+        assert_eq!(keypad_key_for(0x2010E, partial), key_code("K"));
+        assert_eq!(keypad_key_for(0x2014A, partial), Some(0x41));
+        assert_eq!(keypad_key_for(0x20269, partial), key_code("L"));
+
+        // End-to-end with parsed AZERTY config.
+        let (cfg, notes) = Config::parse("[groups]\n@UP = MOVE_UD*-1\n@DN = MOVE_UD\n@LT = MOVE_LR*-1\n@RT = MOVE_LR\n[foot]\nZ = @UP\nS = @DN\nQ = @LT\nD = @RT\n");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(keypad_key_for(0x201F6, cfg.walk_keys()), key_code("Z"));
+        assert_eq!(keypad_key_for(0x2014A, cfg.walk_keys()), key_code("Q"));
+    }
+}
+
+/// Computes the per-entry VK codes written by `KEYBIND` for an action mapping with `orig_srcs`.
+///
+/// For a 2-source `LT + RT` (`0x3009` + `0x300C`) combo mapping without an explicit spare combo
+/// partner, assigns distinct `lt_key` and `rt_key` matching each entry's trigger source so holding
+/// both mouse buttons counts as held instead of duplicating one key into both slots.
+pub(crate) fn keybind_entry_keys(
+    orig_srcs: &[u32],
+    primary: u16,
+    second: Option<u16>,
+    lt_key: u16,
+    rt_key: u16,
+) -> alloc::vec::Vec<u16> {
+    if second.is_none()
+        && orig_srcs.len() == 2
+        && lt_key != rt_key
+        && orig_srcs.contains(&0x3009)
+        && orig_srcs.contains(&0x300C)
+    {
+        return orig_srcs
+            .iter()
+            .map(|&src| if src == 0x3009 { lt_key } else { rt_key })
+            .collect();
+    }
+    (0..orig_srcs.len())
+        .map(|i| if i > 0 { second.unwrap_or(primary) } else { primary })
+        .collect()
+}
+
+/// Parses a `truekeys.ini` text and returns any syntax notes plus actionable keybind conflicts.
+pub fn validate_ini(text: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let (cfg, mut notes) = config::Config::parse(text);
+    for conflict in cfg.detect_conflicts() {
+        notes.push(alloc::format!("conflict: {conflict}"));
+    }
+    notes
+}
+
+/// Live keybind snapshot extracted from `truekeys.ini` for rendering the Settings KBM diagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagramKeys {
+    pub move_up: u8,
+    pub move_left: u8,
+    pub move_down: u8,
+    pub move_right: u8,
+    pub sprint: u8,
+    pub jump: u8,
+    pub crouch: u8,
+    pub vehicle: u8,
+    pub reload: u8,
+    pub shoot: u8,
+    pub aim: u8,
+    pub cover: u8,
+    pub wheel: u8,
+    pub look_behind: alloc::vec::Vec<u8>,
+    pub interact: u8,
+    pub menu: u8,
+    pub up: u8,
+    pub down: u8,
+    pub left: u8,
+    pub map: u8,
+    pub camera: u8,
+    pub holster: u8,
+    pub weapon_mode: u8,
+    pub reveal_hud: u8,
+    pub walk_toggle: u8,
+    pub quick_throw: u8,
+    pub photo_mode: u8,
+    pub quick_weapon_slots: bool,
+    pub extra_mouse_buttons: alloc::vec::Vec<u8>,
+}
+
+/// Extracts the live PC key assignments from `truekeys.ini` text so `platform.ttpf` highlights
+/// and callout pills stay synchronized with player rebinds.
+pub fn diagram_keys(text: &str) -> DiagramKeys {
+    use crate::config::{Config, WeaponOp, What};
+    let (cfg, _) = Config::parse(text);
+
+    let to_u8 = |vk: u16| -> Option<u8> { (vk != 0 && vk <= 0xFF).then_some(vk as u8) };
+    let is_spare = |vk: u16| (0x7C..=0x87).contains(&vk);
+
+    let find_alias = |target_vk: u16, sections: &[&str]| -> Option<u8> {
+        for &sec_name in sections {
+            let Some(sec) = cfg.sections.iter().find(|s| s.name == sec_name) else {
+                continue;
+            };
+            for (vk, targets) in &sec.binds {
+                if !is_spare(*vk)
+                    && targets.iter().any(|t| matches!(t.what, What::Key(k) if k == target_vk))
+                {
+                    if let Some(b) = to_u8(*vk) {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let native_key = |actions: &[&str]| -> u8 {
+        for &action in actions {
+            if let Some((_, vk)) = cfg.keybind.iter().find(|(a, _)| a.eq_ignore_ascii_case(action)) {
+                if is_spare(*vk) {
+                    if let Some(alias) = find_alias(*vk, &["foot", "common", "aim"]) {
+                        return alias;
+                    }
+                }
+                if let Some(b) = to_u8(*vk) {
+                    return b;
+                }
+            }
+        }
+        0
+    };
+
+    let foot_action_key = |action: &str, want_neg: Option<bool>| -> u8 {
+        for sec_name in ["foot", "common"] {
+            let Some(sec) = cfg.sections.iter().find(|s| s.name == sec_name) else {
+                continue;
+            };
+            for (vk, targets) in &sec.binds {
+                if is_spare(*vk) {
+                    continue;
+                }
+                let matched = targets.iter().any(|t| match &t.what {
+                    What::Action(name, _, val) if name.eq_ignore_ascii_case(action) => match want_neg {
+                        Some(true) => *val < 0.0,
+                        Some(false) => *val > 0.0,
+                        None => true,
+                    },
+                    _ => false,
+                });
+                if matched {
+                    if let Some(b) = to_u8(*vk) {
+                        return b;
+                    }
+                }
+            }
+        }
+        0
+    };
+
+    let move_up = foot_action_key("MOVE_UP_ONLY", None);
+    let move_up = if move_up != 0 { move_up } else { foot_action_key("MOVE_UD", Some(true)) };
+    let move_down = foot_action_key("MOVE_DOWN_ONLY", None);
+    let move_down = if move_down != 0 { move_down } else { foot_action_key("MOVE_UD", Some(false)) };
+    let move_left = foot_action_key("MOVE_LEFT_ONLY", None);
+    let move_left = if move_left != 0 { move_left } else { foot_action_key("MOVE_LR", Some(true)) };
+    let move_right = foot_action_key("MOVE_RIGHT_ONLY", None);
+    let move_right = if move_right != 0 { move_right } else { foot_action_key("MOVE_LR", Some(false)) };
+
+    let wheel = native_key(&["OPEN_WHEEL_MENU"]);
+    let holster_tap = if wheel != 0 {
+        find_alias(u16::from(wheel), &["foot"]).unwrap_or(0)
+    } else {
+        0
+    };
+    let holster = if holster_tap != 0 {
+        holster_tap
+    } else {
+        native_key(&["TOGGLE_HOLSTER"])
+    };
+
+    let look_primary = native_key(&["LOOK_BEHIND"]);
+    let mut look_behind = alloc::vec::Vec::new();
+    if look_primary != 0 {
+        look_behind.push(look_primary);
+        if let Some(alias) = find_alias(u16::from(look_primary), &["foot", "common"]) {
+            if !look_behind.contains(&alias) {
+                look_behind.push(alias);
+            }
+        }
+    }
+
+    let aim_native = native_key(&["AIM"]);
+    let aim = if aim_native != 0 {
+        aim_native
+    } else {
+        cfg.aim_key.and_then(to_u8).unwrap_or(0)
+    };
+
+    let quick_weapon_slots = cfg
+        .sections
+        .iter()
+        .find(|s| s.name == "foot")
+        .is_some_and(|foot| {
+            let mut count = 0u32;
+            for (_, targets) in &foot.binds {
+                if targets.iter().any(|t| matches!(t.what, What::Weapon(WeaponOp::Slot(1..=8)))) {
+                    count += 1;
+                }
+            }
+            count >= 4
+        });
+
+    let mut extra_mouse_buttons = alloc::vec::Vec::new();
+    for sec in &cfg.sections {
+        for &(vk, ref targets) in &sec.binds {
+            if matches!(vk, 0x04 | 0x05 | 0x06) && !targets.is_empty() {
+                let b = vk as u8;
+                if !extra_mouse_buttons.contains(&b) {
+                    extra_mouse_buttons.push(b);
+                }
+            }
+        }
+    }
+
+    DiagramKeys {
+        move_up,
+        move_left,
+        move_down,
+        move_right,
+        sprint: native_key(&["SPRINT"]),
+        jump: native_key(&["JUMP"]),
+        crouch: native_key(&["DUCK"]),
+        vehicle: native_key(&["ENTER"]),
+        reload: native_key(&["RELOAD"]),
+        shoot: native_key(&["ATTACK"]),
+        aim,
+        cover: native_key(&["COVER"]),
+        wheel,
+        look_behind,
+        interact: native_key(&["CONTEXT", "CONTEXT_Y", "TALK"]),
+        menu: native_key(&["FRONTEND_PAUSE"]),
+        up: native_key(&["PHONE", "TOGGLE_WEAPON_SCOPE"]),
+        down: native_key(&["DROP_WEAPON", "SELECT_RADAR_MODE"]),
+        left: native_key(&["PLAYER_MENU", "ITEM_HAND_SWAP"]),
+        map: native_key(&["MAP"]),
+        camera: native_key(&["NEXT_CAMERA"]),
+        holster,
+        weapon_mode: native_key(&["TOGGLE_WEAPON_SCOPE", "SWITCH_FIRING_MODE", "DETONATE"]),
+        reveal_hud: native_key(&["REVEAL_HUD", "SELECT_RADAR_MODE"]),
+        walk_toggle: cfg.walk_key.and_then(to_u8).unwrap_or(0),
+        quick_throw: native_key(&["QUICK_THROW", "QUICK_THROW_AIM"]),
+        photo_mode: native_key(&["OPEN_PHOTO_MODE", "FRONTEND_PHOTO_MODE"]),
+        quick_weapon_slots,
+        extra_mouse_buttons,
+    }
+}
+
 #[cfg(test)]
 mod numpad_tests {
+    use super::*;
+
     #[test]
     fn arrows_have_numpad_twins() {
-        assert_eq!(super::numpad_twin(0x66), Some(0x27));
-        assert_eq!(super::numpad_twin(0x68), Some(0x26));
-        assert_eq!(super::numpad_twin(0x64), Some(0x25));
-        assert_eq!(super::numpad_twin(0x62), Some(0x28));
-        assert_eq!(super::numpad_twin(0x65), None); // Num5 has no twin
+        assert_eq!(numpad_twin(0x66), Some(0x27));
+        assert_eq!(numpad_twin(0x68), Some(0x26));
+        assert_eq!(numpad_twin(0x64), Some(0x25));
+        assert_eq!(numpad_twin(0x62), Some(0x28));
+        assert_eq!(numpad_twin(0x65), None); // Num5 has no twin
+    }
+
+    #[test]
+    fn wheel_radial_normalizes_above_retail_060_threshold_and_guards_release_jitter() {
+        let mut r = WheelRadial::default();
+        // Below 0.08 deadzone (15 counts -> 0.06): stays neutral so opening Tab never jumps slots.
+        assert_eq!(r.step(15, 0, 1.0), None);
+        // 20+ counts total (25 counts -> 0.10 > 0.08): immediately outputs unit length 1.0 > 0.60!
+        let out = r.step(10, 0, 1.0).expect("selects after 25 counts (was 150!)");
+        assert!((out.0 - 1.0).abs() < 1e-4 && out.1.abs() < 1e-4);
+        assert!(fast_sqrt(out.0 * out.0 + out.1 * out.1) > 0.99);
+        // Far flick clamps internal puck to compact R_TRACK = 0.30 (not 1.0!).
+        let _ = r.step(500, 0, 1.0);
+        assert!((r.ptr().0 - WHEEL_TRACK_RADIUS).abs() < 1e-3);
+        // Tiny 2-count tremor while releasing Tab is ignored (zero adjacent-slot slip).
+        let locked = r.step(0, 2, 1.0).expect("stays locked");
+        assert_eq!(locked, out);
+        // Opposite-sector flick takes only ~95 counts (0.30 -> -0.08 = 0.38 / 0.004 = 95, vs 400 before!).
+        let opp = r.step(-96, 0, 1.0).expect("instant opposite flip");
+        assert!((opp.0 + 1.0).abs() < 1e-3 && opp.1.abs() < 1e-3, "{opp:?}");
+        // Reset on wheel close clears puck & locked direction cleanly.
+        r.reset();
+        assert_eq!(r.ptr(), (0.0, 0.0));
+        assert_eq!(r.step(10, 0, 1.0), None);
+    }
+
+    #[test]
+    fn steer_ramp_provides_initial_bite_smooth_rise_fast_counter_steer_and_vehicle_gating() {
+        let mut ramp = SteerRamp::default();
+        // First tap right: immediate 0.28 initial bite + one 16 ms ramp step (~0.376).
+        let s1 = ramp.step(1.0, 1000, 120);
+        assert!(s1 >= STEER_INITIAL_BITE && s1 < 0.5, "initial bite {s1}");
+        // After 120 ms total hold: reaches full 1.0 lock.
+        let mut v = s1;
+        for i in 1..=8 {
+            v = ramp.step(1.0, 1000 + i * 16, 120);
+        }
+        assert!((v - 1.0).abs() < 1e-4, "full lock {v}");
+        // Counter-steer reversal (-1.0): 2.5x faster than normal rise!
+        let c1 = ramp.step(-1.0, 1144, 120);
+        assert!(c1 < 0.70, "fast counter-steer drop {c1}");
+        let mut cv = c1;
+        for i in 1..=5 {
+            cv = ramp.step(-1.0, 1144 + i * 16, 120);
+        }
+        assert!(cv < -0.25, "crosses zero cleanly into counter-steer {cv}");
+        // Release to 0.0 recenters cleanly over ~55 ms.
+        let mut rv = cv;
+        for i in 1..=6 {
+            rv = ramp.step(0.0, 1240 + i * 16, 120);
+        }
+        assert_eq!(rv, 0.0);
+        // rise_ms = 0 disables ramping completely (instant +/-1.0).
+        assert_eq!(ramp.step(1.0, 2000, 0), 1.0);
+        assert_eq!(ramp.step(0.0, 2016, 0), 0.0);
+
+        // apply_vehicle_steer_ramp scales vehicle LR/ONLY actions and resets when inactive.
+        let mut map = alloc::collections::BTreeMap::new();
+        map.insert(0x122, 1.0); // VEH_CAR_TURN_LR
+        map.insert(0x124, 1.0); // VEH_CAR_TURN_RIGHT_ONLY
+        apply_vehicle_steer_ramp(&mut map, &mut ramp, true, 3000, 120);
+        assert!(map[&0x122] >= STEER_INITIAL_BITE && map[&0x122] < 0.5);
+        assert!((map[&0x124] - map[&0x122]).abs() < 1e-5);
+        assert!(!map.contains_key(&0x123));
+        // Inactive (e.g. on foot / heli / plane): resets ramp without altering values.
+        let mut foot = alloc::collections::BTreeMap::new();
+        foot.insert(0x041, 1.0);
+        apply_vehicle_steer_ramp(&mut foot, &mut ramp, false, 3016, 120);
+        assert_eq!(foot[&0x041], 1.0);
+    }
+
+    #[test]
+    fn walk_state_toggles_and_auto_clears_on_sprint_vehicle_or_menu() {
+        let mut w = WalkState::default();
+        assert!(!w.step(false, true, true, false));
+        // Tap Grave (~) toggles walk ON.
+        assert!(w.step(true, true, true, false));
+        assert!(w.step(true, true, true, false), "holding toggle key does not re-flip");
+        assert!(w.step(false, true, true, false), "stays active after release");
+        // Sprinting auto-clears walk.
+        assert!(!w.step(false, true, true, true));
+        assert!(!w.step(false, true, true, false));
+        // Re-enable, then enter vehicle/menu (allow_on_foot = false) -> auto-clears.
+        assert!(w.step(true, true, true, false));
+        assert!(!w.step(false, true, false, false));
+        assert!(!w.step(false, true, true, false));
+        // Hold mode: active only while held.
+        assert!(w.step(true, false, true, false));
+        assert!(!w.step(false, false, true, false));
+
+        // apply_walk_scale scales only on-foot movement actions.
+        let mut map = alloc::collections::BTreeMap::new();
+        map.insert(0x042, -1.0); // MOVE_UD
+        map.insert(0x043, 1.0);  // MOVE_UP_ONLY
+        map.insert(0x031, 1.0);  // JUMP (untouched)
+        apply_walk_scale(&mut map, 0.38);
+        assert!((map[&0x042] + 0.38).abs() < 1e-5);
+        assert!((map[&0x043] - 0.38).abs() < 1e-5);
+        assert_eq!(map[&0x031], 1.0);
+    }
+
+    #[test]
+    fn wheel_click_swallow_blocks_held_clicks_until_release_with_zero_lockout_for_fresh_shots() {
+        let mut sw = [false; 2];
+        // Holding LMB while weapon wheel is open latches swallow.
+        update_wheel_swallow(&mut sw, true, true, false);
+        assert!(wheel_button_suppressed(sw, 0x01));
+        assert!(!wheel_button_suppressed(sw, 0x02));
+        // Tab released while LMB still held: stays swallowed (no stray gunshot!).
+        update_wheel_swallow(&mut sw, false, true, false);
+        assert!(wheel_button_suppressed(sw, 0x01));
+        // LMB released: clears immediately.
+        update_wheel_swallow(&mut sw, false, false, false);
+        assert!(!wheel_button_suppressed(sw, 0x01));
+        // Fresh LMB click immediately after Tab close shoots with zero 300 ms lockout!
+        update_wheel_swallow(&mut sw, false, true, false);
+        assert!(!wheel_button_suppressed(sw, 0x01));
+    }
+
+    #[test]
+    fn phone_camera_takeover_stays_opt_in_while_buttons_always_work() {
+        assert!(!phone_takes_camera(true, 0.0));
+        assert!(phone_takes_camera(true, 0.5));
+        assert!(!phone_takes_camera(false, 1.0));
+    }
+
+    #[test]
+    fn diagram_keys_extracts_stock_and_rebound_truekeys_bindings() {
+        let stock = diagram_keys(include_str!("../../../config/truekeys.ini"));
+        assert_eq!((stock.move_up, stock.move_left, stock.move_down, stock.move_right), (b'W', b'A', b'S', b'D'));
+        assert_eq!(stock.sprint, 0xA0); // LShift
+        assert_eq!(stock.jump, 0x20); // Space
+        assert_eq!(stock.crouch, 0xA2); // LCtrl
+        assert_eq!(stock.vehicle, b'F');
+        assert_eq!(stock.reload, b'R');
+        assert_eq!(stock.shoot, 0x01);
+        assert_eq!(stock.aim, 0x02);
+        assert_eq!(stock.map, b'M');
+        assert_eq!(stock.camera, b'V');
+        assert_eq!(stock.holster, b'X');
+        assert_eq!(stock.reveal_hud, b'Z');
+        assert_eq!(stock.walk_toggle, 0xC0); // Grave
+        assert_eq!(stock.photo_mode, 0x75); // F6
+        assert!(stock.quick_weapon_slots);
+        assert!(stock.extra_mouse_buttons.contains(&0x04));
+
+        // Custom ESDF + M->N rebind updates the snapshot cleanly.
+        let edited = include_str!("../../../config/truekeys.ini")
+            .replace("\nW = @LS_UP", "\nI = @LS_UP")
+            .replace("\nM = MAP", "\nN = MAP");
+        let custom = diagram_keys(&edited);
+        assert_eq!(custom.move_up, b'I');
+        assert_eq!(custom.map, b'N');
+    }
+
+    #[test]
+    fn foot_trigger_pressure_only_scales_while_meter_or_drill_rings_are_active() {
+        // On foot with meter closed and drill rings off: ALWAYS 100% full trigger pull!
+        assert_eq!(effective_trigger_pressure(false, false, false, false, None, 0.0), [1.0; 3]);
+        assert_eq!(effective_trigger_pressure(false, false, false, false, Some([0.1, 0.2]), 0.3), [1.0; 3]);
+        // On foot with meter open (gym lift): applies throttle / split pressure.
+        assert_eq!(effective_trigger_pressure(false, false, true, false, None, 0.4), [0.4, 0.4, 0.4]);
+        // On foot with safe-drill rings active: preserves split levels even if meter_open lags 1 tick.
+        assert_eq!(effective_trigger_pressure(false, false, false, true, Some([0.2, 0.7]), 0.5), [0.2, 0.7, 0.5]);
+        // In a vehicle with meter closed: preserves cruise-control throttle!
+        assert_eq!(effective_trigger_pressure(false, true, false, false, None, 0.35), [0.35, 0.35, 0.35]);
+        // Controller active: always 100% full (pad triggers have native pressure).
+        assert_eq!(effective_trigger_pressure(true, true, true, true, Some([0.1, 0.2]), 0.2), [1.0; 3]);
+
+        // Closing the meter outside a vehicle auto-resets throttle to 1.0.
+        let mut throttle = 0.0;
+        assert_eq!(reset_foot_throttle_on_meter_close(&mut throttle, true, false, false, false), Some(0.0));
+        assert_eq!(throttle, 1.0);
+        // Closing at 100% returns None (no noisy reset log).
+        assert_eq!(reset_foot_throttle_on_meter_close(&mut throttle, true, false, false, false), None);
+        assert_eq!(throttle, 1.0);
+        // Closing in a vehicle preserves car cruise-throttle.
+        throttle = 0.45;
+        assert_eq!(reset_foot_throttle_on_meter_close(&mut throttle, true, false, true, false), None);
+        assert_eq!(throttle, 0.45);
+        // Closing while safe-drill rings are still active does not clobber drill state.
+        assert_eq!(reset_foot_throttle_on_meter_close(&mut throttle, true, false, false, true), None);
+        assert_eq!(throttle, 0.45);
+    }
+
+    #[test]
+    fn hidden_context_mapping_classification_covers_all_14_pad_buttons_and_lt_rt_combos() {
+        let keys = HiddenKeys {
+            wheel: Some(0x09), // Tab
+            focus: Some(0x14), // CapsLock
+            left_dpad: 0x7E,   // F15
+            rt: 0x01,          // Mouse1
+            lt: 0x02,          // Mouse2
+            rb: b'Q' as u16,
+            a: 0x20,           // Space
+            b: 0xA2,           // LCtrl
+            x: b'R' as u16,
+            y: b'F' as u16,
+        };
+        assert_eq!(classify_hidden_mapping(&[0x300C], None, None, keys), Some(HiddenBind::Single("CTXMAP", 0x01)));
+        assert_eq!(classify_hidden_mapping(&[0x3009], None, None, keys), Some(HiddenBind::Single("CTXMAP", 0x02)));
+        assert_eq!(classify_hidden_mapping(&[0x300B], None, None, keys), Some(HiddenBind::Single("CTXMAP", b'Q' as u16)));
+        assert_eq!(classify_hidden_mapping(&[0x3006], None, None, keys), Some(HiddenBind::Single("CTXMAP", 0x20)));
+        assert_eq!(classify_hidden_mapping(&[0x3005], None, None, keys), Some(HiddenBind::Single("CTXMAP", 0xA2)));
+        assert_eq!(classify_hidden_mapping(&[0x3007], None, None, keys), Some(HiddenBind::Single("CTXMAP", b'R' as u16)));
+        assert_eq!(classify_hidden_mapping(&[0x3004], None, None, keys), Some(HiddenBind::Single("CTXMAP", b'F' as u16)));
+        assert_eq!(classify_hidden_mapping(&[0x3008], None, None, keys), Some(HiddenBind::Single("WHEELMAP", 0x09)));
+        assert_eq!(classify_hidden_mapping(&[0x300A, 0x300D], None, None, keys), Some(HiddenBind::Single("FOCUSMAP", 0x14)));
+        assert_eq!(classify_hidden_mapping(&[0x3009, 0x300C], None, None, keys), Some(HiddenBind::LtRtCombo("CTXCOMBO", 0x02, 0x01)));
+        assert_eq!(classify_hidden_mapping(&[0x300C, 0x3009], None, None, keys), Some(HiddenBind::LtRtCombo("CTXCOMBO", 0x02, 0x01)));
+        // Existing by_binding / keypad overrides win over generic by-source fallback.
+        assert_eq!(classify_hidden_mapping(&[0x3000], Some(0x7A), None, keys), Some(HiddenBind::Single("DPADMAP", 0x7A)));
+        assert_eq!(classify_hidden_mapping(&[0x3003], None, Some(b'A' as u16), keys), Some(HiddenBind::Single("KEYPADMAP", b'A' as u16)));
+        // Unrelated solo L3 / unknown mixed combos stay untouched (None).
+        assert_eq!(classify_hidden_mapping(&[0x300A], None, None, keys), None);
+        assert_eq!(classify_hidden_mapping(&[0x3006, 0x3007], None, None, keys), None);
+    }
+
+    #[test]
+    fn keybind_entry_keys_handles_up_to_8_entries_and_distinct_lt_rt_combos() {
+        assert_eq!(KEYBIND_MAX_ENTRIES, 8);
+        // 2-source LT+RT combo gets distinct Mouse2/Mouse1 matching each entry's source.
+        assert_eq!(keybind_entry_keys(&[0x3009, 0x300C], 0x01, None, 0x02, 0x01), alloc::vec![0x02, 0x01]);
+        assert_eq!(keybind_entry_keys(&[0x300C, 0x3009], 0x01, None, 0x02, 0x01), alloc::vec![0x01, 0x02]);
+        // Explicit spare combo partner (e.g. L3+R3 focus) stays respected.
+        assert_eq!(keybind_entry_keys(&[0x300A, 0x300D], 0x14, Some(0x7D), 0x02, 0x01), alloc::vec![0x14, 0x7D]);
+        // 6-entry mapping (previously skipped by count > 4) populates all 6 slots cleanly.
+        assert_eq!(keybind_entry_keys(&[0x300C; 6], 0x01, None, 0x02, 0x01), alloc::vec![0x01; 6]);
+    }
+
+    #[test]
+    fn unarmed_melee_f23_suppressed_on_dual_mouse_chord_or_polled_context_triggers() {
+        assert_eq!(CONTEXT_TRIGGER_IDS, [0x097, 0x098, 0x2C3, 0x2C4]);
+        // Normal unarmed left click punches freely.
+        assert!(!suppress_unarmed_melee(true, false, false));
+        assert!(!suppress_unarmed_melee(false, true, false));
+        // Holding both Mouse1 + Mouse2 (Fix Steps PULL / gym lift) suppresses F23 melee injection.
+        assert!(suppress_unarmed_melee(true, true, false));
+        // Actively polled CONTEXT_LT/RT or SCRIPT_LT/RT suppresses F23 even on single click.
+        assert!(suppress_unarmed_melee(true, false, true));
+        assert!(suppress_unarmed_melee(false, false, true));
+    }
+
+    #[test]
+    fn changing_page_preserves_only_the_new_wheel_sample() {
+        for (fresh, expected) in [(0, 0), (-1, -1), (1, 1), (-5, -2), (3, 2)] {
+            let other = config::key_code("I").unwrap();
+            let mut held = alloc::vec![config::WHEEL_UP, other, config::WHEEL_DOWN];
+            let (mut queue, mut until, mut next) = (1, [1120, 1080], 1250);
+            discard_old_wheel(fresh, &mut held, &mut queue, &mut until, &mut next);
+            assert_eq!(held, [other]);
+            assert_eq!((queue, until, next), (expected, [0, 0], 0));
+        }
+    }
+
+    #[test]
+    fn double_tap_sprint_latches_only_on_quick_tap_and_clears_on_release_or_context_loss() {
+        let mut s = DoubleTapSprint::default();
+        // Quick tap W (100 ms), release, press again 120 ms later -> sprints while held.
+        assert!(!s.step(true, 1000, true, false));
+        assert!(!s.step(false, 1100, true, false));
+        assert!(s.step(true, 1220, true, false));
+        assert!(s.step(true, 2000, true, false));
+        // Release W clears latch.
+        assert!(!s.step(false, 2050, true, false));
+        // Long hold (1000 ms) followed by quick re-press does NOT accidentally trigger sprint!
+        assert!(!s.step(true, 3000, true, false));
+        assert!(!s.step(false, 4000, true, false));
+        assert!(!s.step(true, 4100, true, false));
+        // Quick double tap clears immediately on leaving foot (vehicle/menu) or manual sprint.
+        assert!(!s.step(false, 4200, true, false));
+        assert!(s.step(true, 4300, true, false));
+        assert!(!s.step(true, 4350, false, false));
+        assert!(!s.step(true, 4400, true, false));
+        s.reset();
+        assert!(!s.step(true, 4500, true, false));
+    }
+
+    #[test]
+    fn mouse_flight_stick_drives_pitch_roll_and_pitch_yaw_and_springs_to_level() {
+        let mut stick = MouseFlightStick::default();
+        // Mouse up (dy < 0) + right (dx > 0) -> positive pitch up & positive roll right.
+        let (x, y) = stick.step(120, -100, 1.0, false, 16);
+        assert!(x > 0.25 && y > 0.20, "{x},{y}");
+        let mut map = alloc::collections::BTreeMap::new();
+        apply_mouse_flight(&mut map, config::MouseFlight::PitchRoll, (x, y), true);
+        assert_eq!(map[&0x0E3], y); // VEH_PLANE_PITCH_UD
+        assert_eq!(map[&0x0E4], y); // VEH_PLANE_PITCH_UP_ONLY
+        assert_eq!(map[&0x0DD], x); // VEH_PLANE_ROLL_LR
+        assert_eq!(map[&0x0DF], x); // VEH_PLANE_ROLL_RIGHT_ONLY
+        assert!(!map.contains_key(&0x0B9));
+
+        // PitchYaw routes horizontal mouse to rudder yaw instead of roll.
+        let mut yaw_map = alloc::collections::BTreeMap::new();
+        apply_mouse_flight(&mut yaw_map, config::MouseFlight::PitchYaw, (-0.5, -0.4), false);
+        assert_eq!(yaw_map[&0x0E0], -0.4); // VEH_FLY_PITCH_UD
+        assert_eq!(yaw_map[&0x0E2], 0.4);  // VEH_FLY_PITCH_DOWN_ONLY
+        assert_eq!(yaw_map[&0x0B6], 0.5);  // VEH_FLY_YAW_LEFT
+        assert!(!yaw_map.contains_key(&0x0DA));
+
+        // Off mode leaves map untouched.
+        let mut off_map = alloc::collections::BTreeMap::new();
+        apply_mouse_flight(&mut off_map, config::MouseFlight::Off, (0.8, 0.8), true);
+        assert!(off_map.is_empty());
+
+        // Still mouse decays back to neutral (0, 0), and reset zeroes immediately.
+        for _ in 0..80 {
+            stick.step(0, 0, 1.0, false, 16);
+        }
+        assert_eq!(stick.step(0, 0, 1.0, false, 16), (0.0, 0.0));
+        let _ = stick.step(120, -100, 1.0, false, 16);
+        stick.reset();
+        assert_eq!(stick.step(0, 0, 1.0, false, 16), (0.0, 0.0));
     }
 }
 
@@ -174,8 +1329,8 @@ mod game {
     use core::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
     /// A Settings left / right step: the native key held this long, then this long up before the next.
-    const LR_HOLD_MS: u64 = 90;
-    const LR_GAP_MS: u64 = 55;
+    const LR_HOLD_MS: u64 = 45;
+    const LR_GAP_MS: u64 = 30;
 
     use host::sys::{self, File, WidePath};
 
@@ -494,6 +1649,7 @@ mod game {
         kb_dev: u8,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
+        door: crate::door::Door,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
         talk_shut: Vec<u16>,
@@ -514,16 +1670,48 @@ mod game {
         /// Keys whose `short:` / `hold:` targets are split by press length (tap_hold.rs).
         tap_hold: crate::tap_hold::TapHold,
         /// The world map (worldmap.rs): open last tick, when the last pan step was, the left
-        /// button held on it, how far the mouse moved since (counts), whether that is a drag.
+        /// button held on it, how far the mouse moved since (counts), whether that is a drag,
+        /// DPI-safe cursor anchor, RMB mid-drag cancel state, and flick inertia.
         map_open: bool,
+        pause_tab: bool,
         map_pan_run: Option<(i32, i32, u64)>,
         map_step_ms: u64,
         map_button: bool,
         map_moved: i32,
         map_dragging: bool,
+        map_anchor: Option<(f32, f32)>,
+        map_last_pos: Option<(f32, f32)>,
+        map_cancelled: bool,
+        map_rmb_swallow: bool,
+        map_cursor_moved: bool,
+        map_momentum: crate::worldmap::MapMomentum,
+        steer_ramp: crate::SteerRamp,
+        walk_state: crate::WalkState,
+        walk_on: bool,
+        double_tap_sprint: crate::DoubleTapSprint,
+        flight_stick: crate::MouseFlightStick,
+        flight_ms: u64,
+        gym_on: bool,
+        gym: crate::gym::Gym,
+        med_mouse: crate::meditation::Stick,
+        med_keys: crate::meditation::Stick,
+        pool_shot_ctrl: crate::pool::Shot,
+        golf_on: bool,
+        golf_putt: crate::pool::Putt,
+        /// Previous focus and Darner panel state for flushing buffered input on transitions.
+        was_focused: bool,
+        was_held_out: bool,
+        /// Smooth 100 ms cubic Hermite ADS sensitivity transition.
+        ads_blend: crate::camera::AdsBlend,
+        /// Release-gated LMB/RMB click swallow while closing the weapon wheel.
+        wheel_swallow: [bool; 2],
         /// The trigger pressure meter (`*level` values, config::LEVEL, and `pressure_actions`): 1 to
         /// begin with; set with the pressure key + the mouse's up / down, kept where it is set.
         throttle: f32,
+        /// Rollback & stale-delta guard for the trigger pressure meter (`meter.rs`).
+        throttle_session: crate::meter::ThrottleSession,
+        /// Whether the player was seated in a vehicle on the previous frame (resets throttle on transitions).
+        was_in_vehicle: bool,
         /// The meter is open (on screen, has the mouse): the pressure key held, or tapped.
         pressure_held: bool,
         /// There is a player character (none while the game loads).
@@ -589,6 +1777,7 @@ mod game {
         cfg_check_at: u64,
         keys: Vec<u16>,
         map_pan_keys: [Option<u16>; 4],
+        walk_keys: [Option<u16>; 4],
         /// The shop's previous-tab key and the ATM amount keys (Config::shop_prev_tab_key,
         /// Config::atm_amount_keys).
         shop_prev_key: u16,
@@ -643,7 +1832,7 @@ mod game {
         /// Per-second mouse report: counts, asked and done (radians), since `stats_at`.
         stats: [f32; 6],
         stats_at: u64,
-        wheel_ptr: (f32, f32),
+        wheel_radial: crate::WheelRadial,
         wheel_was_open: bool,
         ids: Ids,
         diag_at: u64,
@@ -684,6 +1873,7 @@ mod game {
         phone_navigation: crate::phone_navigation::PhoneNavigation,
         /// When the weapon wheel's key was last held; a blocked wheel step was logged.
         wheel_key_ms: u64,
+        viewfinder: crate::viewfinder::Viewfinder,
         wheel_ui_noted: bool,
         /// Keys hold the right stick (`pad:RS_*`).
         rstick_keys: bool,
@@ -937,11 +2127,17 @@ mod game {
                     return;
                 }
             };
-            let (mut cfg, notes) = Config::parse(&text);
+            let (mut cfg, mut notes) = Config::parse(&text);
             self.log.set_enabled(cfg.log || cfg.log_reads);
             for n in &notes {
                 let l = alloc::format!("CONFIG {INI} {n}");
                 self.log.line(&l);
+            }
+            for conflict in cfg.detect_conflicts() {
+                let msg = alloc::format!("conflict: {conflict}");
+                let l = alloc::format!("CONFIG {INI} {msg}");
+                self.log.line(&l);
+                notes.push(msg);
             }
             let missing = cfg.resolve(|n| self.action_id(n));
             if !missing.is_empty() {
@@ -976,10 +2172,12 @@ mod game {
             self.keys = cfg.keys();
             self.tap_hold.clear();
             self.map_pan_keys = cfg.map_pan_keys();
+            self.walk_keys = cfg.walk_keys();
             self.shop_prev_key = cfg.shop_prev_tab_key();
             self.atm_amount_keys = cfg.atm_amount_keys();
             PRESSURE_ALT.store(matches!(cfg.pressure_key, Some(0x12 | 0xA4 | 0xA5)), Ordering::Relaxed);
             crate::confine::CONFINE.store(cfg.mouse.confine_cursor, Ordering::Relaxed);
+            crate::confine::set_guard_key(cfg.pressure_key.unwrap_or(0xA4));
             self.cfg = cfg;
         }
 
@@ -1013,25 +2211,17 @@ mod game {
 
     /// The mouse: the camera (direct requests or look actions), or the weapon wheel's pointer.
     #[allow(clippy::too_many_arguments)]
-    fn mouse(k: &mut Controls, base: usize, state: &str, aim: bool, wheel_held: bool, dx: i32, dy: i32, values: &mut BTreeMap<usize, f32>) {
+    fn mouse(k: &mut Controls, base: usize, state: &str, aim: bool, ads_mult: f32, wheel_held: bool, dx: i32, dy: i32, values: &mut BTreeMap<usize, f32>) {
         let m = k.cfg.mouse;
         // The wheel is open while a key holds its action or the pad's LB (Tab = pad:LB).
         let wheel_open = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
         if wheel_open {
             if !k.wheel_was_open {
-                k.wheel_ptr = (0.0, 0.0);
+                k.wheel_radial.reset();
             }
             k.wheel_was_open = true;
-            let s = 0.004 * m.wheel_sensitivity;
-            let (mut x, mut y) = (k.wheel_ptr.0 + dx as f32 * s, k.wheel_ptr.1 + dy as f32 * s);
-            let len2 = x * x + y * y;
-            let len = sqrt(len2);
-            if len > 1.0 {
-                x /= len;
-                y /= len;
-            }
-            k.wheel_ptr = (x, y);
-            if len > 0.3 {
+            let active = k.wheel_radial.step(dx, dy, m.wheel_sensitivity);
+            if let Some((x, y)) = active {
                 for (ids, v) in [(k.ids.wheel_x, x), (k.ids.wheel_y, y)] {
                     for id in ids.into_iter().flatten() {
                         *values.entry(id).or_insert(0.0) += v;
@@ -1052,11 +2242,9 @@ mod game {
         if state != "foot" {
             mult *= m.vehicle_sensitivity;
         }
-        if aim {
-            mult *= m.aim_sensitivity;
-            if m.zoom_scale {
-                mult *= k.zoom;
-            }
+        mult *= ads_mult;
+        if aim && m.zoom_scale {
+            mult *= k.zoom;
         }
         let ydir = if m.invert_y { 1.0 } else { -1.0 };
         match m.camera {
@@ -1141,12 +2329,6 @@ mod game {
         (0x2005A, "SNIPER_ZOOM_OUT_SECONDARY"),
     ];
 
-    /// The door / safe keypad's buttons: hidden mappings on one D-pad direction each, made when a
-    /// keypad opens (binding ids as above). They go to W / S / A / D instead of the arrows: the
-    /// player can't walk while a keypad is open, and Space presses the digit. Its left (0x2014A)
-    /// would otherwise go with the other D-pad-left-only mappings to the radio menu's key (F15).
-    const KEYPAD_BY_BINDING: [(u32, u16); 4] = [(0x201F6, 0x57), (0x2010E, 0x53), (0x2014A, 0x41), (0x20269, 0x44)];
-
     /// Slow jobs, a few times a second: bindings file, field of view, log.
     /// The slow work (settings reload, caught mappings, scans, reports), a few times a second.
     /// `fov`: the gameplay camera's field of view (0 = unknown).
@@ -1162,15 +2344,37 @@ mod game {
         {
             let caught = crate::srclookup::take_lb_mappings();
             let key_of = |n: &str| k.cfg.keybind.iter().find(|(a, _)| a == n).map(|&(_, c)| c);
-            let wheel_key = key_of("OPEN_WHEEL_MENU");
-            let focus_key = key_of("SPECIAL_ABILITY");
-            // The D-pad's left: its hidden mappings (the vehicle / radio menu's hold) go to a spare
-            // key, F15, that nothing else is on: the default file toggles it with Q in vehicles
-            // and holds it with the left arrow (key:F15), without the arrow's indicator.
-            let left_key = Some(0x7Eu16);
+            let hidden_keys = crate::HiddenKeys {
+                wheel: key_of("OPEN_WHEEL_MENU"),
+                focus: key_of("SPECIAL_ABILITY"),
+                // The D-pad's left: its hidden mappings (the vehicle / radio menu's hold) go to a
+                // spare key, F15, that nothing else is on: the default file toggles it with Q in
+                // vehicles and holds it with the left arrow (key:F15), without the arrow's indicator.
+                left_dpad: 0x7Eu16,
+                rt: key_of("CONTEXT_RT").or_else(|| key_of("ATTACK")).unwrap_or(0x01),
+                lt: key_of("CONTEXT_LT").or_else(|| key_of("AIM")).unwrap_or(0x02),
+                rb: key_of("COVER").unwrap_or(0x51),
+                a: key_of("JUMP").unwrap_or(0x20),
+                b: key_of("DUCK").unwrap_or(0xA2),
+                x: key_of("RELOAD").unwrap_or(0x52),
+                y: key_of("ENTER").unwrap_or(0x46),
+            };
             if !caught.is_empty() {
                 let base = host::hooks::game_base();
+                // Snapshot all mapping pointers owned by the player's action table (0..ACTIONS) so
+                // `srclookup` NEVER rebinds action-table mappings (e.g. VEH_ACCELERATE on RT or
+                // actions intentionally left to [foot]/[car] injection / KEYBIND).
+                let mut table_maps: Vec<usize> = Vec::new();
+                for id in 0..hooks::ACTIONS {
+                    // SAFETY: `base` is the mapped supported image; `mappings()` validates pointers.
+                    table_maps.extend(unsafe { mappings(base, id) });
+                }
+                table_maps.sort_unstable();
+                table_maps.dedup();
                 for m in caught {
+                    if table_maps.binary_search(&m).is_ok() {
+                        continue;
+                    }
                     // SAFETY: a live mapping object the game's own walk just passed (0x60 bytes),
                     // its source list checked before use; the new list comes from the game's
                     // allocator, as for the action mappings.
@@ -1185,7 +2389,7 @@ mod game {
                         {
                             continue;
                         }
-                        if k.lookup_seen.len() < 512 {
+                        if k.lookup_seen.len() < 1024 {
                             k.lookup_seen.push((m, cur));
                         }
                         let mut srcs = Vec::new();
@@ -1194,44 +2398,24 @@ mod game {
                         if ptr_ok(cur) {
                             count = ((cur + 4) as *const u32).read_unaligned() as usize;
                             entries = ((cur + 8) as *const usize).read_unaligned();
-                            if count <= 8 && ptr_ok(entries) {
+                            if count <= crate::KEYBIND_MAX_ENTRIES && ptr_ok(entries) {
                                 for i in 0..count {
                                     srcs.push(((entries + 12 * i) as *const u32).read_unaligned());
                                 }
                             }
                         }
-                        let only_lb = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3008);
-                        let focus = srcs.contains(&0x300A) && srcs.contains(&0x300D) && srcs.iter().all(|&v| v == 0x300A || v == 0x300D);
-                        let only_left = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3003);
-                        let only_up = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3000);
-                        let only_down = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3002);
-                        let only_right = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3001);
                         // A hidden mapping known by its binding goes to the native key of the
                         // action it belongs with (when that action has one), before the
                         // by-source rules below.
                         let by_binding = HIDDEN_BY_BINDING.iter().find(|&&(b, _)| b == binding).and_then(|&(_, a)| key_of(a));
-                        let keypad = KEYPAD_BY_BINDING.iter().find(|&&(b, _)| b == binding).map(|&(_, vk)| vk);
-                        let (tag, key) = if by_binding.is_some() {
-                            ("DPADMAP", by_binding)
-                        } else if keypad.is_some() {
-                            ("KEYPADMAP", keypad)
-                        } else if only_lb {
-                            ("WHEELMAP", wheel_key)
-                        } else if focus {
-                            ("FOCUSMAP", focus_key)
-                        } else if only_left {
-                            ("RADIOMAP", left_key)
-                        } else if only_up {
-                            ("DPADMAP", Some(0x26u16))
-                        } else if only_down {
-                            ("DPADMAP", Some(0x28u16))
-                        } else if only_right {
-                            ("DPADMAP", Some(0x27u16))
-                        } else {
-                            ("LOOKUP", None)
+                        let keypad = crate::keypad_key_for(binding, k.cfg.walk_keys());
+                        let plan = crate::classify_hidden_mapping(&srcs, by_binding, keypad, hidden_keys);
+                        let tag = match plan {
+                            Some(crate::HiddenBind::Single(t, _)) | Some(crate::HiddenBind::LtRtCombo(t, _, _)) => t,
+                            None => "LOOKUP",
                         };
                         let mut what = String::from("left alone");
-                        if let (Some(key), true) = (key, count <= 4 && srcs.len() == count) {
+                        if let (Some(bind), true) = (plan, count > 0 && count <= crate::KEYBIND_MAX_ENTRIES && srcs.len() == count) {
                             let alloc_fn: unsafe extern "system" fn(usize, usize) -> usize = core::mem::transmute(base + 0x04D9_C140);
                             let list = alloc_fn(8, 0x10 + 12 * count + 4);
                             if ptr_ok(list) {
@@ -1240,7 +2424,13 @@ mod game {
                                 ((list + 8) as *mut usize).write_unaligned(list + 0x10);
                                 for i in 0..count {
                                     let third = ((entries + 12 * i + 8) as *const u32).read_unaligned();
-                                    ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(key), 0xF000, third]);
+                                    let kc = match bind {
+                                        crate::HiddenBind::Single(_, key) => key,
+                                        crate::HiddenBind::LtRtCombo(_, lt_key, rt_key) => {
+                                            if srcs[i] == 0x3009 { lt_key } else { rt_key }
+                                        }
+                                    };
+                                    ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(kc), 0xF000, third]);
                                 }
                                 adopt(&mut k.own_lists, k.lists_pad, list, cur, entries, count);
                                 ((m + 0x10) as *mut usize).write_unaligned(list);
@@ -1252,7 +2442,16 @@ mod game {
                                 mark(base + 0x0AB7_7B90);
                                 // (Darner: its listeners are filed by the sources it had.)
                                 k.relisten = relisten(base);
-                                what = alloc::format!("rebound to {} (native)", config::key_name(key));
+                                what = match bind {
+                                    crate::HiddenBind::Single(_, key) => {
+                                        alloc::format!("rebound to {} (native)", config::key_name(key))
+                                    }
+                                    crate::HiddenBind::LtRtCombo(_, lt_key, rt_key) => alloc::format!(
+                                        "rebound to {} + {} (native combo)",
+                                        config::key_name(lt_key),
+                                        config::key_name(rt_key)
+                                    ),
+                                };
                             }
                         }
                         alloc::format!("{tag} mapping {m:#x} binding {binding:x} sources {srcs:x?}: {what}")
@@ -1516,6 +2715,9 @@ mod game {
                     let l = alloc::format!("KEYBIND {} back to its controller binding", table_name(id));
                     k.log.line(&l);
                 }
+                let kb_key_of = |n: &str| k.cfg.keybind.iter().find(|(a, _)| a == n).map(|&(_, c)| c);
+                let combo_lt_key = kb_key_of("CONTEXT_LT").or_else(|| kb_key_of("AIM")).unwrap_or(0x02);
+                let combo_rt_key = kb_key_of("CONTEXT_RT").or_else(|| kb_key_of("ATTACK")).unwrap_or(0x01);
                 if !rebind_pending {
                     for (&id, &key) in &want {
                         let maps = mappings(base_now, id);
@@ -1547,7 +2749,7 @@ mod game {
                             }
                             let count = ((cur + 4) as *const u32).read_unaligned() as usize;
                             let entries = ((cur + 8) as *const usize).read_unaligned();
-                            if count == 0 || count > 4 || !ptr_ok(entries) {
+                            if count == 0 || count > crate::KEYBIND_MAX_ENTRIES || !ptr_ok(entries) {
                                 continue;
                             }
                             let alloc_fn: unsafe extern "system" fn(usize, usize) -> usize = core::mem::transmute(base_now + ALLOC);
@@ -1555,13 +2757,16 @@ mod game {
                             if !ptr_ok(list) {
                                 continue;
                             }
+                            let orig_srcs: Vec<u32> = (0..count)
+                                .map(|i| ((entries + 12 * i) as *const u32).read_unaligned())
+                                .collect();
+                            let entry_keys = crate::keybind_entry_keys(&orig_srcs, key, second, combo_lt_key, combo_rt_key);
                             (list as *mut u32).write_unaligned(count as u32);
                             ((list + 4) as *mut u32).write_unaligned(count as u32);
                             ((list + 8) as *mut usize).write_unaligned(list + 0x10);
                             for i in 0..count {
                                 let third = ((entries + 12 * i + 8) as *const u32).read_unaligned();
-                                let kc = if i > 0 { second.unwrap_or(key) } else { key };
-                                ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(kc), 0xF000, third]);
+                                ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(entry_keys[i]), 0xF000, third]);
                             }
                             adopt(&mut k.own_lists, k.lists_pad, list, cur, entries, count);
                             ((m + 0x10) as *mut usize).write_unaligned(list);
@@ -1597,7 +2802,7 @@ mod game {
                             }
                             let count = ((cur + 4) as *const u32).read_unaligned() as usize;
                             let entries = ((cur + 8) as *const usize).read_unaligned();
-                            if count == 0 || count > 4 || !ptr_ok(entries) {
+                            if count == 0 || count > crate::KEYBIND_MAX_ENTRIES || !ptr_ok(entries) {
                                 continue;
                             }
                             let third0 = ((entries + 8) as *const u32).read_unaligned() & 0xFFFF_FF00;
@@ -1920,7 +3125,36 @@ mod game {
             native_mouse(k, now);
         }
         let focus = host::os::focused_window();
-        camera::set_focused(focus.is_some());
+        let held_out = host::darner::held_out();
+        let focused = focus.is_some();
+        camera::set_focused(focused);
+        if focused != k.was_focused || held_out != k.was_held_out {
+            k.was_focused = focused;
+            k.was_held_out = held_out;
+            let _ = WHEEL.swap(0, Ordering::Relaxed);
+            let _ = host::os::take_presses();
+            camera::clear_pending();
+            k.wheel_queue = 0;
+            k.wheel_until = [0; 2];
+            k.wheel_next = 0;
+            k.ads_blend.reset();
+            k.wheel_swallow = [false; 2];
+            if !focused || held_out {
+                if k.kb_dev < 32 && !k.virt_down.is_empty() {
+                    // SAFETY: the game's own event queue function, with the attached keyboard's id.
+                    unsafe {
+                        for &c in &k.virt_down {
+                            push_key(base, k.kb_dev, c, false);
+                        }
+                    }
+                    k.virt_down.clear();
+                }
+                k.taps.clear();
+                k.pad_taps.clear();
+                k.key_taps.clear();
+            }
+        }
+        crate::confine::poll_guarded_releases();
         if let Some(h) = focus.filter(|_| !host::native::on()) {
             hook_wheel(h);
             if k.cfg.mouse.camera != CameraMode::Off {
@@ -1930,9 +3164,19 @@ mod game {
         // Scroll notches become key presses one at a time: each press lasts wheel_ms, then the key
         // stays up for a gap before the next, and at most 2 notches wait (a fast spin is 1-2
         // steps, not a jump through the whole list).
+        let wheel_pending = k.wheel_queue != 0 || now < k.wheel_until[0] || now < k.wheel_until[1];
         let wheel_sample = WHEEL.swap(0, Ordering::Relaxed);
-        let wheel_delta = (wheel_sample >> 32) as i32;
-        let wheel = wheel_sample as i32;
+        let (wheel_delta, mut wheel) = if focused && !held_out {
+            ((wheel_sample >> 32) as i32, wheel_sample as i32)
+        } else {
+            (0, 0)
+        };
+        // Hovering a Settings slider/arrow and scrolling adjusts that control directly instead of
+        // scrolling the whole Settings list away.
+        if k.menu_on && crate::menu::on_slider() && wheel != 0 {
+            k.lr_queue = (k.lr_queue + wheel).clamp(-10, 10);
+            wheel = 0;
+        }
         if wheel != 0 {
             if k.wheel_queue.signum() != wheel.signum() {
                 k.wheel_queue = 0;
@@ -1968,15 +3212,17 @@ mod game {
                 // Extended keys: also as the OS has them (some hosts give the game their scan codes
                 // without the 0xE0, so the game's table has them as numpad keys).
                 c @ (0x21..=0x28 | 0x2D | 0x2E) => {
-                    table.0[usize::from(c)] & KEY_DOWN != 0 || (focus.is_some() && host::os::async_key_down(i32::from(c)))
+                    let raw = table.0[usize::from(c)] & KEY_DOWN != 0 || (focus.is_some() && host::os::async_key_down(i32::from(c)));
+                    crate::confine::key_allowed(c, raw)
                 }
                 // The same hosts put an arrow / navigation key in the game's table as its numpad
                 // twin too (Right arrow = Num6): a numpad key counts only when the OS doesn't have
                 // its twin down, or has the numpad key itself down.
                 c @ (0x60..=0x69 | 0x6E) if focus.is_some() && crate::numpad_twin(c).is_some_and(|t| host::os::async_key_down(i32::from(t))) => {
-                    table.0[usize::from(c)] & KEY_DOWN != 0 && host::os::async_key_down(i32::from(c))
+                    let raw = table.0[usize::from(c)] & KEY_DOWN != 0 && host::os::async_key_down(i32::from(c));
+                    crate::confine::key_allowed(c, raw)
                 }
-                c => table.0[usize::from(c)] & KEY_DOWN != 0,
+                c => crate::confine::key_allowed(c, table.0[usize::from(c)] & KEY_DOWN != 0),
             };
             if down {
                 held.push(code);
@@ -2094,6 +3340,20 @@ mod game {
                 }
             }
         }
+        if let Some(prev) = crate::meter::reset_throttle_on_vehicle_transition(
+            &mut k.throttle,
+            &mut k.throttle_session,
+            &mut k.was_in_vehicle,
+            k.kind,
+            in_vehicle,
+            kind,
+        ) {
+            k.log.line(&alloc::format!(
+                "PRESSURE vehicle transition: throttle reset from {}% to 100%",
+                (prev * 100.0 + 0.5) as i32
+            ));
+        }
+        let menu_changed = (state == "menu") != (k.state == "menu");
         if state != k.state || (in_vehicle && kind != k.kind) {
             let l = alloc::format!("STATE {state}{}", if in_vehicle { alloc::format!(" (kind {kind})") } else { String::new() });
             k.log.line(&l);
@@ -2106,44 +3366,99 @@ mod game {
             k.tap_hold.clear();
         }
         // The world map (worldmap.rs): movement keys pan it, the wheel zooms it, a left-button drag pans
-        // it; a left click without a drag does what [menu] says (accept: a waypoint).
-        let on_map = state == "menu" && k.installed_map && crate::worldmap::open(now, 300);
+        // it (with flick inertia and RMB mid-drag cancel); a left click without a drag does what [menu]
+        // says (accept: a waypoint). The map camera may still be running behind the pause stats page.
+        let watch_tabs = state == "menu" && focus.is_some() && !pad_mode;
+        hooks::learn::set_tracking(hooks::learn::PAUSE_READS, watch_tabs);
+        let pause_tab = watch_tabs && crate::pause_scroll::active(hooks::learn::read_within);
+        let on_map = state == "menu" && !pause_tab && k.installed_map && crate::worldmap::open(now, 300);
+        if wheel_pending && (menu_changed || on_map != k.map_open || pause_tab != k.pause_tab) {
+            let fresh = if focus.is_some() && !pad_mode { wheel } else { 0 };
+            crate::discard_old_wheel(fresh, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
+        }
+        k.pause_tab = pause_tab;
         let mut map_click: Option<u16> = None;
+        let map_dt = if on_map && k.map_open { now.saturating_sub(k.map_step_ms).min(100) } else { 0 };
+        let map_cursor_now = if on_map {
+            focus
+                .and_then(host::os::cursor_in_client)
+                .filter(|&(_, _, showing)| showing && !host::os::cursor_pinned())
+                .map(|(x, y, _)| (x, y))
+        } else {
+            None
+        };
         if on_map && !k.map_open {
             crate::worldmap::reset_cursor();
+            k.map_momentum.stop();
+            k.map_cursor_moved = false;
+            if let Some((x, y)) = map_cursor_now {
+                crate::worldmap::cursor_to(x, y, false);
+                k.map_last_pos = Some((x, y));
+            }
             k.log.line("MAP open: the mouse moves the map's cursor, a left drag pans, the wheel zooms");
         }
+        let mut map_wheel_delta = 0i32;
         if on_map {
-            let dt = if k.map_open { now.saturating_sub(k.map_step_ms).min(100) } else { 0 };
             k.map_step_ms = now;
             let (x, y) = crate::worldmap::take_pan(&mut held, k.map_pan_keys);
             if (x, y) == (0, 0) || focus.is_none() {
                 k.map_pan_run = None;
             } else {
+                k.map_momentum.stop();
                 let start = k.map_pan_run.filter(|&(old_x, old_y, _)| (old_x, old_y) == (x, y)).map_or(now, |(_, _, start)| start);
                 k.map_pan_run = Some((x, y, start));
-                if dt != 0 {
-                    let (dx, dy) = crate::worldmap::keyboard_pan_step(x, y, now.saturating_sub(start), dt, k.cfg.map_pan_speed);
+                if map_dt != 0 {
+                    let (dx, dy) = crate::worldmap::keyboard_pan_step(x, y, now.saturating_sub(start), map_dt, k.cfg.map_pan_speed);
                     crate::worldmap::pan(dx, dy);
                 }
             }
-            // The wheel's own scroll (120 a notch), not the queued notch keys: every notch counts
-            // at once, however fast the wheel turns, and the map update eases each in.
+            // The wheel's own scroll (120 a notch), applied right after cursor sync below so
+            // same-frame move + scroll pivots around the exact new cursor position.
             if wheel_delta != 0 && focus.is_some() {
-                let notches = wheel_delta as f32 / 120.0;
-                crate::worldmap::zoom(if k.cfg.map_wheel_invert { -notches } else { notches });
+                k.map_momentum.stop();
+                map_wheel_delta = wheel_delta;
+            }
+            // RMB mid-drag cancel: cleanly cancels an active drag without closing the map.
+            if k.map_rmb_swallow {
+                if !held.contains(&0x02) {
+                    k.map_rmb_swallow = false;
+                } else {
+                    held.retain(|&c| c != 0x02);
+                }
+            }
+            if k.map_dragging && held.contains(&0x02) {
+                k.map_dragging = false;
+                k.map_cancelled = true;
+                k.map_rmb_swallow = true;
+                k.map_momentum.stop();
+                held.retain(|&c| c != 0x02);
+                k.log.line("MAP drag cancelled by right click");
             }
             let button = held.contains(&0x01);
             if button && !k.map_button {
                 k.map_moved = 0;
                 k.map_dragging = false;
+                k.map_cancelled = false;
+                k.map_anchor = map_cursor_now;
+                k.map_last_pos = map_cursor_now;
+                k.map_momentum.stop();
             }
             if !button && k.map_button {
-                // Released: a click if it didn't drag; either way the drag is over.
-                if !k.map_dragging {
+                if k.map_dragging {
+                    k.map_momentum.release(now);
+                } else if !k.map_cancelled {
                     map_click = Some(0x01);
                 }
                 k.map_dragging = false;
+                k.map_cancelled = false;
+                k.map_anchor = None;
+                k.map_last_pos = None;
+            }
+            if !button && map_dt != 0 {
+                if let Some((gx, gy)) = k.map_momentum.step(map_dt) {
+                    let (px, py) = crate::worldmap::momentum_pan_pixels(gx, gy, k.cfg.map_drag_invert);
+                    crate::worldmap::pan(px, py);
+                }
             }
             k.map_button = button;
             held.retain(|&c| c != 0x01);
@@ -2152,6 +3467,12 @@ mod game {
             crate::worldmap::clear();
             k.map_button = false;
             k.map_dragging = false;
+            k.map_anchor = None;
+            k.map_last_pos = None;
+            k.map_cancelled = false;
+            k.map_rmb_swallow = false;
+            k.map_cursor_moved = false;
+            k.map_momentum.stop();
         }
         k.map_open = on_map;
         // Lockpick minigames (slim jim, hotwire, snap gun): open while the game reads their stick
@@ -2182,8 +3503,10 @@ mod game {
         if meditation != k.meditation {
             k.meditation = meditation;
             k.mg_ptr = (0.0, 0.0);
+            k.med_mouse.reset();
+            k.med_keys.reset();
             let _ = camera::take();
-            k.log.line(if meditation { "MEDITATION balancing: mouse moves the right target" } else { "MEDITATION balancing ended" });
+            k.log.line(if meditation { "MEDITATION balancing: spring-return mouse right stick + ramped WASD left stick" } else { "MEDITATION balancing ended" });
         }
         let lockpick = !meditation && seen != 0 && frame.wrapping_sub(seen) <= 6;
         let minigame = meditation || lockpick;
@@ -2212,12 +3535,13 @@ mod game {
             k.log.line(if cable { "CABLE guided: the mouse sideways = LOOK_LR" } else { "CABLE no longer guided" });
         }
         let cable_dt = now.saturating_sub(core::mem::replace(&mut k.cable_ms, now));
-        // The pool table's modes (pool.rs), looked for while the game reads the cue's aim.
+        // The pool table's modes and mini-golf (pool.rs), looked for while on foot.
         // SAFETY: as for play_state; reads only.
         hooks::POOL_STATE.store(unsafe { hooks::action_state(base, crate::pool::AIM_LR) }.unwrap_or(0), Ordering::Relaxed);
         let seen = hooks::POOL_FRAME.load(Ordering::Relaxed);
         let pool_watch = seen != 0 && state == "foot" && hooks::learn::frame().wrapping_sub(seen) <= 20;
-        hooks::learn::set_tracking(hooks::learn::POOL_READS, pool_watch);
+        let golf_watch = state == "foot" && !minigame && !on_map && !k.fishing_active && !k.gym_on && focus.is_some() && !pad_mode;
+        hooks::learn::set_tracking(hooks::learn::POOL_READS, pool_watch || golf_watch);
         if !pool_watch {
             k.pool_watch_ms = 0;
         } else if k.pool_watch_ms == 0 {
@@ -2227,6 +3551,7 @@ mod game {
         let pool_ball = pool_told && k.cfg.has_section("pool_ball") && crate::pool::placing(hooks::learn::read_within);
         let pool_shot = pool_told && crate::pool::shot(hooks::learn::read_within);
         let pool_cue = pool_told && crate::pool::adjusting(hooks::learn::read_within);
+        let golf_on = golf_watch && !pool_told && crate::pool::golf_active(hooks::learn::read_within);
         let pool_dt = now.saturating_sub(core::mem::replace(&mut k.pool_ms, now));
         if pool_ball != k.pool_ball {
             k.pool_ball = pool_ball;
@@ -2236,6 +3561,11 @@ mod game {
             k.pool_cue = pool_cue;
             k.pool_stick = Default::default();
             k.log.line(if pool_cue { "POOL adjusting the cue: the mouse moves the point it hits ([pool_cue])" } else { "POOL no longer adjusting the cue" });
+        }
+        if golf_on != k.golf_on {
+            k.golf_on = golf_on;
+            k.golf_putt.reset();
+            k.log.line(if golf_on { "GOLF putt: LMB auto-swings or flick forward to putt" } else { "GOLF ended" });
         }
         // A firearm in the right hand (weapons.rs): read every tick on foot, so holstering and the
         // game's own equips count. An item not among the carried weapons yet reads them again.
@@ -2281,11 +3611,15 @@ mod game {
         }
         if pool_shot != k.pool_shot {
             k.pool_shot = pool_shot;
-            k.log.line(if pool_shot { "POOL shot: the mouse doesn't turn the camera" } else { "POOL shot over: the mouse turns the camera" });
+            k.pool_shot_ctrl.reset();
+            k.log.line(if pool_shot { "POOL shot: rate aim + hybrid LMB stroke + spin tip" } else { "POOL shot over: the mouse turns the camera" });
         }
         // Menus (not the map): the pointer moves the focus (menu.rs). A left click only goes through
         // over something the pointer can focus (as the pointer last found it).
         let menu_here = k.menu_ok && k.cfg.mouse.menu_hover && state == "menu" && !on_map && focus.is_some() && !pad_mode;
+        if menu_here && k.menu_on && held.iter().any(|&c| matches!(c, 0x25..=0x28 | 0x57 | 0x41 | 0x53 | 0x44) && !k.down.get(&c).copied().unwrap_or(false)) {
+            crate::menu::clear_focus_cache();
+        }
         crate::menu::set_button(menu_here && k.menu_on && held.contains(&0x01));
         // Settings `<` / `>`, slider bars and the scrollbar take the left button instead of accept.
         let on_control = menu_here && k.menu_on && crate::menu::on_control();
@@ -2307,7 +3641,10 @@ mod game {
         }
         let phone_sensitivity = k.cfg.mouse.phone_navigation_sensitivity;
         let phone_was = k.phone_browsed;
-        if phone_sensitivity == 0.0 || focus.is_none() || !own_pad || minigame {
+        // Always detect the open phone HUD so mouse clicks/scroll work and stray gunfire is
+        // suppressed even with default `phone_navigation_sensitivity = 0` (relative mouse-flick
+        // D-pad steering remains opt-in via `phone_navigation_sensitivity > 0`).
+        if focus.is_none() || !own_pad || minigame || pad_mode {
             k.phone_on = false;
             k.phone_scan_at = 0;
         } else if now >= k.phone_scan_at {
@@ -2385,11 +3722,12 @@ mod game {
             k.phone_accept_until = now + k.cfg.tap_ms;
         }
         k.phone_click_down = phone_click;
-        let phone_motion = if phone_here {
+        let phone_takes_cam = crate::phone_takes_camera(phone_here, phone_sensitivity);
+        let phone_motion = if phone_takes_cam {
             camera::NATIVE_ON.store(false, Ordering::Release);
             Some(camera::take())
         } else {
-            if phone_was {
+            if phone_was && phone_sensitivity > 0.0 {
                 k.phone_navigation = Default::default();
                 let _ = camera::take();
             }
@@ -2455,8 +3793,32 @@ mod game {
         let car_shop = state == "car" && (shop_tabs || shop_accept);
         let binding_state = if car_shop { "foot" } else { state };
         let mut chain = k.cfg.chain(binding_state, aim);
+        // The viewfinder closes the phone HUD but still polls the flash binding (PR #283).
+        let keyboard_live = focus.is_some() && world && !pad_mode;
+        let camera_keys = keyboard_live && own_pad && !in_vehicle
+            && binding_state == "foot" && !phone_here && !minigame;
+        // SAFETY: as for play_state. The hooks only compare these addresses.
+        let state_for = |id| unsafe { hooks::action_state(base, id) }.unwrap_or(0);
+        hooks::SHUTTER_STATE.store(if camera_keys { state_for(crate::viewfinder::TAKE) } else { 0 }, Ordering::Relaxed);
+        let watch_camera = camera_keys && crate::viewfinder::recent(
+            hooks::learn::frame(), hooks::SHUTTER_FRAME.load(Ordering::Relaxed),
+        );
+        hooks::learn::set_tracking(hooks::learn::VIEWFINDER_READS, watch_camera);
+        let viewfinder = watch_camera && crate::viewfinder::matches(hooks::learn::read_within);
+        let flash = k.viewfinder.step(keyboard_live, viewfinder, &k.cfg, &chain, &held);
+        if let Some(key) = flash.filter(|_| !viewfinder) {
+            held.retain(|&c| c != key);
+        }
+        let blocked = if flash.is_some() { state_for(crate::viewfinder::HOLSTER) } else { 0 };
+        let blocked_wheel = if crate::viewfinder::shares_wheel(&k.cfg, flash) { state_for(crate::viewfinder::WHEEL) } else { 0 };
+        hooks::MUTED_WHEEL.store(blocked_wheel, Ordering::Relaxed);
+        if hooks::MUTED_HOLSTER.load(Ordering::Relaxed) != blocked {
+            hooks::MUTED_HOLSTER.store(blocked, Ordering::Relaxed);
+            k.log.line(if blocked != 0 { "VIEWFINDER flash only" } else { "VIEWFINDER holster restored" });
+        }
         // A key holding the weapon wheel (Tab = pad:LB): the [wheel] section first, no aim layer.
         let wheel_key = held.iter().any(|&c| {
+            if flash == Some(c) { return false; }
             k.cfg.lookup(&chain, c).is_some_and(Config::holds_wheel)
                 || k.cfg.keybind.iter().any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
         });
@@ -2466,6 +3828,17 @@ mod game {
         }
         runtime::set_wheel_open(wheel_key);
         let aim = aim && !wheel_key;
+        // Home gym equipment (gym.rs): RMB anchor lift/lower + LMB taps A without opening LAlt meter.
+        let gym_eligible = k.cfg.gym_mouse && keyboard_live && state == "foot" && !in_vehicle
+            && !minigame && !phone_here && !on_map && !k.pressure_held && !k.rings.up
+            && !k.fishing_active && !wheel_key && !pool_shot && !pool_ball && !pool_cue && !golf_on && !viewfinder;
+        hooks::learn::set_tracking(hooks::learn::GYM_READS, gym_eligible);
+        let gym_on = gym_eligible && crate::gym::active(hooks::learn::read_within);
+        if gym_on != k.gym_on {
+            k.gym_on = gym_on;
+            k.gym.reset();
+            k.log.line(if gym_on { "GYM mouse on: hold RMB + move up/down to lift/lower, LMB taps A" } else { "GYM mouse off" });
+        }
         // `layer:` sections: from toggles that are on, then from held keys.
         let mut layers: Vec<String> = Vec::new();
         for (_, ts) in &k.toggled {
@@ -2477,14 +3850,32 @@ mod game {
         }
         // [melee]: on foot while no firearm is in hand (unarmed, a melee weapon, a throwable), behind
         // every other layer. Its left button adds the punches to the native one (which keeps
-        // pressing); with a gun out the native left button only shoots. Not while the wheel or the
-        // phone has the mouse.
-        let melee = state == "foot" && !gun && !wheel_key && !phone_here && k.cfg.has_section("melee");
-        if melee != k.melee {
-            k.melee = melee;
-            k.log.line(if melee { "MELEE no firearm in hand: [melee] in front (left click punches / swings)" } else { "MELEE firearm in hand: left click only shoots" });
+        // pressing); with a gun out the native left button only shoots. Suppressed while aiming a
+        // throwable (67c78ac/580f277), in Snapmatic viewfinder (PR #283), in gym/golf, when both
+        // Mouse1+Mouse2 are held (dual-trigger chores like Fix Steps PULL), or when
+        // CONTEXT_LT/RT / SCRIPT_LT/RT are actively polled.
+        let throws = aim && k.hand_raw.flatten().is_some_and(|g| k.slots.thrown(g));
+        let melee_base = !viewfinder && !gym_on && !golf_on && state == "foot" && !gun && !throws
+            && !wheel_key && !phone_here && k.cfg.has_section("melee");
+        hooks::learn::set_tracking(hooks::learn::CONTEXT_TRIGGER_READS, melee_base);
+        let context_trigger_polled = melee_base
+            && crate::CONTEXT_TRIGGER_IDS.iter().any(|&id| hooks::learn::read_within(id, 4));
+        let melee_suppressed = crate::suppress_unarmed_melee(
+            held.contains(&0x01),
+            held.contains(&0x02),
+            context_trigger_polled,
+        );
+        if melee_base != k.melee {
+            k.melee = melee_base;
+            k.log.line(if melee_base {
+                "MELEE no firearm in hand: [melee] in front (left click punches / swings)"
+            } else if throws {
+                "MELEE something to throw is aimed: left click only throws"
+            } else {
+                "MELEE firearm in hand: left click only shoots"
+            });
         }
-        if melee {
+        if melee_base && !melee_suppressed {
             layers.insert(0, String::from("melee"));
         }
         // The world map, the lockpick minigames and the cue ball have sections of their own, as layers.
@@ -2551,6 +3942,11 @@ mod game {
 
         // Add up what the held keys drive.
         let mut values: BTreeMap<usize, f32> = BTreeMap::new();
+        if pause_tab && !minigame && !phone_here {
+            if let Some(value) = crate::pause_scroll::axis(&k.cfg, &chain, &held) {
+                values.insert(crate::pause_scroll::RIGHT_Y, value);
+            }
+        }
         if rev {
             values.insert(0x0A5, k.throttle); // VEH_ACCELERATE
             values.insert(0x125, k.throttle); // VEH_CAR_ACCELERATE
@@ -2783,11 +4179,16 @@ mod game {
         }
         // Not while a layer that is on binds the button itself (the radio menu's clicks don't
         // also shoot or aim).
-        // Nor while the weapon wheel is open (and a moment after its key is let go): its clicks
-        // pick items, they don't also shoot or aim behind it.
-        let wheel_open = wheel_key || now.saturating_sub(k.wheel_key_ms) < 300;
+        // Release-gated click swallow for the weapon wheel: clicks held while Tab is held stay
+        // suppressed until physically released, while fresh clicks after releasing Tab shoot
+        // immediately with zero artificial lockout.
+        crate::update_wheel_swallow(&mut k.wheel_swallow, wheel_key, held.contains(&0x01), held.contains(&0x02));
         // [melee] only adds to the native left button (its other actions: photos, minigames, the gym).
-        let layer_binds = |c: u16| layers.iter().any(|n| n != "melee" && k.cfg.binds_in(n, c)) || (wheel_open && k.cfg.binds_in("wheel", c));
+        let layer_binds = |c: u16| {
+            layers.iter().any(|n| n != "melee" && k.cfg.binds_in(n, c))
+                || (wheel_key && k.cfg.binds_in("wheel", c))
+                || crate::wheel_button_suppressed(k.wheel_swallow, c)
+        };
         // The open pressure meter at zero: a held button that natively presses a pressure action is
         // let go for the game (a real release), and pressed again when the meter comes back up. The
         // same at the bottom of a rep (the meter came down and turns back up), briefly: the way up
@@ -2814,7 +4215,10 @@ mod game {
         let mut let_go = false;
         for &c in &held {
             if config::is_mouse_button(c) && k.cfg.keybind.iter().any(|(_, kc)| *kc == c) && !layer_binds(c)
-                && !(phone_here && phone_mouse(c)) {
+                && !(phone_here && phone_mouse(c))
+                && !(gym_on && matches!(c, 0x01 | 0x02))
+                && !((pool_shot || golf_on) && c == 0x01)
+            {
                 if at_zero(c) {
                     let_go = true;
                     continue;
@@ -2822,9 +4226,60 @@ mod game {
                 virt.push(c);
             }
         }
+        if gym_on && held.contains(&0x01) {
+            values.entry(crate::gym::SCRIPT_RDOWN).or_insert(1.0);
+        }
         if let_go != k.pressure_let_go {
             k.pressure_let_go = let_go;
             k.log.line(if let_go { "PRESSURE trigger buttons let go for the game" } else { "PRESSURE trigger buttons pressed for the game again" });
+        }
+        // Break In uses one native action (PR #282). The input group also presses ATTACK and the
+        // punch actions, which can cancel a stationary kick.
+        let wheel_open_now = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
+        let door_eligible = focus.is_some() && world && state == "foot" && !in_vehicle && !viewfinder
+            && !pad_mode && !aim && !phone_here && !on_map && !minigame && !k.picker_open
+            && !shop_tabs && !shop_accept && !pool_shot && !pool_ball && !pool_cue && !golf_on
+            && !gym_on && !k.pressure_held && !k.fishing_active && !wheel_held && !wheel_open_now;
+        let ready_before = k.door.ready();
+        let hint = runtime::take_door_hint();
+        let watch = k.door.observe(door_eligible, hint, hooks::learn::read_within);
+        if !ready_before && k.door.ready() {
+            k.log.line("DOOR break-in hint confirmed by isolated MELEE_ATTACK_HOLD_ON");
+        }
+        hooks::learn::set_tracking(hooks::learn::DOOR_READS, watch);
+        let mut door_press = None;
+        if k.door.ready() {
+            for &key in &held {
+                if k.down.get(&key).copied().unwrap_or(false) || layer_binds(key) {
+                    continue;
+                }
+                if let Some(pair) = crate::door::source(&k.cfg, &chain, key) {
+                    door_press = Some(pair);
+                    k.log.line(&alloc::format!("DOOR {} -> MELEE_ATTACK_HOLD_ON", config::key_name(key)));
+                    break;
+                }
+            }
+        }
+        if k.door.route(now, door_press, &held, &mut virt) {
+            values.entry(crate::door::HOLD).or_insert(1.0);
+        }
+        // Opt-in double-tap forward key to sprint on foot (`[options] double_tap_sprint = on`).
+        let allow_double_tap = k.cfg.double_tap_sprint && focus.is_some() && !pad_mode && state == "foot"
+            && !minigame && !pool_ball && !pool_cue && !pool_shot && !golf_on && !gym_on
+            && !on_map && !phone_here && !k.picker_open && !shop_tabs && !shop_accept && !wheel_key && !aim;
+        let manual_sprint = held.iter().any(|&c| k.cfg.keybind.iter().any(|(a, kc)| *kc == c && a == "SPRINT"));
+        let forward_down = k.walk_keys[0].is_some_and(|fk| held.contains(&fk));
+        let dt_sprinting = if k.cfg.double_tap_sprint {
+            k.double_tap_sprint.step(forward_down, now, allow_double_tap, manual_sprint)
+        } else {
+            k.double_tap_sprint.reset();
+            false
+        };
+        if dt_sprinting {
+            values.entry(0x030).or_insert(1.0); // INPUT_SPRINT
+            if let Some(&(_, sk)) = k.cfg.keybind.iter().find(|(a, _)| a == "SPRINT") {
+                virt.push(sk);
+            }
         }
         virt.sort_unstable();
         virt.dedup();
@@ -2866,6 +4321,27 @@ mod game {
             }
         }
 
+        // Dedicated on-foot slow walk (auto-clears on sprint, vehicle entry, minigame, or menu).
+        let allow_walk = focus.is_some() && !pad_mode && state == "foot" && !minigame
+            && !pool_ball && !pool_cue && !on_map && !k.picker_open && !shop_tabs && !shop_accept;
+        let sprinting = manual_sprint
+            || dt_sprinting
+            || values.get(&0x030).is_some_and(|&v| v.abs() > 0.1);
+        let walk_down = k.cfg.walk_key.is_some_and(|wk| held.contains(&wk));
+        let walking = k.walk_state.step(walk_down, k.cfg.walk_toggle, allow_walk, sprinting);
+        if walking != k.walk_on {
+            k.walk_on = walking;
+            k.log.line(if walking { "WALK on" } else { "WALK off" });
+        }
+        if walking {
+            crate::apply_walk_scale(&mut values, k.cfg.walk_scale);
+        }
+
+        // Counter-steer-aware analog steering ramp (strictly ground/boat vehicles, never foot/air/minigame/menu).
+        let steer_vehicle = focus.is_some() && !pad_mode && !minigame && !phone_here && !on_map && !car_shop
+            && matches!(state, "car" | "motorbike" | "bicycle" | "boat" | "vehicle");
+        crate::apply_vehicle_steer_ramp(&mut values, &mut k.steer_ramp, steer_vehicle, now, k.cfg.steer_ramp_ms);
+
         // The pressure meter: on screen while it is open; its level for the action reads.
         {
             let (level, key) = (k.throttle, k.cfg.pressure_key.map(config::key_name).unwrap_or_default());
@@ -2880,10 +4356,21 @@ mod game {
                 k.log.line(l);
             }
         }
-        let [left, right] = split.unwrap_or([k.throttle; 2]);
-        // A controller's triggers have their own pressure.
-        hooks::set_pressure(if pad_mode { [1.0; 3] } else { [left, right, k.throttle] });
-        if left.min(right).min(k.throttle) < 1.0 && !k.cfg.pressure_actions.is_empty() && now.saturating_sub(k.pressure_states_ms) >= 250 {
+        // A controller's triggers have their own pressure; on foot, sub-100% pressure ONLY applies
+        // while the meter is open or the safe drill's rings are up (full 100% pull for chores/QTEs).
+        let eff_pressure = crate::effective_trigger_pressure(
+            pad_mode,
+            in_vehicle,
+            k.pressure_held,
+            k.rings.up,
+            split,
+            k.throttle,
+        );
+        hooks::set_pressure(eff_pressure);
+        if eff_pressure[0].min(eff_pressure[1]).min(eff_pressure[2]) < 1.0
+            && !k.cfg.pressure_actions.is_empty()
+            && now.saturating_sub(k.pressure_states_ms) >= 250
+        {
             k.pressure_states_ms = now;
             let mut states: Vec<(usize, usize)> = Vec::new();
             for n in &k.cfg.pressure_actions {
@@ -2897,11 +4384,13 @@ mod game {
 
         // The mouse (only for the game's own window, not in menus that took the pad).
         let wheel_now = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
-        let live = focus.is_some() && state != "menu" && !phone_here && !pad_mode;
+        let live = focus.is_some() && state != "menu" && !phone_takes_cam && !pad_mode;
         let play_cursor = focus.is_some() && state != "menu";
         let menu_blocks_look = k.picker_open || shop_accept;
         let native = k.cfg.mouse.camera == CameraMode::Native && crate::LOOK_HOOKED.load(Ordering::Relaxed);
         camera::NATIVE_Y_FACTOR.store(k.cfg.mouse.vertical_sensitivity.to_bits(), Ordering::Relaxed);
+        camera::NATIVE_ZOOM_SCALE.store(k.cfg.mouse.zoom_scale, Ordering::Relaxed);
+        camera::NATIVE_SCOPE_SCALE.store(k.cfg.mouse.scope_sensitivity.to_bits(), Ordering::Relaxed);
         // With a controller the right stick looks as the game has it: coasting, the vehicle
         // camera swinging back.
         camera::NO_COAST.store(k.cfg.mouse.no_coast && !pad_mode, Ordering::Relaxed);
@@ -2940,15 +4429,36 @@ mod game {
             }
             k.log.line(if k.rings.up { "DRILL gauges up: meter opened, split, from 0%" } else { "DRILL gauges gone" });
         }
+        let is_alt_pressure = matches!(k.cfg.pressure_key, Some(0x12 | 0xA4 | 0xA5));
+        let alt_chord_msg = crate::confine::take_alt_chord();
+        let raw_pressure_down = k.cfg.pressure_key.is_some_and(|p| {
+            held.contains(&p) || (focus.is_some() && crate::confine::key_down(p))
+        });
+        let alt_chord = is_alt_pressure
+            && (alt_chord_msg
+                || (raw_pressure_down
+                    && (host::os::async_key_down(0x09)
+                        || host::os::async_key_down(0x0D)
+                        || host::os::async_key_down(0x73))));
+        if alt_chord {
+            k.pressure_toggle.set(false);
+        }
         let pressure_key = pressure_live
-            && k.cfg.pressure_key.is_some_and(|p| held.contains(&p) || (focus.is_some() && crate::confine::key_down(p)));
-        let (pressure_dx, pressure_dy) = if pressure_live && (pressure_key || k.pressure_toggle.latched) {
+            && !alt_chord
+            && !k.throttle_session.chord_aborted()
+            && k.cfg.pressure_key.is_some_and(|p| crate::confine::key_allowed(p, raw_pressure_down));
+        let (raw_pressure_dx, raw_pressure_dy) = if pressure_live && (pressure_key || k.pressure_toggle.latched) {
             camera::NATIVE_ON.store(false, Ordering::Release);
             camera::take()
         } else {
             (0, 0)
         };
-        let pressure_down = k.pressure_toggle.step(pressure_key, pressure_live, now, pressure_dy);
+        // Discard stale pre-press camera motion on frame 1 so holding LAlt never jerks throttle.
+        let (pressure_dx, pressure_dy) = if k.pressure_held { (raw_pressure_dx, raw_pressure_dy) } else { (0, 0) };
+        let pressure_down = k.pressure_toggle.step(pressure_key, pressure_live, now, pressure_dy)
+            && !alt_chord
+            && !k.throttle_session.chord_aborted();
+        let was_pressure_open = k.pressure_held;
         if pressure_down != k.pressure_held {
             k.pressure_held = pressure_down;
             let pct = (k.throttle * 100.0 + 0.5) as i32;
@@ -2985,28 +4495,99 @@ mod game {
                 alloc::format!("PRESSURE triggers joined again at {pct}%")
             });
         }
+        let throttle_event = k.throttle_session.step(
+            &mut k.throttle,
+            crate::meter::ThrottleStep {
+                open: pressure_down,
+                key_down: raw_pressure_down,
+                focused,
+                held_out,
+                alt_chord,
+                split: was_split,
+                dy: pressure_dy,
+                counts: k.cfg.pressure_counts,
+            },
+        );
+        if let Some(prev) = crate::reset_foot_throttle_on_meter_close(
+            &mut k.throttle,
+            was_pressure_open,
+            pressure_down,
+            in_vehicle,
+            k.rings.up,
+        ) {
+            hooks::set_pressure([1.0; 3]);
+            k.log.line(&alloc::format!(
+                "PRESSURE foot meter closed: throttle reset from {}% to 100%",
+                (prev * 100.0 + 0.5) as i32
+            ));
+        }
+        match throttle_event {
+            crate::meter::ThrottleEvent::RolledBack => {
+                let pct = (k.throttle * 100.0 + 0.5) as i32;
+                k.log.line(&alloc::format!("PRESSURE meter aborted (focus/chord): throttle restored to {pct}%"));
+            }
+            crate::meter::ThrottleEvent::ClosedPartial(lvl) if in_vehicle && !k.rings.up && now >= k.note_until => {
+                if let Some(key) = k.cfg.pressure_key {
+                    let msg = crate::meter::partial_throttle_toast(lvl, &config::key_name(key));
+                    // SAFETY: the supported image is mapped at `base`; per-frame step.
+                    if let Ok(true) = unsafe { crate::toast::post(base, &msg) } {
+                        k.note_until = now + crate::toast::SHOW_MS;
+                        k.log.line(&alloc::format!("TOAST shown: {msg}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let ads_mult = k.ads_blend.step(aim && live && !wheel_now, now, k.cfg.mouse.aim_sensitivity);
+        let mouse_flight_on = live && !wheel_now && !menu_blocks_look
+            && matches!(state, "plane" | "heli")
+            && k.cfg.mouse.mouse_flight != config::MouseFlight::Off
+            && !held.contains(&0x02);
+        if !mouse_flight_on {
+            k.flight_stick.reset();
+            k.flight_ms = now;
+        }
+        let gym_lifting = gym_on && live && held.contains(&0x02);
+        if !gym_lifting {
+            k.gym.reset();
+        }
         if pressure_down {
             camera::NATIVE_ON.store(false, Ordering::Release);
-            if pressure_dy != 0 && !was_split {
-                k.throttle = (k.throttle - pressure_dy as f32 / k.cfg.pressure_counts).clamp(0.0, 1.0);
-            }
+            k.cam_pending = None;
+        } else if gym_lifting {
+            camera::NATIVE_ON.store(false, Ordering::Release);
+            let (_, dy) = camera::take();
+            let force = k.gym.step(dy, &crate::gym::Tuning::default());
+            values.insert(crate::gym::SCRIPT_LT, force);
+            values.insert(crate::gym::SCRIPT_RT, force);
             k.cam_pending = None;
         } else if minigame && live {
             camera::NATIVE_ON.store(false, Ordering::Release);
             let (dx, dy) = camera::take();
-            let sens = 0.004 * k.cfg.mouse.wheel_sensitivity;
-            let (mut x, mut y) = (k.mg_ptr.0 + dx as f32 * sens, k.mg_ptr.1 + dy as f32 * sens);
-            let len = sqrt(x * x + y * y);
-            if len > 1.0 {
-                x /= len;
-                y /= len;
-            }
-            k.mg_ptr = (x, y);
-            // Stick axes: right is +, down is + (as the mouse).
             if meditation {
-                values.insert(crate::meditation::RIGHT_X, x);
-                values.insert(crate::meditation::RIGHT_Y, y);
+                let t = crate::meditation::StickTuning::default();
+                let [rx, ry] = k.med_mouse.mouse((dx, dy), now, &t);
+                values.insert(crate::meditation::RIGHT_X, rx);
+                values.insert(crate::meditation::RIGHT_Y, ry);
+                let up = k.walk_keys[0].is_some_and(|c| held.contains(&c));
+                let down = k.walk_keys[1].is_some_and(|c| held.contains(&c));
+                let left = k.walk_keys[2].is_some_and(|c| held.contains(&c));
+                let right = k.walk_keys[3].is_some_and(|c| held.contains(&c));
+                let [lx, ly] = k.med_keys.keys([
+                    f32::from(u8::from(right)) - f32::from(u8::from(left)),
+                    f32::from(u8::from(down)) - f32::from(u8::from(up)),
+                ], now, &t);
+                values.insert(crate::meditation::LEFT_X, lx);
+                values.insert(crate::meditation::LEFT_Y, ly);
             } else {
+                let sens = 0.004 * k.cfg.mouse.wheel_sensitivity;
+                let (mut x, mut y) = (k.mg_ptr.0 + dx as f32 * sens, k.mg_ptr.1 + dy as f32 * sens);
+                let len = sqrt(x * x + y * y);
+                if len > 1.0 {
+                    x /= len;
+                    y /= len;
+                }
+                k.mg_ptr = (x, y);
                 for (id, v) in mg_ids[2..].iter().zip([x, y, x, y, x, y]) {
                     let Some(id) = *id else { continue };
                     if v != 0.0 {
@@ -3024,18 +4605,50 @@ mod game {
             }
             k.cam_pending = None;
         } else if pool_shot && live && !wheel_now {
-            // The shot's view (pool.rs): the camera stays, A / D turn the cue. Adjusting the cue, the
-            // mouse moves the point it hits.
+            // Upgraded shot view (pool.rs): deadzone-compensated rate aim + hybrid LMB auto-swing /
+            // manual cue stroke + cue-tip ease hold-back.
             camera::NATIVE_ON.store(false, Ordering::Release);
-            let counts = camera::take();
-            if pool_cue {
-                let (x, y) = k.pool_stick.step(counts, k.cfg.mouse.wheel_sensitivity, pool_dt);
+            let (dx, dy) = camera::take();
+            let fire = held.contains(&0x01);
+            let tip = pool_cue || held.iter().any(|&c| {
+                k.cfg.keybind.iter().any(|(a, kc)| *kc == c && a == "MINIGAME_POOL_RESET_SPIN")
+            });
+            let out = k.pool_shot_ctrl.step(crate::pool::ShotFrame { dx, dy, fire, tip }, now);
+            if out.aim_x != 0.0 {
+                *values.entry(crate::pool::AIM_LR).or_insert(0.0) += out.aim_x;
+            }
+            if let Some(sy) = out.stroke_y {
+                values.insert(crate::pool::SHOOT_UD, sy);
+            }
+            if let Some([tx, ty]) = out.tip_xy {
+                values.insert(crate::pool::CUE.0, tx);
+                values.insert(crate::pool::CUE.1, ty);
+            } else if pool_cue {
+                let (x, y) = k.pool_stick.step((dx, dy), k.cfg.mouse.wheel_sensitivity, pool_dt);
                 for (id, v) in [(crate::pool::CUE.0, x), (crate::pool::CUE.1, y)] {
                     if v != 0.0 {
                         *values.entry(id).or_insert(0.0) += v;
                     }
                 }
             }
+            if out.tip_hold {
+                values.entry(crate::pool::RESET_SPIN).or_insert(1.0);
+            }
+            k.cam_pending = None;
+        } else if golf_on && live && !wheel_now {
+            camera::NATIVE_ON.store(false, Ordering::Release);
+            let (_, dy) = camera::take();
+            if let Some(putt_y) = k.golf_putt.step(dy, held.contains(&0x01), now) {
+                values.insert(crate::pool::GOLF_LEFT_Y, putt_y);
+                values.entry(crate::pool::GOLF_LEFT_X).or_insert(0.01);
+            }
+            k.cam_pending = None;
+        } else if mouse_flight_on {
+            camera::NATIVE_ON.store(false, Ordering::Release);
+            let (dx, dy) = camera::take();
+            let dt = now.saturating_sub(core::mem::replace(&mut k.flight_ms, now)).min(100);
+            let stick = k.flight_stick.step(dx, dy, k.cfg.mouse.mouse_flight_sensitivity, k.cfg.mouse.invert_y, dt);
+            crate::apply_mouse_flight(&mut values, k.cfg.mouse.mouse_flight, stick, state == "plane");
             k.cam_pending = None;
         } else if native && live && !wheel_now && !menu_blocks_look {
             // The cameras take the counts themselves (camera.rs look_pull), inside their update.
@@ -3044,9 +4657,7 @@ mod game {
             if state != "foot" {
                 mult *= m.vehicle_sensitivity;
             }
-            if aim {
-                mult *= m.aim_sensitivity;
-            }
+            mult *= ads_mult;
             camera::NATIVE_SCALE.store((camera::RADIANS_PER_COUNT * mult).to_bits(), Ordering::Relaxed);
             camera::NATIVE_INVERT.store(m.invert_y, Ordering::Relaxed);
             camera::NATIVE_ON.store(true, Ordering::Release);
@@ -3076,27 +4687,84 @@ mod game {
                     k.log.line("MENU hover on: the item under the mouse gets the focus");
                 }
             }
-            if on_map && (mdx, mdy) != (0, 0) {
-                // The map's cursor follows the mouse (counts as pixels of a 1920 x 1080 screen); past a
-                // few counts with the left button held it drags the map point under it along.
-                if k.map_button {
-                    k.map_moved = k.map_moved.saturating_add(mdx.abs() + mdy.abs());
-                    if k.map_moved > k.cfg.map_click_slop && !k.map_dragging {
-                        k.map_dragging = true;
-                        k.log.line("MAP drag: the map point under the cursor goes with it");
+            if on_map {
+                // Keep the Windows cursor unpinned and visible across Pause -> Map transitions so
+                // 1:1 cursor tracking, zoom-toward-cursor, and edge panning stay seamless.
+                if focus.is_some() && !pad_mode {
+                    want_out = k.cfg.mouse.menu_cursor;
+                }
+                if (mdx, mdy) != (0, 0) || map_cursor_now != k.map_last_pos {
+                    if (mdx, mdy) != (0, 0)
+                        || match (k.map_last_pos, map_cursor_now) {
+                            (Some((lx, ly)), Some((x, y))) => (x - lx).abs() * 1920.0 + (y - ly).abs() * 1080.0 > 2.0,
+                            _ => false,
+                        }
+                    {
+                        k.map_cursor_moved = true;
+                    }
+                    // The map's cursor follows the mouse; past click slop with the left button held it
+                    // drags the map point under it along (DPI-normalized screen pixels when Windows
+                    // cursor is visible, falling back to raw counts when pinned/hidden).
+                    if k.map_button && !k.map_cancelled {
+                        let exceeded = match (k.map_anchor, map_cursor_now) {
+                            (Some(anchor), Some(cur)) => crate::worldmap::exceeds_click_slop(anchor, cur, k.cfg.map_click_slop),
+                            _ => {
+                                k.map_moved = k.map_moved.saturating_add(mdx.abs() + mdy.abs());
+                                k.map_moved > k.cfg.map_click_slop
+                            }
+                        };
+                        if exceeded && !k.map_dragging {
+                            k.map_dragging = true;
+                            k.log.line("MAP drag: the map point under the cursor goes with it");
+                        }
+                    }
+                    // Where the host shows the Windows cursor on the map (it lets the mouse go there), the
+                    // map's cursor sits under it; else it moves by the counts.
+                    match map_cursor_now {
+                        Some((x, y)) => {
+                            if k.map_dragging {
+                                if let Some((lx, ly)) = k.map_last_pos {
+                                    k.map_momentum.record(x - lx, y - ly, map_dt.max(1), now);
+                                }
+                            }
+                            k.map_last_pos = Some((x, y));
+                            crate::worldmap::cursor_to(x, y, k.map_dragging);
+                        }
+                        None => {
+                            let s = k.cfg.map_cursor_speed;
+                            let (dx, dy) = (mdx as f32 * s / 1920.0, mdy as f32 * s / 1080.0);
+                            if k.map_dragging {
+                                k.map_momentum.record(dx, dy, map_dt.max(1), now);
+                                crate::worldmap::drag_cursor(dx, dy);
+                            } else {
+                                crate::worldmap::move_cursor(dx, dy);
+                            }
+                        }
                     }
                 }
-                // Where the host shows the Windows cursor on the map (it lets the mouse go there), the
-                // map's cursor sits under it; else it moves by the counts.
-                match focus.and_then(host::os::cursor_in_client) {
-                    Some((x, y, true)) if !host::os::cursor_pinned() => crate::worldmap::cursor_to(x, y, k.map_dragging),
-                    _ => {
-                        let s = k.cfg.map_cursor_speed;
-                        let (dx, dy) = (mdx as f32 * s / 1920.0, mdy as f32 * s / 1080.0);
-                        if k.map_dragging {
-                            crate::worldmap::drag_cursor(dx, dy);
-                        } else {
-                            crate::worldmap::move_cursor(dx, dy);
+                if map_wheel_delta != 0 {
+                    let notches = map_wheel_delta as f32 / 120.0;
+                    let signed = if k.cfg.map_wheel_invert { -notches } else { notches };
+                    if let Some((px, py)) = map_cursor_now.or_else(crate::worldmap::cursor_pos_norm) {
+                        crate::worldmap::zoom_at(signed, px, py);
+                    } else {
+                        crate::worldmap::zoom(signed);
+                    }
+                }
+                if focus.is_some()
+                    && !pad_mode
+                    && k.map_cursor_moved
+                    && !k.map_button
+                    && !k.map_dragging
+                    && !crate::worldmap::interior_open()
+                    && k.cfg.map_edge_pan_speed > 0.0
+                    && map_dt != 0
+                {
+                    if let Some((cx, cy)) = map_cursor_now.or_else(crate::worldmap::cursor_pos_norm) {
+                        let (ex, ey) = crate::worldmap::edge_pan_step(cx, cy, map_dt, k.cfg.map_edge_pan_speed);
+                        if ex != 0.0 || ey != 0.0 {
+                            k.map_momentum.stop();
+                            crate::worldmap::pan(ex, ey);
                         }
                     }
                 }
@@ -3114,7 +4782,7 @@ mod game {
                 }
                 let keep = k.cfg.mouse;
                 k.cfg.mouse = cfg_mouse;
-                mouse(k, base, state, aim, wheel_held, mdx, mdy, &mut values);
+                mouse(k, base, state, aim, ads_mult, wheel_held, mdx, mdy, &mut values);
                 k.cfg.mouse = keep;
             } else {
                 k.cam_pending = None;
@@ -3304,10 +4972,7 @@ mod game {
                     }
                     // Source in row form: the live binding entry's source << 8 | 1 (RB 0x300b ->
                     // 0x00300b01, as a real press writes it).
-                    let m = ((action + 0x10) as *const usize).read_unaligned();
-                    let list = if m > 0x10000 { ((m + 0x10) as *const usize).read_unaligned() } else { 0 };
-                    let entry = if list > 0x10000 { ((list + 8) as *const usize).read_unaligned() } else { 0 };
-                    let src = if entry > 0x10000 { ((entry as *const u32).read_unaligned() << 8) | 1 } else { 0x00F0_00FF };
+                    let src = hooks::binding_source(action).unwrap_or(0x00F0_00FF);
                     #[repr(C, align(16))]
                     struct Packet([u8; 0x60]);
                     let mut pk = Packet([0; 0x60]);
@@ -3367,14 +5032,17 @@ mod game {
                 let Some(st) = (unsafe { hooks::action_state(base, id) }) else { continue };
                 let w = k.written.entry(id).or_insert((0.0, 0, 0));
                 let finished;
+                let src;
                 unsafe {
                     let st = st as *mut u8;
                     let rows = st.add(8).cast::<*mut u32>().read_unaligned();
                     if st.add(4).cast::<u32>().read_unaligned() == 0 || rows.is_null() {
                         continue;
                     }
-                    let src = match hooks::learn::SOURCES[id].load(Ordering::Relaxed) {
-                        0 => 0x00F0_00FF,
+                    // The source of a real press: a value from "none" (0x00F000FF) counts for nothing
+                    // with who reads the row itself. Without a press so far, the binding says it (69bfe63).
+                    src = match hooks::learn::SOURCES[id].load(Ordering::Relaxed) {
+                        0 => hooks::binding_source(st as usize - 0xD0).unwrap_or(0x00F0_00FF),
                         s => s,
                     };
                     let (old_src, old) = (rows.read_unaligned(), f32::from_bits(rows.add(1).read_unaligned()));
@@ -3419,9 +5087,8 @@ mod game {
                 if finished {
                     let (_, kept, lost) = k.written.remove(&id).unwrap();
                     let l = alloc::format!(
-                        "WRITE {}: the game kept the written value on {kept} ticks, overwrote it on {lost} (source {:08x})",
-                        k.name(id),
-                        hooks::learn::SOURCES[id].load(Ordering::Relaxed)
+                        "WRITE {}: the game kept the written value on {kept} ticks, overwrote it on {lost} (source {src:08x})",
+                        k.name(id)
                     );
                     k.log.line(&l);
                 }
@@ -3905,6 +5572,7 @@ mod game {
                 cfg_check_at: 0,
                 keys: Vec::new(),
                 map_pan_keys: [None; 4],
+                walk_keys: [None; 4],
                 shop_prev_key: 0x51,
                 atm_amount_keys: [0x41, 0x44],
                 down: BTreeMap::new(),
@@ -3938,6 +5606,7 @@ mod game {
                 mg_ptr: (0.0, 0.0),
                 kb_dev: 0xFF,
                 virt_down: Vec::new(),
+                door: Default::default(),
                 talk_shut: Vec::new(),
                 picker_open: false,
                 picker_scan_at: 0,
@@ -3950,12 +5619,38 @@ mod game {
                 toggled: Vec::new(),
                 tap_hold: crate::tap_hold::TapHold::default(),
                 map_open: false,
+                pause_tab: false,
                 map_pan_run: None,
                 map_step_ms: 0,
                 map_button: false,
                 map_moved: 0,
                 map_dragging: false,
+                map_anchor: None,
+                map_last_pos: None,
+                map_cancelled: false,
+                map_rmb_swallow: false,
+                map_cursor_moved: false,
+                map_momentum: Default::default(),
+                steer_ramp: Default::default(),
+                walk_state: Default::default(),
+                walk_on: false,
+                double_tap_sprint: Default::default(),
+                flight_stick: Default::default(),
+                flight_ms: 0,
+                gym_on: false,
+                gym: crate::gym::Gym::new(),
+                med_mouse: crate::meditation::Stick::new(),
+                med_keys: crate::meditation::Stick::new(),
+                pool_shot_ctrl: Default::default(),
+                golf_on: false,
+                golf_putt: Default::default(),
+                was_focused: false,
+                was_held_out: false,
+                ads_blend: crate::camera::AdsBlend::new(),
+                wheel_swallow: [false; 2],
                 throttle: 1.0,
+                throttle_session: crate::meter::ThrottleSession::default(),
+                was_in_vehicle: false,
                 pressure_held: false,
                 world: false,
                 pressure_note: crate::toast::Notice::default(),
@@ -4014,7 +5709,7 @@ mod game {
                 cam_pending: None,
                 stats: [0.0; 6],
                 stats_at: 0,
-                wheel_ptr: (0.0, 0.0),
+                wheel_radial: crate::WheelRadial::default(),
                 wheel_was_open: false,
                 ids: Ids::default(),
                 diag_at: 0,
@@ -4046,6 +5741,7 @@ mod game {
                 phone_accept_until: 0,
                 phone_navigation: Default::default(),
                 wheel_key_ms: 0,
+                viewfinder: Default::default(),
                 wheel_ui_noted: false,
                 rstick_keys: false,
                 dev: crate::devtools::Dev::new(),
@@ -4104,6 +5800,27 @@ mod game {
     pub mod runtime {
         use super::*;
         use core::sync::atomic::{AtomicBool, AtomicU64};
+
+        // Only the keycap renderer reports an actual on-screen prompt (PR #282).
+        // 0: no update, 1: break in, 2: ordinary interact (door open).
+        static DOOR_HINT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        pub fn note_door_hint(action: &str) {
+            match action {
+                "MELEE_ATTACK_HOLD_ON" => DOOR_HINT.store(1, Ordering::Relaxed),
+                "ID_2A5" => DOOR_HINT.store(2, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+        pub(super) fn take_door_hint() -> Option<bool> {
+            if DOOR_HINT.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            match DOOR_HINT.swap(0, Ordering::Relaxed) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            }
+        }
 
         static SHOP_HINTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 

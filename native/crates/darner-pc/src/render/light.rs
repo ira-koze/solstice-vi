@@ -52,13 +52,26 @@ pub(crate) fn set(of: Light, value: Option<f64>) {
     if keep { WITHOUT.fetch_and(!part, Relaxed) } else { WITHOUT.fetch_or(part, Relaxed) };
 }
 
+/// Resolves whether hardware ray tracing is enabled for this run, and why (for unambiguous boot logs).
+fn rays_enabled(setting: bool, env: Option<&str>) -> (bool, &'static str) {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => (false, "DARNER_PC_RENDER_RAYS=0"),
+        Some("1" | "on" | "true") if setting => (true, "DARNER_PC_RENDER_RAYS=1"),
+        _ if !setting => (false, "setting"),
+        _ => (true, "default"),
+    }
+}
+
 /// Whether rays find anything in this run: as it was wanted when somebody first asked. (The engine takes the memory for what they find as it loads it.)
 pub(super) fn rays() -> bool {
     static SAID: OnceLock<bool> = OnceLock::new();
     *SAID.get_or_init(|| {
-        let on = RAYS.load(Relaxed) && std::env::var("DARNER_PC_RENDER_RAYS").map_or(true, |v| v.trim() != "0");
-        if !on {
-            tracing::info!("PC renderer: ray tracing is off: nothing is built for rays, and they find nothing");
+        let env = std::env::var("DARNER_PC_RENDER_RAYS").ok();
+        let (on, why) = rays_enabled(RAYS.load(Relaxed), env.as_deref());
+        if on {
+            tracing::info!("PC renderer: ray tracing is on ({why}; set DARNER_PC_RENDER_RAYS=0 to turn it off)");
+        } else {
+            tracing::info!("PC renderer: ray tracing is off ({why}): nothing is built for rays, and they find nothing");
             WITHOUT.fetch_or(GLASS, Relaxed);
         }
         on
@@ -98,5 +111,18 @@ mod tests {
         assert_eq!(now(), [false, true, false]);
         set(Light::DistantShadows, Some(1.0));
         assert_eq!(now(), [false; 3]);
+    }
+
+    #[test]
+    fn rays_enabled_respects_env_override_and_defaults_on() {
+        assert!(RAYS.load(Relaxed), "ray tracing stays enabled by default");
+        assert_eq!(rays_enabled(true, None), (true, "default"));
+        assert_eq!(rays_enabled(true, Some("1")), (true, "DARNER_PC_RENDER_RAYS=1"));
+        assert_eq!(rays_enabled(true, Some(" 0 ")), (false, "DARNER_PC_RENDER_RAYS=0"));
+        assert_eq!(rays_enabled(true, Some("off")), (false, "DARNER_PC_RENDER_RAYS=0"));
+        assert_eq!(rays_enabled(true, Some("FALSE")), (false, "DARNER_PC_RENDER_RAYS=0"));
+        assert_eq!(rays_enabled(false, None), (false, "setting"));
+        assert_eq!(rays_enabled(false, Some("1")), (false, "setting"));
+        assert_eq!(rays_enabled(false, Some("0")), (false, "DARNER_PC_RENDER_RAYS=0"));
     }
 }

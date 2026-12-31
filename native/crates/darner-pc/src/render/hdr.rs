@@ -61,9 +61,31 @@ pub(super) fn buffers(format: DXGI_FORMAT) -> DXGI_FORMAT {
 
 /// Tells Windows what is in the window's new buffers. How bright white is there that nobody made for such a screen (nits); 0: they are ordinary ones.
 pub(super) fn dress(swap: &IDXGISwapChain3) -> f32 {
-    let Some(range) = told() else { return 0.0 };
+    let Some(range) = told() else {
+        // Explicitly set standard sRGB color space when HDR is off so mode switches never inherit stale PQ state.
+        // SAFETY: plain DXGI queries/configuration on the live swap chain.
+        unsafe {
+            if let Ok(support) = swap.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+                && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32) != 0
+            {
+                let _ = swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            }
+        }
+        return 0.0;
+    };
     // SAFETY: plain calls on the window's buffers; the description lives for the call.
     unsafe {
+        match swap.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+            Ok(support) if (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32) != 0 => {}
+            Ok(support) => {
+                tracing::warn!("HDR: swap chain does not support HDR10 PQ color space (support={support:#x}); staying in SDR");
+                return 0.0;
+            }
+            Err(e) => {
+                tracing::warn!("HDR: CheckColorSpaceSupport(HDR10) failed: {e}; staying in SDR");
+                return 0.0;
+            }
+        }
         if let Err(e) = swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
             tracing::warn!("HDR: the window does not take its colours: {e}; they will look wrong until `hdr` is off");
             return 0.0;
@@ -75,8 +97,8 @@ pub(super) fn dress(swap: &IDXGISwapChain3) -> f32 {
             tracing::warn!("HDR: Windows is not told how bright the picture gets: {e}");
         }
     }
-    let white = white();
-    tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {white} nits");
+    let (white, source) = white_with_source();
+    tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {white:.0} nits ({source})");
     white
 }
 
@@ -95,9 +117,183 @@ fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
     }
 }
 
+/// Converts Windows' `DISPLAYCONFIG_SDR_WHITE_LEVEL::SDRWhiteLevel` (`1000` = `80 nits`, `2500` = `200 nits`, ...)
+/// into clamped HDR paper-white nits (`80..=500`). Returns `None` for zero/invalid values.
+fn sdr_white_level_to_nits(level: u32) -> Option<f32> {
+    (level > 0).then(|| ((level as f32) * 80.0 / 1000.0).clamp(80.0, 500.0))
+}
+
+/// Resolves HDR UI paper-white nits: explicit `DARNER_HDR_PAPER_WHITE` -> Windows 11 SDR Content Brightness -> `150.0` fallback.
+fn resolve_white(env_override: Option<&str>, windows_sdr_nits: Option<f32>) -> (f32, &'static str) {
+    if let Some(v) = nits(env_override, 80.0, 500.0) {
+        (v, "DARNER_HDR_PAPER_WHITE")
+    } else if let Some(v) = windows_sdr_nits.filter(|v| v.is_finite()).map(|v| v.clamp(80.0, 500.0)) {
+        (v, "Windows SDR white level")
+    } else {
+        (150.0, "default")
+    }
+}
+
+/// Queries Windows 11's SDR Content Brightness slider (`DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL`)
+/// for the monitor matching `device_name` (or the first active display if `device_name` is `None`).
+fn query_windows_sdr_white_nits(device_name: Option<&[u16]>) -> Option<f32> {
+    const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+    const GET_SOURCE_NAME: i32 = 1;
+    const GET_SDR_WHITE_LEVEL: i32 = 11;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Luid {
+        low: u32,
+        high: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Header {
+        kind: i32,
+        size: u32,
+        adapter_id: Luid,
+        id: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SourceName {
+        header: Header,
+        view_gdi_device_name: [u16; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SdrWhiteLevel {
+        header: Header,
+        sdr_white_level: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PathSourceInfo {
+        adapter_id: Luid,
+        id: u32,
+        mode_info_idx: u32,
+        status_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PathTargetInfo {
+        adapter_id: Luid,
+        id: u32,
+        mode_info_idx: u32,
+        output_technology: u32,
+        rotation: u32,
+        scaling: u32,
+        refresh_num: u32,
+        refresh_den: u32,
+        scanline_ordering: u32,
+        target_available: i32,
+        status_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PathInfo {
+        source: PathSourceInfo,
+        target: PathTargetInfo,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ModeInfo {
+        _raw: [u8; 64],
+    }
+
+    const _: () = {
+        assert!(size_of::<Header>() == 20);
+        assert!(size_of::<SourceName>() == 84);
+        assert!(size_of::<SdrWhiteLevel>() == 24);
+        assert!(size_of::<PathInfo>() == 72);
+        assert!(size_of::<ModeInfo>() == 64);
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDisplayConfigBufferSizes(flags: u32, num_paths: *mut u32, num_modes: *mut u32) -> i32;
+        fn QueryDisplayConfig(
+            flags: u32,
+            num_paths: *mut u32,
+            paths: *mut PathInfo,
+            num_modes: *mut u32,
+            modes: *mut ModeInfo,
+            current_topology_id: *mut u32,
+        ) -> i32;
+        fn DisplayConfigGetDeviceInfo(packet: *mut Header) -> i32;
+    }
+
+    let want_name = device_name.map(|n| &n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())]);
+    // SAFETY: standard Win32 DisplayConfig buffer-size + query + device-info structs verified against Win32 ABI.
+    unsafe {
+        let (mut num_paths, mut num_modes) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) != 0 || num_paths == 0 {
+            return None;
+        }
+        let mut paths = vec![PathInfo::default(); num_paths as usize];
+        let mut modes = vec![ModeInfo { _raw: [0; 64] }; num_modes as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, paths.as_mut_ptr(), &mut num_modes, modes.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return None;
+        }
+        let mut fallback = None;
+        for path in paths.iter().take(num_paths as usize) {
+            let mut sdr = SdrWhiteLevel {
+                header: Header {
+                    kind: GET_SDR_WHITE_LEVEL,
+                    size: size_of::<SdrWhiteLevel>() as u32,
+                    adapter_id: path.target.adapter_id,
+                    id: path.target.id,
+                },
+                sdr_white_level: 0,
+            };
+            if DisplayConfigGetDeviceInfo(&mut sdr.header) != 0 {
+                continue;
+            }
+            let Some(level_nits) = sdr_white_level_to_nits(sdr.sdr_white_level) else {
+                continue;
+            };
+            if fallback.is_none() {
+                fallback = Some(level_nits);
+            }
+            if let Some(want) = want_name {
+                let mut src = SourceName {
+                    header: Header {
+                        kind: GET_SOURCE_NAME,
+                        size: size_of::<SourceName>() as u32,
+                        adapter_id: path.source.adapter_id,
+                        id: path.source.id,
+                    },
+                    view_gdi_device_name: [0; 32],
+                };
+                if DisplayConfigGetDeviceInfo(&mut src.header) == 0 {
+                    let end = src.view_gdi_device_name.iter().position(|&c| c == 0).unwrap_or(src.view_gdi_device_name.len());
+                    if &src.view_gdi_device_name[..end] == want {
+                        return Some(level_nits);
+                    }
+                }
+            } else {
+                return Some(level_nits);
+            }
+        }
+        fallback
+    }
+}
+
 /// `DARNER_HDR_PAPER_WHITE`: how bright the interface's white is, 80 to 500 nits.
-fn white() -> f32 {
-    nits(std::env::var("DARNER_HDR_PAPER_WHITE").ok().as_deref(), 80.0, 500.0).unwrap_or(150.0)
+/// Falls back to Windows 11's SDR Content Brightness slider for the window's monitor, then `150.0` nits.
+fn white_with_source() -> (f32, &'static str) {
+    let env_val = std::env::var("DARNER_HDR_PAPER_WHITE").ok();
+    let win_nits = its_screen().ok().and_then(|s| query_windows_sdr_white_nits(Some(&s.DeviceName)));
+    resolve_white(env_val.as_deref(), win_nits)
 }
 
 fn nits(text: Option<&str>, least: f32, most: f32) -> Option<f32> {
@@ -223,5 +419,58 @@ mod tests {
     fn without_the_setting_everything_is_as_it_was() {
         assert_eq!(asked(), None);
         assert_eq!(buffers(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    #[test]
+    fn windows_sdr_white_level_and_color_space_dress_rules() {
+        // Windows DISPLAYCONFIG_SDR_WHITE_LEVEL scale: 1000 = 80 nits, 2500 = 200 nits, clamped 80..=500.
+        assert_eq!(sdr_white_level_to_nits(0), None);
+        assert_eq!(sdr_white_level_to_nits(500), Some(80.0));
+        assert_eq!(sdr_white_level_to_nits(1000), Some(80.0));
+        assert_eq!(sdr_white_level_to_nits(2500), Some(200.0));
+        assert_eq!(sdr_white_level_to_nits(3000), Some(240.0));
+        assert_eq!(sdr_white_level_to_nits(6250), Some(500.0));
+        assert_eq!(sdr_white_level_to_nits(9000), Some(500.0));
+
+        // Precedence: explicit DARNER_HDR_PAPER_WHITE > Windows SDR white level > 150.0 default.
+        assert_eq!(resolve_white(Some("280"), Some(200.0)), (280.0, "DARNER_HDR_PAPER_WHITE"));
+        assert_eq!(resolve_white(Some("bad"), Some(200.0)), (200.0, "Windows SDR white level"));
+        assert_eq!(resolve_white(None, Some(240.0)), (240.0, "Windows SDR white level"));
+        assert_eq!(resolve_white(None, Some(900.0)), (500.0, "Windows SDR white level"));
+        assert_eq!(resolve_white(None, Some(f32::NAN)), (150.0, "default"));
+        assert_eq!(resolve_white(None, None), (150.0, "default"));
+
+        // Live Windows 11 DisplayConfig query must never panic and must return either None or 80..=500 nits.
+        if let Some(live_nits) = query_windows_sdr_white_nits(None) {
+            assert!((80.0..=500.0).contains(&live_nits), "live SDR white level out of range: {live_nits}");
+        }
+        if let Ok(screen) = its_screen()
+            && let Some(mon_nits) = query_windows_sdr_white_nits(Some(&screen.DeviceName))
+        {
+            assert!((80.0..=500.0).contains(&mon_nits), "monitor SDR white level out of range: {mon_nits}");
+        }
+
+        // Live RX 6950 XT swapchain check: SDR `dress()` explicitly checks & sets G22_NONE_P709 cleanly.
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        // SAFETY: standard DXGI composition swapchain creation on the test GPU queue.
+        let swap: IDXGISwapChain3 = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 32,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                ..Default::default()
+            };
+            factory.CreateSwapChainForComposition(&gpu.queue, &desc, None).unwrap().cast().unwrap()
+        };
+        assert_eq!(dress(&swap), 0.0);
+        let support = unsafe { swap.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) }.unwrap();
+        assert_ne!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32, 0);
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
     }
 }

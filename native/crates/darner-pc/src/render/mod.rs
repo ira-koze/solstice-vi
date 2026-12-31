@@ -20,12 +20,18 @@
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
 mod ahead;
+pub(crate) mod between_car;
+pub(crate) mod between_passes;
 pub mod bindings;
+pub mod bisect;
 mod broken;
 pub(crate) mod buffers;
 mod cached;
 pub(crate) mod canvas;
+pub mod capture;
 mod card;
+pub(crate) mod cardawake;
+pub(crate) mod char_graph;
 pub(crate) mod clock;
 pub(crate) mod compiled;
 mod crash;
@@ -50,6 +56,7 @@ pub mod plan;
 pub(crate) mod pool;
 pub mod rootsig;
 pub(crate) mod rr;
+pub mod rtao;
 pub mod values;
 pub(crate) mod decode;
 mod ends;
@@ -72,16 +79,24 @@ mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
+pub(crate) mod leaves;
+mod lend;
 pub(crate) mod light;
 mod layouts;
 pub(crate) mod libraries;
 pub(crate) mod limit;
+pub(crate) mod local_shadow;
 pub(crate) mod mapper;
+pub(crate) mod mesh_multidraw;
+mod meshtrim;
 mod met;
+mod numbers;
 mod objects;
 mod on256;
+mod overlap;
 pub(crate) mod idle;
 mod pace;
+mod parts;
 mod passes;
 pub mod pictures;
 mod present;
@@ -106,13 +121,17 @@ mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
 pub(crate) mod slow;
+pub(crate) mod smooth;
 pub(crate) mod space;
 mod start;
 mod stock;
+mod strayed;
 pub(crate) mod streamline;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+pub(crate) mod vblanks;
+pub(crate) mod waits;
 pub mod upscaler;
 mod tokens;
 mod trial;
@@ -236,4 +255,21 @@ pub(crate) fn landed(landing: Landing, bytes: usize, ok: bool) {
 /// Streamed memory goes back to its pool, and others get it: nothing of it may be seen any more.
 pub(crate) fn memory_goes(address: usize, bytes: usize) {
     hooks::streamed_out(address, bytes);
+}
+
+/// Whether NVIDIA Ray Reconstruction is active (manages full-resolution reflection grids itself).
+pub(crate) fn rr_on() -> bool {
+    rr::on()
+}
+
+/// Whether overlapping the end of each frame beside the next is active for current settings.
+#[allow(dead_code)]
+pub(crate) fn overlaps() -> bool {
+    overlap::wanted()
+}
+
+/// The same before the device/upscalers finish initializing.
+#[allow(dead_code)]
+pub(crate) fn would_overlap() -> bool {
+    overlap::would_be()
 }

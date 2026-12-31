@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice1, IDXGIDevice2};
 use windows::core::{GUID, Interface};
 
 use super::created;
+use super::desc::Pipeline;
 use super::files::{self, Asked, Files};
 use super::met::Met;
 use super::objects::{self, DEVICE, DISPLAY, DONE, HEAP, Head, Method, NOT_THERE, Objects, PIPELINE, Table, fine, given, kept, none, object, one_of, stays, thing};
@@ -40,6 +41,9 @@ pub(super) struct Device {
     /// The first says that calls come here which that code could answer by itself.
     console: [u32; 16],
     of: Parts,
+    /// Wave 8: Hears of each graphics/mesh pipeline stream as the engine creates it so brand-new uncached
+    /// mid-play PSOs begin compiling asynchronously before their first draw (zero work for boot-cached PSOs).
+    graphics_ahead: Option<Box<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 const _: () = assert!(std::mem::offset_of!(Device, of) == 0x58);
@@ -57,6 +61,9 @@ pub(super) struct Parts {
     /// The title's functions for memory.
     pub(super) memory: (Take, Give),
     pub(super) pace: Pace,
+    /// Hears of each compute pipeline as the engine creates it, so compilation begins ahead of first dispatch.
+    /// (Ported from Macko/hustler-amd Beta 5 / grumpyOrange `e8acbdc`, GPL-3.0-or-later.)
+    pub(super) ahead: Option<Box<dyn Fn(&Pipeline) + Send + Sync>>,
 }
 
 static DEVICES: Table<160> = Table({
@@ -113,7 +120,13 @@ impl Device {
     pub(super) fn new(of: Parts) -> Box<Device> {
         let mut console = [0; 16];
         console[0] = 1;
-        Box::new(Device { head: Head::new(&DEVICES), no_constants: 0, console, of })
+        Box::new(Device { head: Head::new(&DEVICES), no_constants: 0, console, of, graphics_ahead: None })
+    }
+
+    /// Attaches the Wave 8 unheard mid-play graphics-pipeline precompile hook.
+    pub(super) fn with_graphics_ahead(mut self: Box<Self>, f: Option<Box<dyn Fn(&[u8]) + Send + Sync>>) -> Box<Self> {
+        self.graphics_ahead = f;
+        self
     }
 
     pub(super) fn address(&self) -> usize {
@@ -391,11 +404,25 @@ extern "system" fn copies(this: &Device, count: u32, to: u64, from: u64, kind: u
 // Buffers and textures.
 // ---------------------------------------------------------------------------
 
+/// Reads the engine's optional `D3D12_CLEAR_VALUE` (20 bytes = 5 `u32` words) for RT/DSV textures only.
+///
+/// # Safety
+/// `clear` is either `0` or a valid readable `D3D12_CLEAR_VALUE` supplied by the engine.
+unsafe fn read_clear(clear: usize, desc: &[u32; 14]) -> Option<[u32; 5]> {
+    // Only textures (`Dimension != BUFFER`) with `ALLOW_RENDER_TARGET` (1) or `ALLOW_DEPTH_STENCIL` (2) may carry clear values.
+    if clear == 0 || desc[0] == 1 || desc[12] & 3 == 0 {
+        return None;
+    }
+    // SAFETY: caller contract; `words` checks non-null and performs unaligned read.
+    unsafe { words::<[u32; 5]>(clear as *const [u32; 5]) }
+}
+
 impl Device {
     /// One with memory of its own, for a heap of this kind.
-    fn with_memory(&self, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], out: *mut usize) -> i32 {
+    fn with_memory(&self, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], clear: usize, out: *mut usize) -> i32 {
         // SAFETY: the engine's descriptions.
         let (Some(heap), Some(desc)) = (unsafe { (words(heap), words(desc)) }) else { return REFUSED };
+        let clear = unsafe { read_clear(clear, &desc) };
         let Some(size) = sizes::of(&desc) else {
             tracing::warn!("PC renderer: the engine wants something with memory that nobody knows the size of: {desc:x?}");
             return REFUSED;
@@ -404,7 +431,7 @@ impl Device {
             tracing::warn!("PC renderer: the title's allocator has no {} KiB for {desc:x?}", size.bytes >> 10);
             return NO_ROOM;
         };
-        self.made(Of { desc, heap, flags, address: memory.address(), _memory: Some(memory) }, out)
+        self.made(Of { desc, heap, flags, address: memory.address(), clear, _memory: Some(memory) }, out)
     }
 
     fn made(&self, mut of: Of, out: *mut usize) -> i32 {
@@ -414,8 +441,8 @@ impl Device {
     }
 }
 
-extern "system" fn own_memory(this: &Device, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], _state: u32, _clear: usize, _: usize, out: *mut usize) -> i32 {
-    this.with_memory(heap, flags, desc, out)
+extern "system" fn own_memory(this: &Device, heap: *const [u32; 5], flags: u32, desc: *const [u32; 14], _state: u32, clear: usize, _: usize, out: *mut usize) -> i32 {
+    this.with_memory(heap, flags, desc, clear, out)
 }
 
 #[allow(clippy::too_many_arguments)] // the console's
@@ -425,22 +452,23 @@ extern "system" fn own_memory_laid_out(
     flags: u32,
     desc: *const [u32; 14],
     _layout: u32,
-    _clear: usize,
+    clear: usize,
     _protected: usize,
     _others: u32,
     _formats: usize,
     _: usize,
     out: *mut usize,
 ) -> i32 {
-    this.with_memory(heap, flags, desc, out)
+    this.with_memory(heap, flags, desc, clear, out)
 }
 
 /// One in memory the engine has already, or for a texture of the files that it has by a name.
-extern "system" fn at_address(this: &Device, address: u64, desc: *const [u32; 14], _layout: u32, _clear: usize, _: usize, out: *mut usize) -> i32 {
+extern "system" fn at_address(this: &Device, address: u64, desc: *const [u32; 14], _layout: u32, clear: usize, _: usize, out: *mut usize) -> i32 {
     /// Memory only the card reaches.
     const FOR_THE_CARD: [u32; 5] = [1, 0, 0, 1, 1];
     // SAFETY: the engine's description.
     let Some(desc) = (unsafe { words(desc) }).filter(|_| address != 0) else { return REFUSED };
+    let clear = unsafe { read_clear(clear, &desc) };
     if files::is_handle(address) {
         match this.of.files.object_asked(address, &desc) {
             Asked::Given => {}
@@ -451,7 +479,7 @@ extern "system" fn at_address(this: &Device, address: u64, desc: *const [u32; 14
             }
         }
     }
-    this.made(Of { desc, heap: FOR_THE_CARD, flags: 0, address, _memory: None }, out)
+    this.made(Of { desc, heap: FOR_THE_CARD, flags: 0, address, clear, _memory: None }, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +503,15 @@ pub(super) fn described(object: usize) -> Option<Arc<[u8]>> {
     unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| p.words.clone())
 }
 
+/// Raw data pointer of the engine's pipeline description at `object`, without cloning `Arc<[u8]>`
+/// (eliminates atomic `LOCK XADD` refcount ping-pong on hot pipeline lookups; wired by Wave 7B `recorder.rs`).
+#[allow(dead_code)]
+#[inline]
+pub(super) fn described_ptr(object: usize) -> Option<usize> {
+    // SAFETY: the engine names objects it holds.
+    unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| Arc::as_ptr(&p.words) as *const u8 as usize)
+}
+
 fn with_description(this: &Device, words: Vec<u8>, out: *mut usize) -> i32 {
     let words: Arc<[u8]> = words.into();
     this.of.met.pipeline(&words);
@@ -488,6 +525,13 @@ extern "system" fn compute_pipeline(this: &Device, desc: *const u8, _settings: u
     }
     // SAFETY: the engine's description, there for the call with all it names.
     let words = unsafe { created::of_compute(desc, &mut |stage, hash, code| this.of.met.program(stage, hash, code)) };
+    // (A dispatch cannot be left out, so the frame that has one waits for its program; the engine describes it long before. What draws is left to the
+    // draws: far more of those are created than a run ever draws with. Ported from Macko/hustler-amd Beta 5 / grumpyOrange, GPL-3.0-or-later.)
+    if let Some(ahead) = &this.of.ahead
+        && let Ok(of) = created::pipeline(&words)
+    {
+        ahead(&of);
+    }
     with_description(this, words, out)
 }
 
@@ -497,6 +541,9 @@ extern "system" fn pipeline(this: &Device, desc: *const (usize, *const u8), _: u
     unsafe {
         let Some((bytes, stream)) = words(desc).filter(|d| !d.1.is_null()) else { return REFUSED };
         let words = created::of_stream(stream, bytes, &mut |stage, hash, code| this.of.met.program(stage, hash, code));
+        if let Some(ahead) = &this.graphics_ahead {
+            ahead(&words);
+        }
         with_description(this, words, out)
     }
 }
@@ -680,4 +727,43 @@ extern "system" fn pictures(_: &Display, _format: u32, _how: u32, count: *mut u3
         count.write_unaligned(1);
     }
     DONE
+}
+
+#[cfg(test)]
+mod wave7a_device_tests {
+    use super::*;
+
+    #[test]
+    fn described_ptr_matches_arc_as_ptr_without_cloning() {
+        assert_eq!(described_ptr(0), None);
+        let words: Arc<[u8]> = vec![1u8, 2, 3, 4].into();
+        let expected_ptr = Arc::as_ptr(&words) as *const u8 as usize;
+        let obj = Box::new(Described { head: Head::new(&PIPELINES), console: [0; 14], words: words.clone() });
+        let addr = std::ptr::from_ref(&*obj) as usize;
+        let strong_before = Arc::strong_count(&words);
+        assert_eq!(described_ptr(addr), Some(expected_ptr));
+        assert_eq!(Arc::strong_count(&words), strong_before, "described_ptr must not clone Arc<[u8]>");
+        let cloned = described(addr).expect("described");
+        assert_eq!(Arc::as_ptr(&cloned) as *const u8 as usize, expected_ptr);
+        drop(cloned);
+        drop(obj);
+    }
+
+    #[test]
+    fn read_clear_filters_buffers_and_non_target_textures() {
+        let raw = [28u32, 0.25f32.to_bits(), 0.5f32.to_bits(), 0.75f32.to_bits(), 1.0f32.to_bits()];
+        let ptr = raw.as_ptr() as usize;
+        let buf = [1, 0, 0, 0, 64, 0, 1, 1, 0, 1, 0, 1, 1, 0];
+        let plain_tex = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 4, 0]; // UAV only
+        let rt_tex = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let ds_tex = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 20, 1, 0, 0, 2, 0];
+        // SAFETY: `raw` is a live 20-byte clear value.
+        unsafe {
+            assert_eq!(read_clear(0, &rt_tex), None);
+            assert_eq!(read_clear(ptr, &buf), None, "buffers must never carry optimized clear values");
+            assert_eq!(read_clear(ptr, &plain_tex), None, "UAV-only textures must never carry optimized clear values");
+            assert_eq!(read_clear(ptr, &rt_tex), Some(raw));
+            assert_eq!(read_clear(ptr, &ds_tex), Some(raw));
+        }
+    }
 }

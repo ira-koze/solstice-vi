@@ -58,6 +58,9 @@ const STALE_US: u64 = 100_000;
 /// If `look_pull` has not run for this long while captured in-world, the title
 /// has locked the gameplay camera (e.g. hotwiring, lockpicking, fishing).
 const MINIGAME_LOCK_US: u64 = 250_000;
+/// Duration of the cubic Hermite `smoothstep` ramp between hipfire (`1.0`) and
+/// ADS (`DARNER_ADS_SENS`) so quick-scoping and cover peeks feel silky-smooth.
+const ADS_BLEND_US: u64 = 100_000;
 
 /// Two `i32` mouse counters packed into one `AtomicU64` so `(dx, dy)` are
 /// always accumulated and drained as an indivisible pair without diagonal tearing.
@@ -173,6 +176,48 @@ static SMOOTH_MS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| number(
 static AIMED: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| number("DARNER_ADS_SENS").map_or(1.0, |n| n.clamp(0.1, 2.0)));
 /// A weapon is aimed on foot now.
 static AIMING: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of [`radial_wheel_active`] so the 1000 Hz raw-mouse thread
+/// suppresses camera/FrameWarp counts as soon as the weapon/radio wheel opens.
+static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
+
+/// Smoothly blends between hipfire (`1.0`) and ADS (`ads_mult`) sensitivity
+/// using cubic Hermite `smoothstep` over [`ADS_BLEND_US`] (~100 ms) so
+/// quick-scoping and cover peeks never hit a jarring 1-frame sensitivity cliff.
+struct AdsBlend {
+    last_us: u64,
+    t: f32,
+}
+
+static ADS_BLEND: std::sync::Mutex<AdsBlend> = std::sync::Mutex::new(AdsBlend::NEW);
+
+impl AdsBlend {
+    const NEW: Self = Self { last_us: 0, t: 0.0 };
+
+    fn reset(&mut self) {
+        self.last_us = 0;
+        self.t = 0.0;
+    }
+
+    /// Advances linear blend progress `t in 0..=1` and returns the smoothstepped
+    /// sensitivity multiplier (`1.0` at hipfire, `ads_mult` at full ADS).
+    fn sample(&mut self, aiming: bool, now: u64, ads_mult: f32) -> f32 {
+        let target = if aiming { 1.0 } else { 0.0 };
+        let gap = now.saturating_sub(self.last_us);
+        if self.last_us == 0 || gap >= MINIGAME_LOCK_US {
+            self.t = target;
+        } else if gap > 0 {
+            let step = (gap as f32) / (ADS_BLEND_US as f32);
+            self.t = if aiming { (self.t + step).min(1.0) } else { (self.t - step).max(0.0) };
+        }
+        self.last_us = now;
+        let s = self.t * self.t * (3.0 - 2.0 * self.t);
+        1.0 + (ads_mult - 1.0) * s
+    }
+}
+
+fn reset_ads_blend() {
+    ADS_BLEND.lock().unwrap_or_else(|e| e.into_inner()).reset();
+}
 
 fn number(name: &str) -> Option<f32> {
     std::env::var(name).ok()?.trim().parse().ok().filter(|n: &f32| n.is_finite())
@@ -380,7 +425,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
 
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)) * if AIMING.load(Ordering::Relaxed) { *AIMED } else { 1.0 };
+    let aimed_mult = *AIMED;
+    let ads_factor = if (aimed_mult - 1.0).abs() < 1e-6 {
+        1.0
+    } else {
+        ADS_BLEND
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample(AIMING.load(Ordering::Relaxed), now_us(), aimed_mult)
+    };
+    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)) * ads_factor;
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
@@ -585,11 +639,19 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     if !on {
         discard_raw();
         STICK_DELTA.clear();
+        reset_ads_blend();
+        RADIAL_WHEEL_CACHED.store(false, Ordering::Relaxed);
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
         }
         return;
+    }
+    if !was {
+        // Freshly captured (resuming from Pause, Map, F1 panel, F6 unlock, or Alt-Tab):
+        // drop any residual raw counts or smoothing tail so frame 1 never jerks.
+        clear_motion();
+        reset_ads_blend();
     }
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a window of this process; plain queries and a clip.
@@ -926,7 +988,7 @@ fn raw_input(lparam: isize) {
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
-        } else {
+        } else if !RADIAL_WHEEL_CACHED.load(Ordering::Relaxed) {
             RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
             if let Some(told) = crate::aim::told().filter(|_| captured()) {
                 (told.counts)(mouse.lLastX, mouse.lLastY);
@@ -993,7 +1055,9 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 
 /// The weapon / equipment / radio wheel shows (and no pause or shop menu).
 pub fn radial_wheel_active() -> bool {
-    wheel_at(BASE.load(Ordering::Acquire))
+    let active = wheel_at(BASE.load(Ordering::Acquire));
+    RADIAL_WHEEL_CACHED.store(active, Ordering::Relaxed);
+    active
 }
 
 /// The same wherever the look is watched.
@@ -2225,5 +2289,40 @@ mod tests {
         assert!(!lock.record(10_000, 42, true));
         assert!(!lock.record(56_000, 42, true));
         assert!(lock.record(106_000, 42, true));
+    }
+
+    #[test]
+    fn ads_blend_smoothsteps_both_directions_handles_reversal_and_snaps_after_idle() {
+        let mut blend = super::AdsBlend::NEW;
+        let ads = 0.65_f32;
+
+        // First sample snaps immediately to current aiming state (hipfire = 1.0).
+        assert!((blend.sample(false, 100_000, ads) - 1.0).abs() < 1e-6);
+
+        // Ramp hipfire -> ADS across 100 ms using cubic Hermite smoothstep.
+        let at_25 = blend.sample(true, 125_000, ads); // t = 0.25, s = 0.15625
+        let at_50 = blend.sample(true, 150_000, ads); // t = 0.50, s = 0.50
+        let at_75 = blend.sample(true, 175_000, ads); // t = 0.75, s = 0.84375
+        let at_100 = blend.sample(true, 200_000, ads); // t = 1.00, s = 1.0
+        assert!((at_25 - (1.0 + (ads - 1.0) * 0.15625)).abs() < 1e-6);
+        assert!((at_50 - (1.0 + (ads - 1.0) * 0.5)).abs() < 1e-6);
+        assert!((at_75 - (1.0 + (ads - 1.0) * 0.84375)).abs() < 1e-6);
+        assert!((at_100 - ads).abs() < 1e-6);
+        assert!(1.0 > at_25 && at_25 > at_50 && at_50 > at_75 && at_75 > at_100);
+
+        // Mid-transition reversal (release ADS halfway back to hipfire, then re-ADS).
+        let back_50 = blend.sample(false, 250_000, ads);
+        assert!((back_50 - at_50).abs() < 1e-6);
+        let re_70 = blend.sample(true, 270_000, ads);
+        let s70 = 0.7_f32 * 0.7 * (3.0 - 2.0 * 0.7);
+        assert!((re_70 - (1.0 + (ads - 1.0) * s70)).abs() < 1e-6);
+
+        // Idle / cutscene gap (>= MINIGAME_LOCK_US) snaps directly to target without lag.
+        let snapped = blend.sample(false, 270_000 + super::MINIGAME_LOCK_US, ads);
+        assert!((snapped - 1.0).abs() < 1e-6);
+
+        // Reset returns to first-sample snap behavior.
+        blend.reset();
+        assert!((blend.sample(true, 900_000, ads) - ads).abs() < 1e-6);
     }
 }

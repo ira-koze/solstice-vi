@@ -98,16 +98,23 @@ const VIBRATION_STRENGTHS: &[(&str, &str)] = &[
 /// The step keys' steps: 5 % (the default) first.
 const STRENGTH_STEPS: &[(&str, &str)] = &[("5", "5%"), ("1", "1%"), ("2", "2%"), ("10", "10%"), ("20", "20%"), ("25", "25%")];
 
-/// Darner's PRESETS row (`super::picture`): CUSTOM, then from the most
-/// frames to the best picture.
+/// Darner's PRESETS row (`super::picture`): CUSTOM, the four authentic reference
+/// hardware profiles (Xbox Series S, Xbox Series X, PS5 Pro, Solstice Ultra RT),
+/// then legacy presets from most frames to best picture.
 const PICTURE_PRESETS: &[(&str, &str)] = &[
     ("custom", "look.start.picture_preset.custom"),
+    ("series_s", "look.start.picture_preset.series_s"),
+    ("series_x", "look.start.picture_preset.series_x"),
+    ("ps5_pro", "look.start.picture_preset.ps5_pro"),
+    ("solstice_ultra_rt", "look.start.picture_preset.solstice_ultra_rt"),
     ("ultra", "look.start.picture_preset.ultra"),
     ("low", "look.start.picture_preset.low"),
     ("medium", "look.start.picture_preset.medium"),
     ("high", "look.start.picture_preset.high"),
     ("veryhigh", "look.start.picture_preset.veryhigh"),
     ("max", "look.start.picture_preset.max"),
+    ("high_fps_rt", "look.start.picture_preset.high_fps_rt"),
+    ("high_fps_rt_balanced", "look.start.picture_preset.high_fps_rt_balanced"),
 ];
 
 /// Darner's TEXTURE LOD BIAS values (`crate::panels::f1::base::gpu::mip_bias`): off (the
@@ -155,7 +162,136 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
         first: Some("DARNER_MOUSE_SENS"),
     },
+    Start {
+        key: "aim_sensitivity",
+        store: Store::Controls,
+        values: &[("0.25", "0.25"), ("0.4", "0.40"), ("0.5", "0.50"), ("0.6", "0.60"), ("0.7", "0.70"), ("0.8", "0.80"), ("0.9", "0.90"), ("1", "1.00"), ("1.25", "1.25"), ("1.5", "1.50")],
+        first: None,
+    },
+    Start {
+        key: "scope_sensitivity",
+        store: Store::Controls,
+        values: &[("0.25", "0.25"), ("0.4", "0.40"), ("0.5", "0.50"), ("0.65", "0.65"), ("0.8", "0.80"), ("1", "1.00"), ("1.25", "1.25"), ("1.5", "1.50"), ("2", "2.00")],
+        first: None,
+    },
+    Start {
+        key: "vehicle_sensitivity",
+        store: Store::Controls,
+        values: &[("0.25", "0.25"), ("0.5", "0.50"), ("0.75", "0.75"), ("1", "1.00"), ("1.25", "1.25"), ("1.5", "1.50"), ("2", "2.00"), ("3", "3.00")],
+        first: None,
+    },
+    Start {
+        key: "vertical_sensitivity",
+        store: Store::Controls,
+        values: &[("0.5", "0.50"), ("0.75", "0.75"), ("0.85", "0.85"), ("1", "1.00"), ("1.15", "1.15"), ("1.25", "1.25"), ("1.5", "1.50"), ("2", "2.00")],
+        first: None,
+    },
+    Start { key: "zoom_scale", store: Store::Controls, values: ON_OFF, first: None },
+    Start {
+        key: "tk_wheel_sensitivity",
+        store: Store::Controls,
+        values: &[("0.25", "0.25"), ("0.5", "0.50"), ("0.75", "0.75"), ("1", "1.00"), ("1.25", "1.25"), ("1.5", "1.50"), ("2", "2.00"), ("3", "3.00")],
+        first: None,
+    },
+    Start {
+        key: "phone_navigation_sensitivity",
+        store: Store::Controls,
+        values: &[("0", "menu.choice.off"), ("0.5", "0.50"), ("1", "1.00"), ("1.5", "1.50"), ("2", "2.00"), ("3", "3.00")],
+        first: None,
+    },
+    Start {
+        key: "tk_map_edge_pan_speed",
+        store: Store::Controls,
+        values: &[("0", "menu.choice.off"), ("250", "250 px/s"), ("350", "350 px/s"), ("450", "450 px/s"), ("600", "600 px/s"), ("800", "800 px/s"), ("1000", "1000 px/s")],
+        first: None,
+    },
+    Start {
+        key: "tk_map_pan_speed",
+        store: Store::Controls,
+        values: &[("150", "150 px/s"), ("225", "225 px/s"), ("300", "300 px/s"), ("450", "450 px/s"), ("600", "600 px/s"), ("900", "900 px/s")],
+        first: None,
+    },
+    Start { key: "tk_map_drag_invert", store: Store::Controls, values: OFF_ON, first: None },
+    Start { key: "tk_map_wheel_invert", store: Store::Controls, values: OFF_ON, first: None },
+    Start {
+        key: "tk_steer_ramp_ms",
+        store: Store::Controls,
+        values: &[("0", "menu.choice.off"), ("80", "80 ms"), ("120", "120 ms"), ("160", "160 ms"), ("220", "220 ms")],
+        first: None,
+    },
+    Start {
+        key: "tk_walk_scale",
+        store: Store::Controls,
+        values: &[("0.25", "25%"), ("0.32", "32%"), ("0.38", "38%"), ("0.45", "45%"), ("0.55", "55%"), ("0.70", "70%")],
+        first: None,
+    },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("DARNER_MOUSE_INVERT_Y") },
+    // Native 1P/3P state machine toggle (PR #1208, live via `crate::engine::first_person::set_native`).
+    Start { key: "native_first_person", store: Store::Menu, values: ON_OFF, first: Some("DARNER_NATIVE_1P") },
+    // Universal 4-way gameplay camera FOV (live via `crate::engine::view_angle`, benefits TrueKeys, Darner controls & pads).
+    Start {
+        key: "first_person_vehicle_fov",
+        store: Store::Menu,
+        values: &[
+            ("0", "menu.value.default"),
+            ("70", "70°"),
+            ("75", "75°"),
+            ("80", "80°"),
+            ("85", "85°"),
+            ("90", "90°"),
+            ("95", "95°"),
+            ("100", "100°"),
+            ("105", "105°"),
+            ("110", "110°"),
+            ("115", "115°"),
+            ("120", "120°"),
+        ],
+        first: Some("DARNER_FIRST_PERSON_VEHICLE_FOV"),
+    },
+    Start {
+        key: "third_person_fov",
+        store: Store::Menu,
+        values: &[
+            ("0", "menu.value.default"),
+            ("+5", "+5°"),
+            ("+10", "+10°"),
+            ("+15", "+15°"),
+            ("+20", "+20°"),
+            ("+25", "+25°"),
+            ("+30", "+30°"),
+            ("75", "75°"),
+            ("85", "85°"),
+            ("90", "90°"),
+            ("100", "100°"),
+            ("110", "110°"),
+        ],
+        first: Some("DARNER_THIRD_PERSON_FOV"),
+    },
+    Start {
+        key: "vehicle_fov",
+        store: Store::Menu,
+        values: &[
+            ("0", "menu.value.default"),
+            ("+5", "+5°"),
+            ("+10", "+10°"),
+            ("+15", "+15°"),
+            ("+20", "+20°"),
+            ("+25", "+25°"),
+            ("+30", "+30°"),
+            ("75", "75°"),
+            ("85", "85°"),
+            ("90", "90°"),
+            ("100", "100°"),
+            ("110", "110°"),
+        ],
+        first: Some("DARNER_VEHICLE_FOV"),
+    },
+    Start {
+        key: "vehicle_speed_fov",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("2", "+2°"), ("4", "+4°"), ("6", "+6°"), ("8", "+8°"), ("10", "+10°")],
+        first: Some("DARNER_VEHICLE_SPEED_FOV"),
+    },
     // KEY PRESS STRENGTH (live, kept in `controls.ini`): how hard keys press LT and RT.
     Start { key: "lt_strength", store: Store::Controls, values: KEY_STRENGTHS, first: None },
     Start { key: "rt_strength", store: Store::Controls, values: KEY_STRENGTHS, first: None },
@@ -704,6 +840,28 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "rain_range", store: Store::Menu, values: ON_OFF, first: Some("DARNER_RAIN_RANGE") },
     Start { key: "record_guard", store: Store::Menu, values: ON_OFF, first: Some("DARNER_RECORD_GUARD") },
     Start { key: "skip_title_asserts", store: Store::Menu, values: OFF_ON, first: Some("DARNER_SKIP_TITLE_ASSERTS") },
+    // Wave 13 Live Diagnostics & Visual Bisect rows (immediate live toggles, `first: None` so `start_rows()` ignores them).
+    Start { key: "burst_capture", store: Store::Menu, values: &[("0", "Capture 12 Frames (F11)"), ("1", "Capturing...")], first: None },
+    Start { key: "water_filter", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "fog_filter", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "amd_gather_barriers", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "local_shadow_guard", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "mesh_multidraw", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "fg_car_fix", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "aniso_all", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "bisect_direct_home", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "bisect_exact_waits", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "bisect_state_elide", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "bisect_view_cache", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "bisect_depth_twin_elide", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "bisect_tier3_table_ring", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "bisect_async_compute", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "char_graph", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "rtao_half", store: Store::Menu, values: OFF_ON, first: None },
+    Start { key: "rtao_full", store: Store::Menu, values: OFF_ON, first: None },
+    // Wave 16 live PengVIn-style Fast Simulation toggle (`first: None` keeps `start_rows()` clean;
+    // `DARNER_FAST_SIMULATION` is checked directly by `engine::jobs` and `extra::fixed`).
+    Start { key: "fast_simulation", store: Store::Menu, values: OFF_ON, first: None },
 ];
 
 /// Darner's rows whose feature this build does not have yet: shown dimmed,
@@ -764,6 +922,16 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
+    if o.key == "fast_simulation" {
+        return usize::from(crate::engine::jobs::fast_simulation());
+    }
+    if o.key == "burst_capture" {
+        return usize::from(crate::render::capture::burst_active());
+    }
+    if let Some(id) = bisect_id_for_row(o.key) {
+        let on = crate::render::bisect::entries().into_iter().find(|e| e.id == id).is_some_and(|e| e.enabled);
+        return usize::from(!on); // ON_OFF: index 0 = On, index 1 = Off
+    }
     if o.key == "panel_shown" {
         // (What shows now: F9 changes it too.)
         return crate::panels::f1::base::gpu::overlay::perf::size() as usize;
@@ -791,6 +959,19 @@ pub(super) fn current(s: &State, i: usize) -> usize {
                     distance(a.0).total_cmp(&distance(b.0))
                 }).map_or(0, |(idx, _)| idx);
             }
+            "aim_sensitivity" => return nearest(o, mouse::aim_sensitivity()),
+            "scope_sensitivity" => return nearest(o, mouse::scope_sensitivity()),
+            "vehicle_sensitivity" => return nearest(o, mouse::vehicle_sensitivity()),
+            "vertical_sensitivity" => return nearest(o, mouse::vertical_sensitivity()),
+            "zoom_scale" => return usize::from(!mouse::zoom_scale()),
+            "tk_wheel_sensitivity" => return nearest(o, mouse::tk_wheel_sensitivity()),
+            "phone_navigation_sensitivity" => return nearest(o, mouse::phone_navigation_sensitivity()),
+            "tk_map_edge_pan_speed" => return nearest(o, tk_opt_f32("map_edge_pan_speed", 450.0, 0.0, 5000.0)),
+            "tk_map_pan_speed" => return nearest(o, tk_opt_f32("map_pan_speed", 300.0, 50.0, 5000.0)),
+            "tk_map_drag_invert" => return usize::from(tk_opt_bool("map_drag_invert", false)),
+            "tk_map_wheel_invert" => return usize::from(tk_opt_bool("map_wheel_invert", false)),
+            "tk_steer_ramp_ms" => return nearest(o, tk_opt_f32("steer_ramp_ms", 120.0, 0.0, 1000.0)),
+            "tk_walk_scale" => return nearest(o, tk_opt_f32("walk_scale", 0.38, 0.1, 1.0)),
             "invert_y" => return usize::from(mouse::look_invert_y()),
             "lt_strength" | "rt_strength" | "strength_step" => return nearest(o, strength_now(o.key)),
             key if key.starts_with("vibration_") || key == "trigger_vibration_strength" => {
@@ -840,14 +1021,46 @@ fn nearest(o: &Start, now: f32) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+/// Reads a numeric TrueKeys `[options]` key (`off` -> `0.0`).
+pub(super) fn tk_opt_f32(key: &str, default: f32, lo: f32, hi: f32) -> f32 {
+    darner_input::truekeys::option(key).map_or(default, |text| {
+        if matches!(text.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+            0.0_f32.clamp(lo, hi)
+        } else {
+            text.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(default, |v| v.clamp(lo, hi))
+        }
+    })
+}
+
+/// Reads a boolean TrueKeys `[options]` key.
+pub(super) fn tk_opt_bool(key: &str, default: bool) -> bool {
+    darner_input::truekeys::option(key).map_or(default, |text| {
+        matches!(text.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+    })
+}
+
+/// The value an option has when the file has none: the first, except monotonic sliders whose
+/// default sits in the middle of the range.
+pub(super) fn default_of(o: &Start) -> usize {
+    match o.key {
+        "panel_scale" => o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0),
+        "aim_sensitivity" => o.values.iter().position(|(v, _)| *v == "0.7").unwrap_or(0),
+        "scope_sensitivity" | "vehicle_sensitivity" | "vertical_sensitivity" | "tk_wheel_sensitivity" => {
+            o.values.iter().position(|(v, _)| *v == "1").unwrap_or(0)
+        }
+        "tk_map_edge_pan_speed" => o.values.iter().position(|(v, _)| *v == "450").unwrap_or(0),
+        "tk_map_pan_speed" => o.values.iter().position(|(v, _)| *v == "300").unwrap_or(0),
+        "tk_steer_ramp_ms" => o.values.iter().position(|(v, _)| *v == "120").unwrap_or(0),
+        "tk_walk_scale" => o.values.iter().position(|(v, _)| *v == "0.38").unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
+    if STARTS[i].key == "fast_simulation" {
+        return crate::engine::jobs::fast_simulation_env_fixed();
+    }
     if ours::is(STARTS[i].key) {
         return ours::fixed(STARTS[i].key);
     }
@@ -935,6 +1148,30 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             let f = crate::panels::f1::base::core::supersample::factor_of(v)?;
             o.values.iter().find(|(t, _)| t.parse::<f32>().ok() == Some(f)).map(|(t, _)| (*t).to_owned())
         }
+        "DARNER_NATIVE_1P" => crate::engine::first_person::parse_native(v).map(|on| if on { "1" } else { "0" }.to_owned()),
+        "DARNER_FIRST_PERSON_VEHICLE_FOV" => match crate::engine::view_angle::parse_first_person_fov(v) {
+            Some(deg) => Some(format!("{}", deg.round() as i32)),
+            None => Some("0".to_owned()),
+        },
+        "DARNER_THIRD_PERSON_FOV" | "DARNER_VEHICLE_FOV" => match crate::engine::view_angle::FovSpec::parse(v) {
+            None => Some("0".to_owned()),
+            Some(crate::engine::view_angle::FovSpec::Offset(deg)) => Some(format!("+{}", deg.round() as i32)),
+            Some(crate::engine::view_angle::FovSpec::Horizontal(deg)) => Some(format!("{}", deg.round() as i32)),
+        },
+        "DARNER_VEHICLE_SPEED_FOV" => {
+            let clean = v
+                .strip_suffix("deg")
+                .or_else(|| v.strip_suffix("DEG"))
+                .or_else(|| v.strip_suffix('°'))
+                .unwrap_or(v)
+                .trim()
+                .trim_start_matches('+')
+                .trim();
+            match clean.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0) {
+                Some(n) => Some(format!("{}", n.round().clamp(0.0, 10.0) as i32)),
+                None => Some("0".to_owned()),
+            }
+        }
         _ => Some(v.to_owned()),
     }
 }
@@ -1012,6 +1249,7 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "keep_awake",
     "dark_title",
     "dsp_gain",
+    "fast_simulation",
 ];
 
 /// Whether row `key` changes at once (see [`LIVE_ROWS`]); the trigger row only
@@ -1094,6 +1332,27 @@ pub(super) fn follows_controller(i: usize) -> bool {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if o.key == "fast_simulation" {
+        let on = value == "1";
+        crate::engine::jobs::set_fast_simulation(on);
+        menu::set_value(s, o.key, on.then_some("1"));
+        tracing::info!("settings       menu: fast_simulation -> {}", if on { "ON" } else { "OFF" });
+        return;
+    }
+    if o.key == "burst_capture" {
+        if crate::render::capture::trigger_burst() {
+            s.menu.note = Some("F11 Burst Capture started (12 frames -> D:\\darner-cache\\captures)".to_owned());
+        } else {
+            s.menu.note = Some(crate::render::capture::last_burst_summary());
+        }
+        return;
+    }
+    if let Some(id) = bisect_id_for_row(o.key) {
+        let on = value == "1";
+        let _ = crate::render::bisect::set(id, on);
+        tracing::info!("settings       diagnostics: {id} -> {}", if on { "ON" } else { "OFF" });
+        return;
+    }
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         crate::panels::f1::base::gpu::overlay::perf::set_size(crate::panels::f1::base::gpu::overlay::perf::Size::of(to as u32));
@@ -1119,6 +1378,19 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::Controls => {
             let saved = match o.key {
                 "sensitivity" => mouse::set_sensitivity(value.parse().unwrap_or(1.0)),
+                "aim_sensitivity" => mouse::set_aim_sensitivity(value.parse().unwrap_or(0.7)),
+                "scope_sensitivity" => mouse::set_scope_sensitivity(value.parse().unwrap_or(1.0)),
+                "vehicle_sensitivity" => mouse::set_vehicle_sensitivity(value.parse().unwrap_or(1.0)),
+                "vertical_sensitivity" => mouse::set_vertical_sensitivity(value.parse().unwrap_or(1.0)),
+                "zoom_scale" => mouse::set_zoom_scale(value == "1"),
+                "tk_wheel_sensitivity" => mouse::set_tk_wheel_sensitivity(value.parse().unwrap_or(1.0)),
+                "phone_navigation_sensitivity" => mouse::set_phone_navigation_sensitivity(value.parse().unwrap_or(0.0)),
+                "tk_map_edge_pan_speed" => darner_input::truekeys::set_option("map_edge_pan_speed", value),
+                "tk_map_pan_speed" => darner_input::truekeys::set_option("map_pan_speed", value),
+                "tk_map_drag_invert" => darner_input::truekeys::set_option("map_drag_invert", if value == "1" { "on" } else { "off" }),
+                "tk_map_wheel_invert" => darner_input::truekeys::set_option("map_wheel_invert", if value == "1" { "on" } else { "off" }),
+                "tk_steer_ramp_ms" => darner_input::truekeys::set_option("steer_ramp_ms", value),
+                "tk_walk_scale" => darner_input::truekeys::set_option("walk_scale", value),
                 "invert_y" => mouse::set_invert_y(value == "1"),
                 "wheel_invert" => mouse::set_wheel_invert(value == "1"),
                 "mouse_linear_look" => mouse::set_linear_look(value == "1"),
@@ -1197,6 +1469,32 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "view_notice" {
         crate::settings::say_the_view(value == "1");
+        return;
+    }
+    if o.key == "native_first_person" {
+        crate::engine::first_person::set_native(value != "0");
+        tracing::info!("settings       menu: native_first_person -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "first_person_vehicle_fov" {
+        crate::engine::view_angle::set_first_person_vehicle(crate::engine::view_angle::parse_first_person_fov(value));
+        tracing::info!("settings       menu: first_person_vehicle_fov -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "third_person_fov" {
+        crate::engine::view_angle::set_third_person(crate::engine::view_angle::FovSpec::parse(value));
+        tracing::info!("settings       menu: third_person_fov -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "vehicle_fov" {
+        crate::engine::view_angle::set_vehicle(crate::engine::view_angle::FovSpec::parse(value));
+        tracing::info!("settings       menu: vehicle_fov -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "vehicle_speed_fov" {
+        let deg = value.parse::<f32>().ok().filter(|&v| v.is_finite() && v > 0.0);
+        crate::engine::view_angle::set_vehicle_speed(deg);
+        tracing::info!("settings       menu: vehicle_speed_fov -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "cutscene_gate" {
@@ -1500,4 +1798,133 @@ pub(super) fn set_heap(mb: u32) -> bool {
     }
     tracing::info!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
     started
+}
+
+/// Maps a Wave 13 F1 Diagnostics/Visual Bisect row key to its live [`crate::render::bisect`] switch ID.
+fn bisect_id_for_row(key: &str) -> Option<&'static str> {
+    match key {
+        "water_filter" => Some("water_filter"),
+        "fog_filter" => Some("fog_filter"),
+        "amd_gather_barriers" => Some("amd_gather_barriers"),
+        "local_shadow_guard" => Some("local_shadow_guard"),
+        "mesh_multidraw" => Some("mesh_multidraw"),
+        "fg_car_fix" => Some("fg_car_fix"),
+        "aniso_all" => Some("aniso_all"),
+        "bisect_direct_home" => Some("direct_home"),
+        "bisect_exact_waits" => Some("exact_waits"),
+        "bisect_state_elide" => Some("state_elide"),
+        "bisect_view_cache" => Some("view_cache"),
+        "bisect_depth_twin_elide" => Some("depth_twin_elide"),
+        "bisect_tier3_table_ring" => Some("tier3_table_ring"),
+        "bisect_async_compute" => Some("async_compute"),
+        "char_graph" => Some("char_graph"),
+        "rtao_half" => Some("rtao_half"),
+        "rtao_full" => Some("rtao_full"),
+        _ => None,
+    }
+}
+
+/// Live Diagnostics rows backed by [`crate::render::capture`] and [`crate::render::bisect`].
+#[allow(dead_code)]
+pub fn diagnostics_rows() -> Vec<(&'static str, &'static str, bool)> {
+    let mut rows = vec![("burst_capture", "Burst Capture (F11, 12 frames)", crate::render::capture::burst_active())];
+    for entry in crate::render::bisect::entries() {
+        rows.push((entry.id, entry.label, entry.enabled));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod wave8_f1_tests {
+    use super::*;
+
+    #[test]
+    fn wave8_truekeys_and_fov_starts_are_registered_and_ready() {
+        for key in [
+            "aim_sensitivity",
+            "scope_sensitivity",
+            "vehicle_sensitivity",
+            "vertical_sensitivity",
+            "zoom_scale",
+            "tk_wheel_sensitivity",
+            "phone_navigation_sensitivity",
+            "tk_map_edge_pan_speed",
+            "tk_map_pan_speed",
+            "tk_map_drag_invert",
+            "tk_map_wheel_invert",
+            "tk_steer_ramp_ms",
+            "tk_walk_scale",
+            "native_first_person",
+            "first_person_vehicle_fov",
+            "third_person_fov",
+            "vehicle_fov",
+            "vehicle_speed_fov",
+        ] {
+            let idx = start(key).unwrap_or_else(|| panic!("missing STARTS entry for {key}"));
+            assert!(super::super::base::ready::start(key), "{key} must be marked ready in base::ready::WORKS");
+            let o = &STARTS[idx];
+            assert!(default_of(o) < o.values.len(), "{key} default_of out of bounds");
+        }
+        assert_eq!(STARTS[start("aim_sensitivity").unwrap()].values[default_of(&STARTS[start("aim_sensitivity").unwrap()])].0, "0.7");
+        assert_eq!(STARTS[start("scope_sensitivity").unwrap()].values[default_of(&STARTS[start("scope_sensitivity").unwrap()])].0, "1");
+        assert_eq!(STARTS[start("vehicle_sensitivity").unwrap()].values[default_of(&STARTS[start("vehicle_sensitivity").unwrap()])].0, "1");
+        assert_eq!(STARTS[start("vertical_sensitivity").unwrap()].values[default_of(&STARTS[start("vertical_sensitivity").unwrap()])].0, "1");
+        assert_eq!(STARTS[start("tk_wheel_sensitivity").unwrap()].values[default_of(&STARTS[start("tk_wheel_sensitivity").unwrap()])].0, "1");
+        assert_eq!(STARTS[start("phone_navigation_sensitivity").unwrap()].values[default_of(&STARTS[start("phone_navigation_sensitivity").unwrap()])].0, "0");
+        assert_eq!(STARTS[start("tk_map_edge_pan_speed").unwrap()].values[default_of(&STARTS[start("tk_map_edge_pan_speed").unwrap()])].0, "450");
+        assert_eq!(STARTS[start("tk_map_pan_speed").unwrap()].values[default_of(&STARTS[start("tk_map_pan_speed").unwrap()])].0, "300");
+        assert_eq!(STARTS[start("tk_steer_ramp_ms").unwrap()].values[default_of(&STARTS[start("tk_steer_ramp_ms").unwrap()])].0, "120");
+        assert_eq!(STARTS[start("tk_walk_scale").unwrap()].values[default_of(&STARTS[start("tk_walk_scale").unwrap()])].0, "0.38");
+    }
+
+    #[test]
+    fn fov_env_tokens_normalize_cleanly() {
+        let nfp = &STARTS[start("native_first_person").unwrap()];
+        assert_eq!(nfp.values[default_of(nfp)].0, "1");
+        assert_eq!(token_of(nfp, "0").as_deref(), Some("0"));
+        assert_eq!(token_of(nfp, "legacy").as_deref(), Some("0"));
+        assert_eq!(token_of(nfp, "1").as_deref(), Some("1"));
+        assert_eq!(token_of(nfp, "native").as_deref(), Some("1"));
+        let fpv = &STARTS[start("first_person_vehicle_fov").unwrap()];
+        assert_eq!(token_of(fpv, "105°").as_deref(), Some("105"));
+        assert_eq!(token_of(fpv, "90deg").as_deref(), Some("90"));
+        assert_eq!(token_of(fpv, "off").as_deref(), Some("0"));
+        let tp = &STARTS[start("third_person_fov").unwrap()];
+        assert_eq!(token_of(tp, "+15°").as_deref(), Some("+15"));
+        assert_eq!(token_of(tp, "15").as_deref(), Some("+15"));
+        assert_eq!(token_of(tp, "90deg").as_deref(), Some("90"));
+        assert_eq!(token_of(tp, "off").as_deref(), Some("0"));
+        let spd = &STARTS[start("vehicle_speed_fov").unwrap()];
+        assert_eq!(token_of(spd, "+6°").as_deref(), Some("6"));
+        assert_eq!(token_of(spd, "0").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn wave13_diagnostics_and_bisect_rows_are_registered_and_live() {
+        assert!(start("burst_capture").is_some());
+        for key in [
+            "water_filter",
+            "fog_filter",
+            "amd_gather_barriers",
+            "local_shadow_guard",
+            "mesh_multidraw",
+            "fg_car_fix",
+            "aniso_all",
+            "bisect_direct_home",
+            "bisect_exact_waits",
+            "bisect_state_elide",
+            "bisect_view_cache",
+            "bisect_depth_twin_elide",
+            "bisect_tier3_table_ring",
+            "bisect_async_compute",
+            "char_graph",
+            "rtao_half",
+            "rtao_full",
+        ] {
+            let idx = start(key).unwrap_or_else(|| panic!("missing STARTS row {key}"));
+            assert!(STARTS[idx].first.is_none(), "{key} is live-only and must not enter start_rows()");
+            assert!(bisect_id_for_row(key).is_some(), "{key} must map to a bisect switch");
+        }
+        assert_eq!(diagnostics_rows().len(), 18);
+    }
 }

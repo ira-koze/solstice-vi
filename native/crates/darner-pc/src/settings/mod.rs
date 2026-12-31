@@ -10,6 +10,7 @@
 mod controller;
 mod file;
 mod shape;
+pub(crate) mod vram_budget;
 
 pub use controller::{bind_pad, keep_macro};
 
@@ -76,13 +77,77 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 // ---- The file and the environment ---------------------------------------------------------------------------------------------------------
 
+/// Normalizes legacy or external `texture_detail` aliases (`"max"`, `"high"`, `"medium"`, `"low"`)
+/// onto canonical `darner-game` choice strings so `settings.ini` never logs warnings.
+pub(crate) fn normalize_texture_detail_alias(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "max" => Some("full"),
+        "high" | "medium" => Some("1 level down"),
+        "low" => Some("2 levels down"),
+        _ => None,
+    }
+}
+
+/// Queries the primary monitor's active physical pixel resolution via `EnumDisplaySettingsW`
+/// (`ENUM_CURRENT_SETTINGS`), falling back safely to `(1920, 1080)` if unavailable.
+pub(crate) fn primary_monitor_resolution() -> (u32, u32) {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: zeroed POD struct with dmSize initialized to its exact byte size.
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    // SAFETY: null lpszDeviceName queries the primary display's active physical mode.
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0;
+    if ok && dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 360 {
+        (dm.dmPelsWidth, dm.dmPelsHeight)
+    } else {
+        (1920, 1080)
+    }
+}
+
+/// Picks the best `SETTINGS["resolution"]` choice fitting inside `monitor` (and optional `cap`),
+/// guaranteeing presets and startup healing NEVER exceed the connected display's physical pixels.
+pub(crate) fn best_resolution_for_monitor(monitor: (u32, u32), cap: Option<(u32, u32)>) -> &'static str {
+    let max_w = cap.map_or(monitor.0, |(cw, _)| monitor.0.min(cw));
+    let max_h = cap.map_or(monitor.1, |(_, ch)| monitor.1.min(ch));
+    let Some(def) = SETTINGS.iter().find(|s| s.key == "resolution") else {
+        return "1920x1080";
+    };
+    // 1. Exact physical resolution match in `SETTINGS["resolution"]`.
+    for c in def.choices {
+        if size_of(c.value) == (max_w, max_h) {
+            return c.text;
+        }
+    }
+    // 2. Largest 16:9 choice that fits inside `(max_w, max_h)` (choices are sorted descending).
+    for c in def.choices {
+        let (w, h) = size_of(c.value);
+        if w <= max_w && h <= max_h && w * 9 == h * 16 {
+            return c.text;
+        }
+    }
+    // 3. Largest choice of any aspect that fits inside `(max_w, max_h)`.
+    for c in def.choices {
+        let (w, h) = size_of(c.value);
+        if w <= max_w && h <= max_h {
+            return c.text;
+        }
+    }
+    "1280x720"
+}
+
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
+    let text = text.trim();
     if text.eq_ignore_ascii_case("default") {
         return Some(None);
     }
-    let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
-    let by_number = || text.parse::<f64>().ok().and_then(|n| of.choices.iter().position(|c| (c.value - n).abs() < 1e-4));
+    let effective = if of.key == "texture_detail" {
+        normalize_texture_detail_alias(text).unwrap_or(text)
+    } else {
+        text
+    };
+    let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(effective));
+    let by_number = || effective.parse::<f64>().ok().and_then(|n| of.choices.iter().position(|c| (c.value - n).abs() < 1e-4));
     by_text.or_else(by_number).map(Some)
 }
 
@@ -242,6 +307,105 @@ fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Res
     write(path, before.as_deref(), &file.text())
 }
 
+/// Atomically persists a batch of `(setting, value)` updates to `settings.ini` in one write.
+fn keep_batch(path: &Path, entries: &[(&'static Setting, &str)]) -> std::io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let _one = one_writes();
+    let before = read(path)?;
+    let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
+    for &(def, value) in entries {
+        file.set(def.key, value, file::section(def.page));
+    }
+    write(path, before.as_deref(), &file.text())
+}
+
+/// Falls back to sibling `menu_style.ini` for `mip_bias` when neither `settings.ini` nor `DARNER_MIP_BIAS` specified it.
+/// (`launch-darner-native.ps1` seeds `mip_bias = auto-soft` in `menu_style.ini`; an explicit `settings.ini` line or env var always wins.)
+fn apply_menu_style_mip_bias(settings_path: &Path, settings_file: &file::File, opts: &mut [Opt]) {
+    if settings_file.entries().any(|e| e.key == "mip_bias") {
+        return;
+    }
+    let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::MipBias) else { return };
+    if o.value().is_some() {
+        return;
+    }
+    let menu_path = settings_path.with_file_name("menu_style.ini");
+    let Ok(Some(text)) = read(&menu_path) else { return };
+    let parsed = file::File::parse(&text);
+    let mut picked = None;
+    for e in parsed.entries() {
+        if e.key.eq_ignore_ascii_case("mip_bias") {
+            match choice(o.def, e.value) {
+                Some(pick) => picked = pick,
+                None => tracing::warn!(
+                    "settings: {} line {}: mip_bias is one of {}, not `{}`",
+                    menu_path.display(),
+                    e.line,
+                    file::values(o.def),
+                    e.value
+                ),
+            }
+        }
+    }
+    if let Some(pick) = picked {
+        o.pick = Some(pick);
+        tracing::info!("settings: mip_bias = {} (from {})", o.def.choices[pick].text, menu_path.display());
+    }
+}
+
+/// Auto-heals legacy `texture_detail` aliases (`max`/`high`/`medium`/`low`) and clamps any
+/// `settings.ini` `resolution` exceeding `monitor` (unless `allow_supersample` is true or fixed by env).
+fn heal_startup_options(
+    file: &file::File,
+    opts: &mut [Opt],
+    monitor: (u32, u32),
+    allow_supersample: bool,
+) -> Vec<(&'static Setting, &'static str)> {
+    let mut heals: Vec<(&'static Setting, &'static str)> = Vec::new();
+
+    // 1. Persist canonical `texture_detail` choice if the file held a legacy alias (`max`, `high`, `medium`, `low`).
+    let mut last_tex_raw: Option<&str> = None;
+    for e in file.entries() {
+        if e.key == "texture_detail" {
+            last_tex_raw = Some(e.value);
+        }
+    }
+    if let Some(raw) = last_tex_raw
+        && let Some(canonical) = normalize_texture_detail_alias(raw)
+        && let Some(o) = opts.iter_mut().find(|o| o.def.key == "texture_detail")
+        && let Some(pick) = choice(o.def, canonical)
+    {
+        o.pick = pick;
+        tracing::info!("settings: normalized texture_detail `{}` -> `{canonical}`", raw.trim());
+        heals.push((o.def, canonical));
+    }
+
+    // 2. Clamp oversized `resolution` in `settings.ini` to the primary monitor's native pixels.
+    if !allow_supersample
+        && let Some(o) = opts.iter_mut().find(|o| o.def.key == "resolution")
+        && o.env.is_none()
+        && let Some(idx) = o.pick
+    {
+        let (rw, rh) = size_of(o.def.choices[idx].value);
+        if rw > monitor.0 || rh > monitor.1 {
+            let clamped = best_resolution_for_monitor(monitor, None);
+            if let Some(new_pick) = choice(o.def, clamped) {
+                o.pick = new_pick;
+                tracing::info!(
+                    "settings: clamped resolution {rw}x{rh} -> {clamped} for {}x{} monitor (set DARNER_ALLOW_SUPERSAMPLE=1 to override)",
+                    monitor.0,
+                    monitor.1
+                );
+                heals.push((o.def, clamped));
+            }
+        }
+    }
+
+    heals
+}
+
 /// Reads the player's settings (a file with every option at its default is written if there is none) and tells everybody of ours. Once, before the
 /// engine is changed.
 pub fn load(path: PathBuf) {
@@ -264,6 +428,14 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     darner_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
+    let allow_supersample = std::env::var("DARNER_ALLOW_SUPERSAMPLE").ok().is_some_and(|v| v.trim() == "1");
+    let heals = heal_startup_options(&file, &mut opts, primary_monitor_resolution(), allow_supersample);
+    if !heals.is_empty() && unread.is_none() {
+        if let Err(e) = keep_batch(&path, &heals) {
+            tracing::warn!("settings: startup heal for {} was not written: {e}", path.display());
+        }
+    }
+    apply_menu_style_mip_bias(&path, &file, &mut opts);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
     if watched_start(&path) {
         crate::render::watch_the_card();
@@ -311,10 +483,11 @@ fn watch(path: &Path) -> PathBuf {
     path.with_file_name("watch-the-card.txt")
 }
 
-/// The card's device is gone: the next starts write down what it is at. (The program ends now.)
+/// The card's device is gone: the very next start writes down what it is at, then clears the marker. (The program ends now.)
 pub(crate) fn watch_next_starts() {
-    /// A card that is lost once in a while is not lost in the very next start.
-    const STARTS: &str = "3";
+    /// Only arm full DRED AutoBreadcrumbs for 1 diagnostic boot after a real device removal
+    /// (Wave 28: 3 starts silently taxed healthy 15k-draw sessions by +5–10 ms GPU / +15 ms CPU).
+    const STARTS: &str = "1";
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
     if let Err(e) = std::fs::write(&path, STARTS) {
         tracing::warn!("settings: the next starts do not know that the card was lost: {e}");
@@ -524,6 +697,228 @@ pub(crate) fn named(key: &str, value: &str) -> Result<Option<usize>, String> {
     pick.ok_or_else(|| format!("no setting is {key} = {value}"))
 }
 
+/// Duration of the transactional `Keep / Revert` safety confirmation countdown.
+pub(crate) const SAFETY_CONFIRM_SECS: u64 = 15;
+
+/// Result of a single atomic [`apply_batch`] commit, carrying exact rollback state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchApplied {
+    /// Previous `(key, pick)` values for every option actually mutated (for instant revert).
+    pub(crate) previous: Vec<(&'static str, Option<usize>)>,
+    /// Number of changed options that apply live (`When::Now` or `When::Reset`).
+    pub(crate) live_changed: usize,
+    /// Keys of changed options that require a restart (`When::Start`).
+    pub(crate) restart_keys: Vec<&'static str>,
+}
+
+/// Applies a batch of `(key, pick)` edits atomically: updates all live options, triggers
+/// at most one batched `hand_over()` flush for engine-block settings, and persists every
+/// changed key in ONE atomic `settings.ini` write.
+pub(crate) fn apply_batch(edits: &[(&'static str, Option<usize>)]) -> Result<BatchApplied, String> {
+    if edits.is_empty() {
+        return Ok(BatchApplied::default());
+    }
+    let (path, applied, to_write): (PathBuf, BatchApplied, Vec<(&'static Setting, &'static str)>) = {
+        let mut guard = state();
+        let s = guard.as_mut().ok_or("there are no settings")?;
+        // Validate every key/pick before mutating anything so failed batches stay clean.
+        for &(key, pick) in edits {
+            let o = s.opts.iter().find(|o| o.def.key == key).ok_or_else(|| format!("nobody knows {key}"))?;
+            if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
+                return Err(format!("{by} in the environment says {key}"));
+            }
+            if pick.is_some_and(|i| i >= o.def.choices.len()) {
+                return Err(format!("{key} has no such choice"));
+            }
+        }
+        let mut applied = BatchApplied::default();
+        let mut to_write: Vec<(&'static Setting, &'static str)> = Vec::new();
+        let mut any_block = false;
+        let mut any_reset = false;
+        for &(key, pick) in edits {
+            let o = s.opts.iter_mut().find(|o| o.def.key == key).expect("validated");
+            if o.pick == pick {
+                continue;
+            }
+            let prev = o.pick;
+            o.pick = pick;
+            let def = o.def;
+            let word = pick.map_or("default", |i| def.choices[i].text);
+            s.turned_off.take_if(|(of, _)| *of == key);
+            tracing::info!("settings: [batch] {key} = {word}");
+            tell(o);
+            if matches!(def.when, When::Start(_)) {
+                applied.restart_keys.push(def.key);
+            } else {
+                applied.live_changed += 1;
+                if def.target.in_block() {
+                    if !s.changed.contains(&def.key) {
+                        s.changed.push(def.key);
+                    }
+                    any_block = true;
+                    if matches!(def.when, When::Reset) {
+                        any_reset = true;
+                    }
+                }
+            }
+            applied.previous.push((def.key, prev));
+            to_write.push((def, word));
+        }
+        if any_reset {
+            *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+        if any_block {
+            CHANGED.store(true, Release);
+        }
+        (s.path.clone(), applied, to_write)
+    };
+    if !to_write.is_empty() {
+        keep_batch(&path, &to_write)
+            .map_err(|e| format!("changes count until the game ends; settings.ini was not updated: {e}"))?;
+    }
+    Ok(applied)
+}
+
+/// Staged F1 graphics edits waiting for explicit `Apply` or `Revert Draft`.
+///
+/// Keeping edits in `PendingDraft` lets players step Left/Right or preview presets with
+/// live predicted VRAM deltas (`± MiB`) without triggering mid-navigation renderer resets
+/// or partial disk writes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingDraft {
+    opts: Vec<(&'static str, Option<usize>)>,
+    starts: Vec<(usize, usize)>,
+    console_series_s: Option<bool>,
+    preset: Option<(usize, &'static str)>,
+}
+
+impl PendingDraft {
+    /// Stages an option edit; removing the draft entry automatically if `pick == current_pick`.
+    pub(crate) fn stage_opt(&mut self, key: &'static str, pick: Option<usize>, current_pick: Option<usize>) {
+        if pick == current_pick {
+            self.opts.retain(|(k, _)| *k != key);
+            return;
+        }
+        if let Some(slot) = self.opts.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = pick;
+        } else {
+            self.opts.push((key, pick));
+        }
+    }
+
+    pub(crate) fn staged_opt(&self, key: &str) -> Option<Option<usize>> {
+        self.opts.iter().find(|(k, _)| *k == key).map(|&(_, p)| p)
+    }
+
+    /// Stages a `STARTS` row edit (used when staging reference presets).
+    pub(crate) fn stage_start(&mut self, idx: usize, val: usize, current_val: usize) {
+        if val == current_val {
+            self.starts.retain(|(i, _)| *i != idx);
+            return;
+        }
+        if let Some(slot) = self.starts.iter_mut().find(|(i, _)| *i == idx) {
+            slot.1 = val;
+        } else {
+            self.starts.push((idx, val));
+        }
+    }
+
+    pub(crate) fn staged_start(&self, idx: usize) -> Option<usize> {
+        self.starts.iter().find(|(i, _)| *i == idx).map(|&(_, v)| v)
+    }
+
+    /// Stages a console profile toggle (`Series S` vs `Series X`).
+    pub(crate) fn stage_console(&mut self, series_s: bool, current_series_s: bool) {
+        self.console_series_s = (series_s != current_series_s).then_some(series_s);
+    }
+
+    pub(crate) fn staged_console(&self) -> Option<bool> {
+        self.console_series_s
+    }
+
+    pub(crate) fn set_preset(&mut self, preset: Option<(usize, &'static str)>) {
+        self.preset = preset;
+    }
+
+    pub(crate) fn preset(&self) -> Option<(usize, &'static str)> {
+        self.preset
+    }
+
+    pub(crate) fn opt_edits(&self) -> &[(&'static str, Option<usize>)] {
+        &self.opts
+    }
+
+    pub(crate) fn start_edits(&self) -> &[(usize, usize)] {
+        &self.starts
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.opts.is_empty() && self.starts.is_empty() && self.console_series_s.is_none()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.opts.len() + self.starts.len() + usize::from(self.console_series_s.is_some())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.opts.clear();
+        self.starts.clear();
+        self.console_series_s = None;
+        self.preset = None;
+    }
+}
+
+/// Active 15-second `Keep / Revert` confirmation state after a transactional batch Apply.
+///
+/// If the player presses Esc / clicks Revert or lets the 15-second timer expire, every
+/// committed option, start row, and console profile is atomically rolled back.
+#[derive(Clone, Debug)]
+pub(crate) struct SafetyConfirm {
+    pub(crate) previous_opts: Vec<(&'static str, Option<usize>)>,
+    pub(crate) previous_starts: Vec<(usize, usize)>,
+    pub(crate) previous_console: Option<bool>,
+    pub(crate) previous_preset: Option<usize>,
+    pub(crate) restart_labels: Vec<String>,
+    pub(crate) started_at: Instant,
+    pub(crate) duration: Duration,
+}
+
+impl SafetyConfirm {
+    pub(crate) fn new(
+        previous_opts: Vec<(&'static str, Option<usize>)>,
+        previous_starts: Vec<(usize, usize)>,
+        previous_console: Option<bool>,
+        previous_preset: Option<usize>,
+        restart_labels: Vec<String>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            previous_opts,
+            previous_starts,
+            previous_console,
+            previous_preset,
+            restart_labels,
+            started_at: now,
+            duration: Duration::from_secs(SAFETY_CONFIRM_SECS),
+        }
+    }
+
+    /// Whole seconds remaining (`0..=15`) rounded up so countdown shows `15s .. 1s`.
+    pub(crate) fn remaining_secs(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed >= self.duration {
+            0
+        } else {
+            let rem = self.duration - elapsed;
+            rem.as_secs() + u64::from(rem.subsec_nanos() > 0)
+        }
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= self.duration
+    }
+}
+
 /// The choice counts, as far as that is possible at once. The file, and the option it is.
 fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), String> {
     let mut guard = state();
@@ -667,6 +1062,141 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     })
 }
 
+/// Live VRAM-headroom controller for `texture_upgrades_a_frame` (`recompdev/tequila` `a58164b5`, GPL-3.0-or-later).
+///
+/// Steps upgrades down `20 -> 10` at 70% VRAM target and `10 -> 5` (stock) at 80% VRAM target (with a 4% hysteresis gap),
+/// preventing mip-streaming ping-pong and system-RAM spillover on 12-16 GB GPUs.
+/// `DARNER_TEX_UPGRADES_STATIC=1` disables dynamic stepping; `DARNER_TITLE_TEX_UPGRADES=1` keeps stock `5` when unset.
+mod tex_upgrades {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    pub(super) const KEY: &str = "texture_upgrades_a_frame";
+
+    /// 12 GB cards report ~11.7 GiB usable; 16 GB cards report ~15.7-16.0 GiB.
+    const MIN_VRAM: u64 = 11 << 30;
+    const AMPLE_VRAM: u64 = 15 << 30;
+    const AMPLE: u8 = 20;
+    const AMPLE_USE: u64 = 70;
+    const CALM: u8 = 10;
+    const CALM_USE: u64 = 80;
+    const GAP: u64 = 4;
+    /// Same short-memory margin as `render::card::SHORT`.
+    const SHORT: u64 = 768 << 20;
+    /// Poll DXGI headroom at most twice a second.
+    const POLL: Duration = Duration::from_millis(500);
+
+    /// Active VRAM ceiling step: `AMPLE` (20), `CALM` (10), or `0` (stock / `own`).
+    static STEP: AtomicU8 = AtomicU8::new(AMPLE);
+    static LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Card {
+        pub(super) dedicated: u64,
+        pub(super) used: u64,
+        pub(super) target: u64,
+        pub(super) short: bool,
+    }
+
+    pub(super) fn target(room: u64) -> u64 {
+        room.saturating_sub((room / 32).max(160 << 20))
+    }
+
+    fn card() -> Card {
+        let [used, room] = crate::render::card_memory_used().unwrap_or_default();
+        Card {
+            dedicated: crate::render::card_memory(),
+            used,
+            target: target(room),
+            short: room > 0 && used.saturating_add(SHORT) > room,
+        }
+    }
+
+    pub(super) fn static_cap() -> bool {
+        static STATIC: OnceLock<bool> = OnceLock::new();
+        *STATIC.get_or_init(|| std::env::var("DARNER_TEX_UPGRADES_STATIC").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn keeps_title() -> bool {
+        static KEEPS: OnceLock<bool> = OnceLock::new();
+        *KEEPS.get_or_init(|| {
+            std::env::var("DARNER_TITLE_TEX_UPGRADES")
+                .or_else(|_| std::env::var("LARP_TITLE_TEX_UPGRADES"))
+                .is_ok_and(|v| v.trim() == "1")
+        })
+    }
+
+    /// Next step given `was` and live VRAM snapshot `card`: drops immediately at the limit, climbs back only past `GAP`.
+    pub(super) fn step(was: u8, card: Card) -> u8 {
+        if card.short || card.target == 0 || card.dedicated < MIN_VRAM {
+            return 0;
+        }
+        let under = |most: u64, held: bool| card.used.saturating_mul(100) < card.target.saturating_mul(if held { most } else { most - GAP });
+        if card.dedicated >= AMPLE_VRAM && under(AMPLE_USE, was >= AMPLE) {
+            AMPLE
+        } else if under(CALM_USE, was >= CALM) {
+            CALM
+        } else {
+            0
+        }
+    }
+
+    /// Effective value for `texture_upgrades_a_frame` given user/preset choice, engine stock `own`, and current VRAM `step`.
+    /// When unset (`None`), raises calm cards up to `step`; when set higher than the live VRAM ceiling (e.g. preset `20`),
+    /// steps down gracefully (`20 -> 10 -> 5`) and restores as VRAM frees up.
+    pub(super) fn effective(key: &str, chosen: Option<f64>, own: f64, is_static: bool, keep_title: bool, step: u8) -> Option<f64> {
+        if key != KEY || is_static {
+            return chosen;
+        }
+        let cap = if step == 0 { own } else { f64::from(step).max(own) };
+        match chosen {
+            None => (!keep_title && cap > own).then_some(cap),
+            Some(v) => Some(if v > cap { cap } else { v }),
+        }
+    }
+
+    /// Applies live VRAM-headroom clamping/raising for `key`.
+    pub(super) fn resolve(key: &str, chosen: Option<f64>, own: f64) -> Option<f64> {
+        effective(key, chosen, own, static_cap(), keeps_title(), STEP.load(Ordering::Relaxed))
+    }
+
+    /// Polls live VRAM headroom at [`POLL`] intervals; returns `true` when the active tier changed and settings should refresh.
+    pub(super) fn turn() -> bool {
+        if static_cap() {
+            return false;
+        }
+        {
+            let mut last = LAST_POLL.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < POLL) {
+                return false;
+            }
+            *last = Some(Instant::now());
+        }
+        let c = card();
+        if c.target == 0 || c.dedicated == 0 {
+            return false;
+        }
+        let was = STEP.load(Ordering::Relaxed);
+        let now = step(was, c);
+        if now != was {
+            STEP.store(now, Ordering::Relaxed);
+            let pct = (c.used.saturating_mul(100)) / c.target.max(1);
+            tracing::info!(
+                "settings: texture_upgrades_a_frame headroom step {} -> {} ({} / {} MiB, {}% of target, short={})",
+                if was == 0 { "stock".into() } else { was.to_string() },
+                if now == 0 { "stock".into() } else { now.to_string() },
+                c.used >> 20,
+                c.target >> 20,
+                pct,
+                c.short,
+            );
+            return true;
+        }
+        false
+    }
+}
+
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
 ///
 /// # Safety
@@ -680,7 +1210,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?));
+            let now = tex_upgrades::resolve(o.def.key, o.value(), own).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -818,7 +1348,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = tex_upgrades::resolve(key, o.value(), own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -843,6 +1373,14 @@ extern "system" fn asked(manager: usize) -> u64 {
                 tracing::info!("settings: restored object_detail_distance = {v} on frame check");
             }
         }
+    }
+    if tex_upgrades::turn()
+        && let Some(s) = state().as_mut()
+    {
+        if !s.changed.contains(&tex_upgrades::KEY) {
+            s.changed.push(tex_upgrades::KEY);
+        }
+        CHANGED.store(true, Release);
     }
     if CHANGED.load(Acquire)
         && crate::render::pictures_given_up() < GIVEN_UP
@@ -1308,5 +1846,212 @@ mod tests {
         world = 1.0;
         assert_eq!(restore_world_lod(&s, &mut world), None);
         assert_eq!(world, 1.0);
+    }
+
+    #[test]
+    fn menu_style_mip_bias_fallback_applies_unless_overridden() {
+        let folder = std::env::temp_dir().join(format!("darner-menu-style-mip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings_path = folder.join("settings.ini");
+        let menu_path = folder.join("menu_style.ini");
+        std::fs::write(&menu_path, "aniso = 16\nmip_bias = auto-soft\n").unwrap();
+
+        // 1. Omitted from settings.ini -> inherits auto-soft from sibling menu_style.ini.
+        let f_empty = file::File::parse("[picture]\nresolution = 1920x1080\n");
+        let mut all = options(&settings_path, &f_empty);
+        opt(&mut all, "mip_bias").env = None;
+        apply_menu_style_mip_bias(&settings_path, &f_empty, &mut all);
+        assert_eq!(opt(&mut all, "mip_bias").value(), Some(darner_game::settings::MIP_AUTO_SOFT));
+
+        // 2. Explicit mip_bias = off or default in settings.ini takes precedence over menu_style.ini.
+        for explicit in ["mip_bias = off\n", "mip_bias = default\n"] {
+            let f_set = file::File::parse(explicit);
+            let mut all = options(&settings_path, &f_set);
+            opt(&mut all, "mip_bias").env = None;
+            apply_menu_style_mip_bias(&settings_path, &f_set, &mut all);
+            assert_ne!(opt(&mut all, "mip_bias").value(), Some(darner_game::settings::MIP_AUTO_SOFT), "{explicit}");
+        }
+
+        // 3. Env override takes precedence over menu_style.ini.
+        let mut all = options(&settings_path, &f_empty);
+        opt(&mut all, "mip_bias").env = Some(-0.5);
+        apply_menu_style_mip_bias(&settings_path, &f_empty, &mut all);
+        assert_eq!(opt(&mut all, "mip_bias").value(), Some(-0.5));
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn tex_upgrades_steps_by_vram_headroom_and_clamps_preset_down() {
+        let bytes = |hundredths: u64| (hundredths << 30) / 100;
+        let calm = |dedicated, used, target| tex_upgrades::Card {
+            dedicated: bytes(dedicated),
+            used: bytes(used),
+            target: bytes(target),
+            short: false,
+        };
+        let steps = |dedicated, target, used: &[u64]| -> Vec<u8> {
+            let mut now = 0;
+            used.iter()
+                .map(|&u| {
+                    now = tex_upgrades::step(now, calm(dedicated, u, target));
+                    now
+                })
+                .collect()
+        };
+        // 8 GB card stays at stock (0); 12 GB caps at 10; 16 GB steps 20 -> 10 -> 0 -> 10 -> 20 with 4% hysteresis.
+        assert_eq!(steps(780, 680, &[0, 200, 500, 680, 0]), [0; 5]);
+        assert_eq!(steps(1170, 1065, &[0, 700, 845, 860, 820, 800]), [10, 10, 10, 0, 0, 10]);
+        assert_eq!(steps(1570, 1453, &[800, 1000, 1100, 1000, 950, 1200, 1120, 1100, 980, 950]), [20, 20, 10, 10, 20, 0, 0, 10, 10, 20]);
+        // Short flag or unknown target drops immediately to stock (0).
+        assert_eq!(tex_upgrades::step(20, tex_upgrades::Card { short: true, ..calm(1570, 100, 1453) }), 0);
+        assert_eq!(tex_upgrades::step(20, tex_upgrades::Card { target: 0, ..calm(1570, 0, 0) }), 0);
+        // Reserve math: 1/32nd of room, at least 160 MiB.
+        assert_eq!(tex_upgrades::target(11 << 30), (11 << 30) - (352 << 20));
+        assert_eq!(tex_upgrades::target(4 << 30), (4 << 30) - (160 << 20));
+        assert_eq!(tex_upgrades::target(0), 0);
+        // Preset `20` steps down cleanly as VRAM tightens and never raises a conservative `2` or `5`.
+        let eff = |chosen, step| tex_upgrades::effective(tex_upgrades::KEY, chosen, 5.0, false, false, step);
+        assert_eq!((eff(Some(20.0), 20), eff(Some(20.0), 10), eff(Some(20.0), 0)), (Some(20.0), Some(10.0), Some(5.0)));
+        assert_eq!((eff(None, 20), eff(None, 10), eff(None, 0)), (Some(20.0), Some(10.0), None));
+        assert_eq!((eff(Some(2.0), 20), eff(Some(5.0), 20)), (Some(2.0), Some(5.0)));
+        // Opt-out switches respected.
+        assert_eq!(tex_upgrades::effective(tex_upgrades::KEY, Some(20.0), 5.0, true, false, 0), Some(20.0));
+        assert_eq!(tex_upgrades::effective(tex_upgrades::KEY, None, 5.0, false, true, 20), None);
+    }
+
+    #[test]
+    fn pending_draft_apply_batch_and_15s_safety_revert_are_atomic() {
+        let folder = std::env::temp_dir().join(format!("darner-draft-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        std::fs::write(&path, "[picture]\nframe_rate = 60\nframe_generation = off\n").unwrap();
+        load(path.clone());
+
+        let pick_of = |key: &str, val: &str| named(key, val).unwrap();
+        let current_pick = |key: &str| {
+            state()
+                .as_ref()
+                .unwrap()
+                .opts
+                .iter()
+                .find(|o| o.def.key == key)
+                .unwrap()
+                .pick
+        };
+
+        // 1. Staging in PendingDraft must NOT touch live state or settings.ini.
+        let mut draft = PendingDraft::default();
+        let orig_fps = current_pick("frame_rate");
+        let orig_fg = current_pick("frame_generation");
+        let orig_sh = current_pick("shadow_cascade_res");
+        let fps_138 = pick_of("frame_rate", "138");
+        let fg_2x = pick_of("frame_generation", "2x");
+        let sh_3072 = pick_of("shadow_cascade_res", "3072");
+
+        draft.stage_opt("frame_rate", fps_138, orig_fps);
+        draft.stage_opt("frame_generation", fg_2x, orig_fg);
+        draft.stage_opt("shadow_cascade_res", sh_3072, orig_sh);
+        assert_eq!(draft.len(), 3);
+        assert_eq!(current_pick("frame_rate"), orig_fps);
+        assert_eq!(current_pick("frame_generation"), orig_fg);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("138"));
+
+        // Reverting a single staged key back to its current pick removes it cleanly.
+        draft.stage_opt("frame_rate", orig_fps, orig_fps);
+        assert_eq!(draft.len(), 2);
+        draft.stage_opt("frame_rate", fps_138, orig_fps);
+        assert_eq!(draft.len(), 3);
+
+        // 2. Single atomic apply_batch writes all keys and classifies live vs restart.
+        let applied = apply_batch(draft.opt_edits()).expect("apply_batch");
+        assert_eq!(applied.live_changed, 2);
+        assert_eq!(applied.restart_keys, vec!["shadow_cascade_res"]);
+        assert_eq!(current_pick("frame_rate"), fps_138);
+        assert_eq!(current_pick("frame_generation"), fg_2x);
+        assert_eq!(current_pick("shadow_cascade_res"), sh_3072);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("frame_rate = 138"), "{text}");
+        assert!(text.contains("frame_generation = 2x"), "{text}");
+        assert!(text.contains("shadow_cascade_res = 3072"), "{text}");
+
+        // 3. 15-second SafetyConfirm countdown & atomic rollback restores exact prior values.
+        let t0 = Instant::now();
+        let confirm = SafetyConfirm::new(
+            applied.previous.clone(),
+            Vec::new(),
+            None,
+            None,
+            vec!["Sun shadow cascade res".into()],
+            t0,
+        );
+        assert_eq!(confirm.remaining_secs(t0), 15);
+        assert!(!confirm.expired(t0 + Duration::from_secs(14)));
+        assert_eq!(confirm.remaining_secs(t0 + Duration::from_secs(14)), 1);
+        assert!(confirm.expired(t0 + Duration::from_secs(15)));
+        assert_eq!(confirm.remaining_secs(t0 + Duration::from_secs(15)), 0);
+
+        // Rollback atomically restores both in-memory state and settings.ini.
+        apply_batch(&confirm.previous_opts).expect("rollback");
+        assert_eq!(current_pick("frame_rate"), orig_fps);
+        assert_eq!(current_pick("frame_generation"), orig_fg);
+        assert_eq!(current_pick("shadow_cascade_res"), orig_sh);
+        let reverted = std::fs::read_to_string(&path).unwrap();
+        assert!(reverted.contains("frame_rate = 60"), "{reverted}");
+        assert!(reverted.contains("frame_generation = off"), "{reverted}");
+        assert!(reverted.contains("shadow_cascade_res = default"), "{reverted}");
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn texture_detail_aliases_normalize_and_startup_clamps_oversized_resolution() {
+        // 1. Legacy texture_detail aliases parse without warning to canonical choices.
+        let td = setting("texture_detail");
+        assert_eq!(choice(td, "max"), choice(td, "full"));
+        assert_eq!(choice(td, "MAX"), choice(td, "full"));
+        assert_eq!(choice(td, "high"), choice(td, "1 level down"));
+        assert_eq!(choice(td, "medium"), choice(td, "1 level down"));
+        assert_eq!(choice(td, "low"), choice(td, "2 levels down"));
+
+        // 2. Monitor resolution matching never exceeds physical monitor dimensions.
+        assert_eq!(best_resolution_for_monitor((1920, 1080), None), "1920x1080");
+        assert_eq!(best_resolution_for_monitor((1920, 1080), Some((2560, 1440))), "1920x1080");
+        assert_eq!(best_resolution_for_monitor((2560, 1440), None), "2560x1440");
+        assert_eq!(best_resolution_for_monitor((2560, 1440), Some((1920, 1080))), "1920x1080");
+        assert_eq!(best_resolution_for_monitor((3840, 2160), None), "3840x2160");
+        assert_eq!(best_resolution_for_monitor((3440, 1440), None), "3440x1440");
+        assert_eq!(best_resolution_for_monitor((1280, 720), Some((1920, 1080))), "1280x720");
+
+        // 3. Startup healing clamps 2560x1440 -> 1920x1080 on a 1080p monitor and heals `max` -> `full`,
+        //    unless `allow_supersample` is true.
+        let raw_ini = "[picture]\nresolution = 2560x1440\ntexture_detail = max\n";
+        let parsed = file::File::parse(raw_ini);
+        let mut loaded = opts(raw_ini);
+        let heals = heal_startup_options(&parsed, &mut loaded, (1920, 1080), false);
+        assert_eq!(heals.len(), 2);
+        assert_eq!(opt(&mut loaded, "resolution").value(), Some(size(1920, 1080)));
+        assert_eq!(opt(&mut loaded, "texture_detail").value(), Some(0.0));
+
+        // With `allow_supersample = true`, 2560x1440 is preserved while `texture_detail = max` still heals.
+        let mut loaded_ss = opts(raw_ini);
+        let heals_ss = heal_startup_options(&parsed, &mut loaded_ss, (1920, 1080), true);
+        assert_eq!(heals_ss.len(), 1);
+        assert_eq!(heals_ss[0].1, "full");
+        assert_eq!(opt(&mut loaded_ss, "resolution").value(), Some(size(2560, 1440)));
+
+        // End-to-end file writeback check via `keep_batch`.
+        let folder = std::env::temp_dir().join(format!("darner-w262-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        std::fs::write(&path, raw_ini).unwrap();
+        keep_batch(&path, &heals).unwrap();
+        let healed_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(healed_disk.contains("resolution = 1920x1080"), "{healed_disk}");
+        assert!(healed_disk.contains("texture_detail = full"), "{healed_disk}");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

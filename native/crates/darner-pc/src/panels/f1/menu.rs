@@ -152,12 +152,30 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
+/// Safe opt-in key for Wave 24D+ Fast Simulation: legacy `fast_simulation = 1` entries
+/// persisted in `menu_style.ini` by earlier presets are ignored so Fast Simulation defaults
+/// OFF unless explicitly opted in or forced via `DARNER_FAST_SIMULATION`.
+const FAST_SIM_V2_KEY: &str = "fast_simulation_v2";
+
+/// Resolves whether Fast Simulation should be enabled from persisted `menu_style.ini` values.
+/// Only `fast_simulation_v2 = 1` enables it; legacy `fast_simulation = 1` is ignored.
+fn resolve_fast_simulation_preference(vals: &std::collections::BTreeMap<String, String>) -> bool {
+    vals.get(FAST_SIM_V2_KEY).is_some_and(|v| v.trim() == "1")
+}
+
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     let mut v = values(s);
+    let actual_key = if key == "fast_simulation" {
+        // Migrate explicit toggles onto `fast_simulation_v2` and clear any stale legacy key.
+        v.remove("fast_simulation");
+        FAST_SIM_V2_KEY
+    } else {
+        key
+    };
     match to {
-        Some(to) => v.insert(key.to_owned(), to.to_owned()),
-        None => v.remove(key),
+        Some(to) => v.insert(actual_key.to_owned(), to.to_owned()),
+        None => v.remove(actual_key),
     };
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
@@ -407,6 +425,20 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         // Expert mode stays as it was left, across restarts.
         if value(s, "expert_mode").is_some_and(|v| v.trim() == "1") {
             s.menu.look.expert = true;
+        }
+        // Wave 24D: Fast Simulation defaults OFF; ignore legacy `fast_simulation=1` from earlier presets
+        // and only restore explicit opt-in via `fast_simulation_v2=1` (unless overridden by `DARNER_FAST_SIMULATION`).
+        if !crate::engine::jobs::fast_simulation_env_fixed() {
+            let vals = values(s);
+            let on = resolve_fast_simulation_preference(&vals);
+            if !on && vals.get("fast_simulation").is_some_and(|v| v.trim() == "1") {
+                tracing::info!(
+                    "settings       menu: ignoring legacy fast_simulation=1 (defaults OFF; re-enable in F1 or DARNER_FAST_SIMULATION=1)"
+                );
+            }
+            if on {
+                crate::engine::jobs::set_fast_simulation(true);
+            }
         }
     }
     s.menu.last_pad_buttons = pad_buttons;
@@ -658,8 +690,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let mask = if typing { !(PREV_PAGE | NEXT_PAGE | RESET | RESET_ALL | BACK) } else { !0 };
     let pressed = held & mask & !s.menu.held;
     s.menu.held = held;
-    // The live card beside the values (fps, the card's memory) is read again every second.
+    // The live card beside the values (fps, the card's memory) is read again every second,
+    // and any active 15-second transactional Keep/Revert safety countdown ticks down live.
     if s.menu.open && s.menu.look.live_at.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {
+        super::look::tick_safety(s, now);
         super::look::studio::tick(s);
         s.menu.look.live_at = Some(now);
         show(s);
@@ -831,4 +865,27 @@ fn show(s: &State) {
 /// Changes keyboard driving, which counts from the next start on.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     s.menu.note = mouse::set_keyboard_driving(on).err().map(|e| e.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_simulation_defaults_off_and_ignores_legacy_key() {
+        let mut vals = std::collections::BTreeMap::new();
+        assert!(!resolve_fast_simulation_preference(&vals), "empty config must default OFF");
+
+        vals.insert("fast_simulation".to_owned(), "1".to_owned());
+        assert!(
+            !resolve_fast_simulation_preference(&vals),
+            "legacy fast_simulation=1 from earlier presets must be ignored"
+        );
+
+        vals.insert(FAST_SIM_V2_KEY.to_owned(), "0".to_owned());
+        assert!(!resolve_fast_simulation_preference(&vals), "explicit v2=0 must stay OFF");
+
+        vals.insert(FAST_SIM_V2_KEY.to_owned(), "1".to_owned());
+        assert!(resolve_fast_simulation_preference(&vals), "explicit v2=1 opt-in must enable");
+    }
 }

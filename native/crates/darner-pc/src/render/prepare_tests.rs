@@ -59,6 +59,18 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
 }
 
 #[test]
+fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
+    const MIB: u64 = 1 << 20;
+    assert!(windows_cache_healthy(0, 0));
+    assert!(windows_cache_healthy(10 * MIB, 511 * MIB));
+    assert!(!windows_cache_healthy(298 * MIB, 3715 * MIB));
+    assert!(windows_cache_healthy(1500 * MIB, 3715 * MIB));
+    let code = 4000 * MIB;
+    assert!(windows_cache_healthy(code / 4, code));
+    assert!(!windows_cache_healthy(code / 4 - 1, code));
+}
+
+#[test]
 fn both_see_the_same_sheet() {
     let one = Shared::new().unwrap();
     // (The other process has a handle of its own for the same memory.)
@@ -184,7 +196,8 @@ fn without_a_list_the_compute_programs_are_compiled() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Some pipelines of the engine's own list, as a list of its own.
+/// Some pipelines of the engine's own list, as a list of its own; returns the expanded `Wanted` PSO count
+/// (including `(p, true)` `of_the_world` quad variants emitted by [`in_order`]).
 fn some_of(list: &Path, every: usize, most: usize, to: &Path) -> usize {
     let have = std::fs::read(list).unwrap();
     let mut rest = &have[8..];
@@ -198,7 +211,7 @@ fn some_of(list: &Path, every: usize, most: usize, to: &Path) -> usize {
         (rest, n) = (more, n + 1);
     }
     std::fs::write(to, out).unwrap();
-    taken
+    in_order(created::pipelines(to).unwrap(), Vec::new()).len()
 }
 
 /// Both sides, with the game's own programs and the card: the other process compiles what is missing, says how far it is, ends when nobody wants to wait

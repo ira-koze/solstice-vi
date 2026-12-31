@@ -303,19 +303,19 @@ fn is_depth(format: u32, whole: bool) -> bool {
 }
 
 /// A texture at an entry.
-struct Seen {
+pub(crate) struct Seen {
     slot: u32,
     object: usize,
-    tex: Arc<Tex>,
+    pub(crate) tex: Arc<Tex>,
     words: Option<[u32; 10]>,
 }
 
 impl Seen {
-    fn size(&self) -> [u32; 2] {
+    pub(crate) fn size(&self) -> [u32; 2] {
         [self.tex.title.width as u32, self.tex.title.height]
     }
     /// It is the depth of a depth texture, not its stencil.
-    fn shows_depth(&self, whole: bool) -> bool {
+    pub(crate) fn shows_depth(&self, whole: bool) -> bool {
         let t = &self.tex.title;
         is_depth(t.format, whole) && !t.volume() && t.samples == 1 && self.tex.view(self.words.as_ref(), false).is_some_and(|(w, part)| part.plane == 0 && w[1] == 4)
     }
@@ -333,7 +333,7 @@ impl Recorder {
     ///
     /// # Safety
     /// Behind [`Recorder::arguments`] for it.
-    unsafe fn seen(&mut self, n: usize, roots: &Roots, (param, entry): Place) -> Option<Seen> {
+    pub(crate) unsafe fn seen(&mut self, n: usize, roots: &Roots, (param, entry): Place) -> Option<Seen> {
         let i = roots.table_at(param)?;
         // SAFETY: the caller's: the records are bound now.
         let (slot, says) = unsafe {
@@ -355,16 +355,18 @@ impl Recorder {
         Some(Seen { slot, object, tex: self.r.textures.get(object)?, words })
     }
 
-    /// The first texture a program reads (two dimensions, no whole numbers) that `fits`.
+    /// The first texture a program reads (two dimensions, no whole numbers) that `fits`; else the first that does of what it takes from the heap by
+    /// its number alone. Programs of ours without a form with registers take all their textures so, and only `fits` tells what those are.
+    /// (Ported from Darner `5ae6208`, Issue #1228 — fixes AMD RT-off light estimate depth lookup.)
     ///
     /// # Safety
     /// As [`Self::seen`].
-    unsafe fn read_by(&mut self, n: usize, roots: &Roots, plan: &Plan, fits: impl Fn(&Seen) -> bool) -> Option<Seen> {
+    pub(crate) unsafe fn read_by(&mut self, n: usize, roots: &Roots, plan: &Plan, fits: impl Fn(&Seen) -> bool) -> Option<Seen> {
         const FLAT: u8 = 2;
-        let views = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).filter(|(_, v)| v.shape == FLAT);
-        for (_, v) in views {
+        let views = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).filter(|(_, v)| v.shape == FLAT).map(|(_, v)| (v.slot, v.entry));
+        for place in views.chain(plan.slot_entries.iter().copied()) {
             // SAFETY: the caller's.
-            if let Some(seen) = unsafe { self.seen(n, roots, (v.slot, v.entry)) }.filter(&fits) {
+            if let Some(seen) = unsafe { self.seen(n, roots, place) }.filter(&fits) {
                 return Some(seen);
             }
         }
@@ -428,7 +430,7 @@ impl Recorder {
     }
 
     /// The pipeline and the arguments of one kind are set anew for the engine's next work.
-    fn forget_state(&mut self, n: usize) {
+    pub(crate) fn forget_state(&mut self, n: usize) {
         self.state = 0;
         self.sets[n].anew(0);
     }
@@ -577,6 +579,9 @@ impl Recorder {
         if to.id == from.id || (to.title.width, to.title.height) != (from.title.width, from.title.height) || !flat(&to) || !flat(&from) {
             r.why("mirror light: the lit picture and the colours do not match");
             return false;
+        }
+        if let Some(touch) = self.touch() {
+            touch.ours = true;
         }
         let Some((p, pipeline)) = self.passes().and_then(|p| Some((p, p.mirror(&r.device, format)?))) else { return false };
         let slot = self.ring_slots(1);

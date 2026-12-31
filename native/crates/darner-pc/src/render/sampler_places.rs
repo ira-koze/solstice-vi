@@ -51,6 +51,82 @@ const ORDER: [Words; 27] = [
     [0x15, 2, 2, 2, 0, 1, 1, 0, 0, TWELVE],
     [0x00, 3, 3, 1, 0, 1, 1, 0, 0, TWELVE],
 ];
+/// First `SamplerDescriptorHeap` slot reserved for immediate console samplers under `DARNER_UNIFIED_BINDLESS=1`
+/// (64 slots `1984..2048` at the top of D3D12's 2,048-slot sampler heap; matches `darner_shader::emit::UNIFIED_STATIC_SAMPLER_BASE`).
+pub(crate) const UNIFIED_STATIC_SAMPLER_BASE: u32 = 1984;
+pub(crate) const UNIFIED_STATIC_SAMPLER_SLOTS: u32 = 64;
+
+/// Deterministic frequency-sorted global palette of all 27 unique immediate console samplers across all 38,088 retail
+/// GTA VI 1.0.2.1 shaders (matches `darner_shader::emit::UNIFIED_STATIC_SAMPLERS` bit-for-bit, uploaded once at
+/// `SamplerDescriptorHeap[UNIFIED_STATIC_SAMPLER_BASE + i]`).
+pub(crate) const UNIFIED_PALETTE: [Words; 27] = [
+    [0x15, 3, 3, 3, 0, 1, 1, 0, 0, TWELVE],           // [0]  (7432)
+    [0x15, 1, 1, 1, 0, 1, 1, 0, 0, TWELVE],           // [1]  (6466)
+    [0x14, 3, 3, 3, 0, 1, 1, 0, 0, TWELVE],           // [2]  (6260)
+    [0x00, 3, 3, 3, 0, 1, 1, 0, 0, TWELVE],           // [3]  (5698)
+    [0x15, 4, 4, 4, 0, 1, 1, 0, 0, TWELVE],           // [4]  (4001)
+    [0x95, 3, 3, 3, 0, 1, 4, 0, 0, TWELVE],           // [5]  (3819)
+    [0x00, 1, 1, 1, 0, 1, 1, 0, 0, TWELVE],           // [6]  (3815)
+    [0x95, 4, 4, 3, 0, 1, 4, 2, 0, TWELVE],           // [7]  (2888)
+    [0x15, 4, 4, 3, 0, 1, 1, 2, 0, TWELVE],           // [8]  (2760)
+    [0x14, 1, 1, 1, 0, 1, 1, 0, 0, TWELVE],           // [9]  (2231)
+    [0x55, 1, 1, 1, 0, 4, 1, 0, 0, TWELVE],           // [10] (478)
+    [0x00, 4, 4, 4, 0, 1, 1, 0, 0, TWELVE],           // [11] (245)
+    [0x15, 3, 1, 1, 0, 1, 1, 0, 0, TWELVE],           // [12] (170)
+    [0x55, 4, 4, 4, 0, 4, 1, 0, 0, TWELVE],           // [13] (94)
+    [0x14, 1, 1, 4, 0, 1, 1, 0, 0, TWELVE],           // [14] (66)
+    [0x55, 1, 1, 1, 0xbfc0_0000, 2, 1, 0, 0, TWELVE], // [15] (44) bias -1.5
+    [0x14, 4, 4, 4, 0, 1, 1, 0, 0, TWELVE],           // [16] (36)
+    [0x55, 3, 3, 3, 0, 4, 1, 0, 0, TWELVE],           // [17] (33)
+    [0x55, 3, 3, 3, 0, 8, 1, 0, 0, TWELVE],           // [18] (27)
+    [0x15, 1, 1, 1, 0xbf00_0000, 1, 1, 0, 0, TWELVE], // [19] (11) bias -0.5
+    [0x15, 4, 4, 4, 0, 1, 1, 2, 0, TWELVE],           // [20] (10)
+    [0x15, 3, 4, 1, 0, 1, 1, 0, 0, TWELVE],           // [21] (8)
+    [0x15, 2, 2, 2, 0, 1, 1, 0, 0, TWELVE],           // [22] (4)
+    [0x00, 3, 3, 1, 0, 1, 1, 0, 0, TWELVE],           // [23] (2)
+    [0x15, 4, 4, 1, 0, 1, 1, 0, 0, TWELVE],           // [24] (2)
+    [0x00, 4, 4, 1, 0, 1, 1, 0, 0, TWELVE],           // [25] (1)
+    [0x15, 3, 3, 1, 0, 1, 1, 0, 0, TWELVE],           // [26] (1)
+];
+
+/// Converts a static-sampler word record into a D3D12 dynamic sampler descriptor for `SamplerDescriptorHeap[1984..]`.
+pub(crate) fn unified_sampler_desc(&[filter, u, v, w, bias, aniso, comparison, border, min_lod, max_lod]: &Words) -> D3D12_SAMPLER_DESC {
+    let border_color = match border {
+        1 => [0.0, 0.0, 0.0, 1.0],
+        2 => [1.0, 1.0, 1.0, 1.0],
+        _ => [0.0, 0.0, 0.0, 0.0],
+    };
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(u as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(v as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(w as i32),
+        MipLODBias: f32::from_bits(bias),
+        MaxAnisotropy: aniso,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(comparison as i32),
+        BorderColor: border_color,
+        MinLOD: f32::from_bits(min_lod),
+        MaxLOD: f32::from_bits(max_lod),
+    }
+}
+
+/// Populates slots `UNIFIED_STATIC_SAMPLER_BASE..UNIFIED_STATIC_SAMPLER_BASE + 27` once at device init.
+pub(crate) fn populate_unified(mut write: impl FnMut(u32, &D3D12_SAMPLER_DESC)) {
+    for (i, w) in UNIFIED_PALETTE.iter().enumerate() {
+        let desc = unified_sampler_desc(w);
+        write(UNIFIED_STATIC_SAMPLER_BASE + i as u32, &desc);
+    }
+}
+
+/// Expected probe readback values for [`UNIFIED_PALETTE`] on the 2x2 `[[0, 1], [1, 1]]` texture at `(0.5, 0.0)` (`cmp = 0.5`).
+#[cfg(test)]
+pub(super) fn unified_expected_reads() -> [f32; 27] {
+    std::array::from_fn(|i| {
+        let pos = ORDER.iter().position(|o| o == &UNIFIED_PALETTE[i]).expect("palette entry in ORDER");
+        READS[pos]
+    })
+}
+
 /// 12.0
 const TWELVE: u32 = 0x4140_0000;
 /// What each of them reads between the two texels 0 and 1 of the first row, at the upper edge, of a texture whose second row is 1 and 1. (One texel: 1.
@@ -312,6 +388,34 @@ mod tests {
         let of = |max_lod| StaticSampler { filter: 0x15, address: [3; 3], lod_bias: 0.0, max_anisotropy: 1, comparison: 1, border: 0, min_lod: 0.0, max_lod };
         assert!(lasting(&[]) && lasting(&[of(12.0), of(12.0)]));
         assert!(!lasting(&[of(12.0), of(11.0)]));
+    }
+
+    #[test]
+    fn wave19_unified_palette_matches_order_and_heap_bounds() {
+        assert_eq!(UNIFIED_STATIC_SAMPLER_BASE, 1984);
+        assert_eq!(UNIFIED_PALETTE.len(), ORDER.len());
+        assert!(UNIFIED_STATIC_SAMPLER_BASE + UNIFIED_PALETTE.len() as u32 <= 2048);
+        assert!(UNIFIED_PALETTE.len() as u32 <= UNIFIED_STATIC_SAMPLER_SLOTS);
+        // Exact bijection with `ORDER` and zero duplicates.
+        for (i, w) in UNIFIED_PALETTE.iter().enumerate() {
+            assert!(!UNIFIED_PALETTE[..i].contains(w), "duplicate unified sampler at {i}");
+            assert!(ORDER.contains(w), "unified sampler {i} missing from ORDER: {w:x?}");
+        }
+        for (i, w) in ORDER.iter().enumerate() {
+            assert!(UNIFIED_PALETTE.contains(w), "ORDER[{i}] missing from UNIFIED_PALETTE: {w:x?}");
+        }
+        // Verify border color + float LOD bias decoding on key entries (`[7]` white border, `[15]` -1.5, `[19]` -0.5).
+        let mut seen = Vec::new();
+        populate_unified(|slot, desc| seen.push((slot, *desc)));
+        assert_eq!(seen.len(), 27);
+        assert_eq!(seen[0].0, 1984);
+        assert_eq!(seen[26].0, 2010);
+        assert_eq!(seen[7].1.BorderColor, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(seen[7].1.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        assert_eq!(seen[15].1.MipLODBias, -1.5);
+        assert_eq!(seen[15].1.MaxAnisotropy, 2);
+        assert_eq!(seen[19].1.MipLODBias, -0.5);
+        assert_eq!(seen[0].1.MaxLOD, 12.0);
     }
 
     #[test]

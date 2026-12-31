@@ -424,17 +424,11 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
     if !asks_help {
         agility::ask_for_upload_heaps();
     }
-    // The compiled replacement shaders this exe carries, written out outside
-    // the build tree (SAFETY: still no other thread).
-    let bundled = if asks_help { None } else { unsafe { bundled_shaders::ensure() } };
     darner_core::logging::init();
     match &play_log {
         Some(Ok(log)) => println!("log            {}", log.display()),
         Some(Err(why)) => println!("log            no play log: {why}"),
         None => {}
-    }
-    if let Some(line) = bundled {
-        println!("shaders        {line}");
     }
     for line in &folder_lines {
         println!("folders        {line}");
@@ -458,6 +452,14 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
                 }
             }
         }
+    }
+    // Deferred past the native launch path: classic replacement shaders are only read by the
+    // classic runner / preload / translate paths, saving ~2.4 s on native warm starts.
+    // SAFETY: still single-threaded before any worker or Tracy thread is spawned.
+    if !asks_help
+        && let Some(line) = unsafe { bundled_shaders::ensure() }
+    {
+        println!("shaders        {line}");
     }
     darner_tracy::thread_name("darner-main");
     darner_tracy::wait_for_profiler();

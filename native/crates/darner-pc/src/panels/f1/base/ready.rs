@@ -9,7 +9,10 @@ use super::super::look::Item;
 use super::super::{State, extra, lighting};
 
 /// What the rows of Darner's own controls say while TrueKeys has the keyboard and the mouse.
-const TRUEKEYS: &str = "This is for Darner's own controls. TrueKeys has the keyboard and mouse now: its keys and options are in truekeys.ini.";
+const TRUEKEYS: &str = "This is for Solstice's built-in controls. TrueKeys has the keyboard and mouse now: its keys and options are in truekeys.ini.";
+
+/// What the rows of TrueKeys's own mouse tunables say while Darner's own controls are active.
+const DARNER_CONTROLS: &str = "This setting is for TrueKeys (the default PC controls). Switch PC controls back to TrueKeys to use it.";
 
 /// Such a row.
 fn of_darners_controls(item: Item) -> bool {
@@ -24,15 +27,77 @@ fn of_darners_controls(item: Item) -> bool {
     }
 }
 
-/// Whether the menu leaves the row out unless somebody looks for it: with TrueKeys, those of Darner's own controls.
+/// TrueKeys-specific `[mouse]` rows hidden when the player chose Darner's fallback controls.
+fn of_truekeys_controls(item: Item) -> bool {
+    matches!(
+        item,
+        Item::Start(i) if matches!(
+            extra::STARTS[i].key,
+            "aim_sensitivity"
+                | "scope_sensitivity"
+                | "vehicle_sensitivity"
+                | "vertical_sensitivity"
+                | "zoom_scale"
+                | "tk_wheel_sensitivity"
+                | "phone_navigation_sensitivity"
+                | "tk_map_edge_pan_speed"
+                | "tk_map_pan_speed"
+                | "tk_map_drag_invert"
+                | "tk_map_wheel_invert"
+                | "tk_steer_ramp_ms"
+                | "tk_walk_scale"
+        )
+    )
+}
+
+/// Whether the menu leaves the row out unless somebody looks for it: with TrueKeys, those of Darner's own controls (and vice versa).
 pub(in crate::panels::f1) fn left_out(item: Item) -> bool {
-    darner_input::truekeys::on() && of_darners_controls(item)
+    if darner_input::truekeys::on() {
+        of_darners_controls(item)
+    } else {
+        of_truekeys_controls(item)
+    }
 }
 
 /// Rows of the menu's own file that do what they say here: the menu's own, the figures of F9, and the mouse's.
-const WORKS: &[&str] =
-    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "picture_preset", "graphics_preset", "sensitivity", "invert_y", "vehicle_auto_center", "cutscene_gate", "cutscene_bars", "view_notice", "lt_strength", "rt_strength",
-      "strength_step", "trigger_vibration_strength", "engine", "preload_workers"];
+const WORKS: &[&str] = &[
+    "perf_overlay",
+    "panel_shown",
+    "menu_layout",
+    "menu_graphs",
+    "picture_preset",
+    "graphics_preset",
+    "sensitivity",
+    "aim_sensitivity",
+    "scope_sensitivity",
+    "vehicle_sensitivity",
+    "vertical_sensitivity",
+    "zoom_scale",
+    "tk_wheel_sensitivity",
+    "phone_navigation_sensitivity",
+    "tk_map_edge_pan_speed",
+    "tk_map_pan_speed",
+    "tk_map_drag_invert",
+    "tk_map_wheel_invert",
+    "tk_steer_ramp_ms",
+    "tk_walk_scale",
+    "invert_y",
+    "vehicle_auto_center",
+    "native_first_person",
+    "first_person_vehicle_fov",
+    "third_person_fov",
+    "vehicle_fov",
+    "vehicle_speed_fov",
+    "cutscene_gate",
+    "cutscene_bars",
+    "view_notice",
+    "lt_strength",
+    "rt_strength",
+    "strength_step",
+    "trigger_vibration_strength",
+    "engine",
+    "preload_workers",
+];
 
 /// Rows whose question this program does not have: what it always does.
 const ALWAYS: &[(&str, &str)] = &[
@@ -68,7 +133,7 @@ fn why(row: &str) -> &'static str {
 /// nothing.
 pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static str> {
     if left_out(item) {
-        return Some(TRUEKEYS);
+        return Some(if darner_input::truekeys::on() { TRUEKEYS } else { DARNER_CONTROLS });
     }
     let ready = match item {
         Item::Opt(o) if !s.opts[o].ready => return Some(of_option(s.opts[o].def.key)),

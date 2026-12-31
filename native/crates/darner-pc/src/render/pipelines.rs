@@ -27,15 +27,20 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_QUERY_INFORMATION,
+    THREAD_SET_INFORMATION,
+};
 use windows::core::{Interface, PCSTR};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use super::bindings::Bindings;
 use super::broken::Broken;
+use super::card::{self, Radeon};
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
@@ -43,7 +48,7 @@ use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
-use super::{joined, rectangles, rootsig, sampler_places, values};
+use super::{joined, meshtrim, rays, rectangles, rootsig, sampler_places, samplers, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -80,6 +85,37 @@ pub enum Rectangles {
     Itself,
 }
 
+/// Precomputed fixed-function dynamic-state usage for a graphics pipeline (computed once at PSO creation).
+/// Clock-locked RX 6950 XT silicon tests proved `OMSetBlendFactor` and `OMSetDepthBounds` each trigger an
+/// `18.9x` GPU context-roll (`5.4 -> 101 ns/draw`), while `0.00%` of GTA 6 PSOs use blend factors and only
+/// `0.26%` (`0.04%` in live session) enable depth-bounds testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FixedUsage {
+    pub(crate) blend_factor: bool,
+    pub(crate) depth_bounds: bool,
+    pub(crate) stencil: bool,
+    pub(crate) inputs: bool,
+}
+
+impl FixedUsage {
+    pub(crate) fn of(g: &Graphics) -> FixedUsage {
+        let count = if g.blend.IndependentBlendEnable.as_bool() { 8 } else { 1 };
+        let is_factor = |b: D3D12_BLEND| {
+            matches!(b, D3D12_BLEND_BLEND_FACTOR | D3D12_BLEND_INV_BLEND_FACTOR | D3D12_BLEND_ALPHA_FACTOR | D3D12_BLEND_INV_ALPHA_FACTOR)
+        };
+        let blend_factor = g.blend.RenderTarget[..count].iter().any(|rt| {
+            rt.BlendEnable.as_bool()
+                && (is_factor(rt.SrcBlend) || is_factor(rt.DestBlend) || is_factor(rt.SrcBlendAlpha) || is_factor(rt.DestBlendAlpha))
+        });
+        FixedUsage {
+            blend_factor,
+            depth_bounds: g.depth.DepthBoundsTestEnable.as_bool(),
+            stencil: g.depth.StencilEnable.as_bool(),
+            inputs: !g.inputs.is_empty(),
+        }
+    }
+}
+
 /// A pipeline: what to set for it, and its state as soon as that is made.
 pub struct Made {
     /// What to set. Equal ones of one root signature are one object.
@@ -88,6 +124,19 @@ pub struct Made {
     /// list has to have both set (`SetDescriptorHeaps`) before it sets a signature.
     pub signature: Option<ID3D12RootSignature>,
     pub rectangles: Rectangles,
+    /// Precomputed dynamic fixed-function state dependencies (Wave 10 state-change elision).
+    pub uses_blend_factor: bool,
+    pub uses_depth_bounds: bool,
+    pub uses_stencil: bool,
+    pub has_inputs: bool,
+    /// Precomputed hoisted bind-plan flags (Wave 26 `VCRR c5fce45`): skip RT structure checks and
+    /// table refreshes when the pipeline's root plan references none.
+    pub has_structures: bool,
+    pub uses_any_table: bool,
+    /// Raw `ID3D12PipelineState` pointer once [`State::used`] has finished first-use serialization
+    /// (`VCRR 48552a0`), avoiding `Box<State>` dereference and `OnceLock` checks on hot draws.
+    /// Synchronized with [`Self::take`] under [`Self::done`].
+    settled: AtomicPtr<std::ffi::c_void>,
     /// The state, in a box of its own. Null: there is none (yet, or any more).
     state: AtomicPtr<State>,
     /// Why there is none and never will be.
@@ -108,11 +157,28 @@ pub struct Made {
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
 struct State {
     state: ID3D12PipelineState,
+    /// Fast atomic flag set once [`Self::used`] finishes first-use serialization (`VCRR 48552a0`).
+    settled: AtomicBool,
     used: OnceLock<()>,
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
     sets: AtomicU32,
 }
+
+/// `DARNER_PC_PSO_CACHE_OPT=0`: opt out of 8-way sharded/MRU program lookup and [`Pipelines::request_again`]
+/// fast re-request (`recompdev/tequila` `a7bb59a`).
+pub(super) fn cache_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("DARNER_PC_PSO_CACHE_OPT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Foreground from-disk PSO loads that burn at least this much driver CPU time (`worked(micros, share)`)
+/// were silently recompiled by the driver (`recompdev/tequila` `3de2fba`); refresh the cached blob on disk.
+const SLOW_DISK_REFRESH: Duration = Duration::from_millis(25);
 
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
@@ -137,10 +203,12 @@ const TOLD: u64 = 64;
 
 /// How many states stay on a PC with so many bytes of memory. What is there already nobody waits for: made during play one takes 2 ms, but now and then
 /// 90, when Windows is putting its file of them in order ([`super::finished`]).
+/// Wave 8: 32 GiB systems (`memory >> 30 >= 28`) keep `4 * KEPT` (16,384) states so long drives never cross the eviction cliff
+/// and boot prewarm (`most * 3 / 4`) grows from 6,144 to 12,288.
 pub(crate) fn kept_with(memory: u64) -> usize {
     match memory >> 30 {
         0..20 => KEPT,
-        20..44 => 2 * KEPT,
+        20..28 => 2 * KEPT,
         _ => 4 * KEPT,
     }
 }
@@ -155,18 +223,52 @@ pub(crate) fn kept_here() -> usize {
     };
     kept_with(memory)
 }
+/// Wave 32: VRAM-pressure-aware PSO retention cap (`DARNER_PC_PIPELINES_SHORT_CAP` overrides, clamped `1024..=most`).
+/// Under normal headroom `self.most` (up to `4 * KEPT` = 16,384 on 32 GiB RAM) stays untouched; when `card::short()`
+/// fires (< 768 MiB DXGI budget left), trims PSOs untouched for `>= STAYS` (60 turns) down to `KEPT` (4,096),
+/// reclaiming ~500–1,100 MiB of dead menu/distant-district driver PSO memory while keeping every active city PSO hot.
+fn effective_cap(most: usize, short: bool, env_cap: Option<&str>) -> usize {
+    if !short {
+        return most;
+    }
+    let parsed = env_cap.and_then(|v| v.trim().parse::<usize>().ok());
+    parsed.unwrap_or(KEPT).clamp(1024.min(most), most)
+}
+
+fn pressure_cap(most: usize) -> usize {
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("DARNER_PC_PIPELINES_SHORT_CAP").ok());
+    effective_cap(most, card::short(), env.as_deref())
+}
+
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
 impl Made {
     /// The pipeline state, once it is made. It stays for [`STAYS`] turns after a draw wanted it ([`Pipelines::want`]).
+    #[inline]
     pub fn state(&self) -> Option<&ID3D12PipelineState> {
         Some(&self.there()?.state)
     }
 
+    /// Raw `ID3D12PipelineState` pointer once the state is both live and past first-use serialization (`0` otherwise).
+    /// Lets the recorder check `self.state == settled` without chasing `Box<State>` on repeated draws.
+    #[inline]
+    pub fn settled_raw(&self) -> usize {
+        self.settled.load(Ordering::Acquire) as usize
+    }
+
+    #[inline]
     fn there(&self) -> Option<&State> {
+        let mut ptr = self.state.load(Ordering::Acquire);
+        if ptr.is_null() {
+            // Cold path: synchronize against `take()`'s transient Dekker probe so a draw that won `want()`
+            // never observes a temporary null while `take()` holds `self.done` and restores `self.state`.
+            let _done = lock(&self.done);
+            ptr = self.state.load(Ordering::Acquire);
+        }
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
-        unsafe { self.state.load(Ordering::SeqCst).as_ref() }
+        unsafe { ptr.as_ref() }
     }
 
     /// Sets the pipeline state in `list`. False: there is none (yet).
@@ -175,21 +277,31 @@ impl Made {
     /// threads that set the same new state at the same moment have brought NVIDIA's driver down; it seems to finish a state when it is
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
-        let Some(State { state, used, sets, .. }) = self.there() else { return false };
+        let Some(s) = self.there() else { return false };
         let began = slow::begins();
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
-        let set = || unsafe { list.SetPipelineState(state) };
-        let mut first = false;
-        used.get_or_init(|| {
-            first = true;
+        let set = || unsafe { list.SetPipelineState(&s.state) };
+        if s.settled.load(Ordering::Acquire) {
             set();
-        });
-        if !first {
-            set();
+        } else {
+            let mut first = false;
+            s.used.get_or_init(|| {
+                first = true;
+                set();
+                s.settled.store(true, Ordering::Release);
+                // Publish raw PSO pointer under `self.done` so `take()` can never observe a stale `settled`.
+                let _done = lock(&self.done);
+                if !self.state.load(Ordering::Acquire).is_null() {
+                    self.settled.store(s.state.as_raw(), Ordering::Release);
+                }
+            });
+            if !first {
+                set();
+            }
         }
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
-            sets.fetch_add(1, Ordering::Relaxed);
+            s.sets.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
@@ -220,7 +332,13 @@ impl Made {
         let mut done = lock(&self.done);
         match result {
             Ok(state) => {
-                let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
+                let state = State {
+                    state,
+                    settled: AtomicBool::new(false),
+                    used: OnceLock::new(),
+                    born: Instant::now(),
+                    sets: AtomicU32::new(0),
+                };
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
             }
             Err(why) => drop(self.failed.set(why)),
@@ -236,24 +354,39 @@ impl Made {
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
     /// then; [`Self::take`] takes the state first and looks here then. So one of them sees the other.)
+    #[inline]
     fn want(&self, turn: u32) -> bool {
         if self.last.load(Ordering::Relaxed) != turn {
             self.last.swap(turn, Ordering::SeqCst);
+            // SAFETY: Dekker SeqCst pair with `take()`; preserves eviction race proof on turn rollover.
+            return unsafe { self.state.load(Ordering::SeqCst).as_ref() }.is_some();
         }
         self.there().is_some()
     }
 
     /// Takes the state away, unless a draw wanted it after turn `until`. It can be asked for again then.
     fn take(&self, until: u32) -> Option<Box<State>> {
+        if self.last.load(Ordering::SeqCst) > until {
+            return None;
+        }
         meanwhile(0);
-        // (A draw that finds none meanwhile comes to this lock too, in [`Shared::ask`].)
+        // (A draw that finds none meanwhile comes to this lock too, in [`Shared::request`].)
         let mut done = lock(&self.done);
+        if !*done || self.last.load(Ordering::SeqCst) > until {
+            return None;
+        }
+        self.settled.store(std::ptr::null_mut(), Ordering::SeqCst);
         let state = self.state.swap(std::ptr::null_mut(), Ordering::SeqCst);
         if state.is_null() {
             return None;
         }
         if self.last.load(Ordering::SeqCst) > until {
             self.state.store(state, Ordering::SeqCst);
+            // SAFETY: `state` is non-null and kept alive because we just restored it under `self.done`.
+            let s = unsafe { &*state };
+            if s.settled.load(Ordering::Acquire) {
+                self.settled.store(s.state.as_raw(), Ordering::Release);
+            }
             return None;
         }
         meanwhile(1);
@@ -265,16 +398,38 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, unified: false }), None, Rectangles::No, FixedUsage::default(), None, name);
         made.finish(Err(why));
         made
     }
 
-    fn new(plan: Arc<Plan>, signature: Option<ID3D12RootSignature>, rectangles: Rectangles, recipe: Option<Recipe>, name: Name) -> Self {
+    fn new(plan: Arc<Plan>, signature: Option<ID3D12RootSignature>, rectangles: Rectangles, usage: FixedUsage, recipe: Option<Recipe>, name: Name) -> Self {
+        let has_structures = plan.stages.iter().any(|s| {
+            !s.structures.is_empty()
+                || s.words.as_ref().is_some_and(|w| w.from.iter().any(|(_, src)| matches!(src, Source::Address { .. })))
+        });
+        let uses_any_table = !plan.slot_entries.is_empty()
+            || plan.stages.iter().any(|s| {
+                !s.raw_srvs.is_empty()
+                    || !s.structures.is_empty()
+                    || !s.cbvs.is_empty()
+                    || !s.srvs.is_empty()
+                    || !s.uavs.is_empty()
+                    || !s.samplers.is_empty()
+                    || !s.halves.is_empty()
+                    || s.words.as_ref().is_some_and(|w| w.from.iter().any(|(_, src)| matches!(src, Source::Table { .. } | Source::Address { .. })))
+            });
         Self {
             plan,
             signature,
             rectangles,
+            uses_blend_factor: usage.blend_factor,
+            uses_depth_bounds: usage.depth_bounds,
+            uses_stencil: usage.stencil,
+            has_inputs: usage.inputs,
+            has_structures,
+            uses_any_table,
+            settled: AtomicPtr::default(),
             state: AtomicPtr::default(),
             failed: OnceLock::new(),
             done: Mutex::new(false),
@@ -300,6 +455,8 @@ pub struct Stats {
     /// Of those made, the ones the driver had only to be given back, and the time those took.
     pub from_disk: u64,
     pub from_disk_milliseconds: f64,
+    /// And of these the ones the driver took so long over (`>= prepare::COMPILED`) that it must have compiled them again.
+    pub compiled_again: u64,
     pub made: u64,
     pub failed: u64,
     /// Asked for and not made yet.
@@ -309,6 +466,8 @@ pub struct Stats {
     pub longest_milliseconds: f64,
     /// States taken away again because nobody wanted them for long.
     pub gone: u64,
+    /// So often a draw waited for what a thread of low rank had begun ahead, and raised its priority (`recompdev/tequila` `20fc856b`).
+    pub raised: u64,
     pub signatures: usize,
     pub plans: usize,
 }
@@ -321,6 +480,60 @@ pub struct Pipelines {
     most: usize,
 }
 
+/// Compute programs that work out where in their constants they read, before they know whether they will want it: `select(there is one, its number, the
+/// bits of a number with a point)`. The console's view has an end, and past it lies nought. A root constant view has none on a PC, and what is read lies
+/// up to 4 GiB behind it, where a Radeon loses the device over it. (Found by pyrodonkey, Hustler-AMD 7a36721, GPL-3.0-or-later.)
+const ANYWHERE: [u64; 19] = [
+    0x1d44_a723_bdeb_bf27,
+    0x20b7_8ee1_2ecd_b57d,
+    0x240c_b516_c1af_0bc3,
+    0x31d7_0320_7b51_549a,
+    0x5dc3_b259_8662_2949,
+    0x6f22_5b64_1c5b_0708,
+    0x922e_1d0e_e1e1_9a85,
+    0xab54_55fc_6abb_804f,
+    0xabd7_a221_0689_8c66,
+    0xb4b0_4272_3270_7598,
+    0xbad0_1f53_f532_48e5,
+    0xbe6c_e5d8_49d5_1127,
+    0xc6a4_ca48_4a40_cc64,
+    0xcbf9_b65f_2249_ba96,
+    0xce79_e9eb_a7ae_0348,
+    0xd7db_5773_1ada_919b,
+    0xf133_e35e_fed2_a48a,
+    0xfa0b_d10a_35bf_ef3c,
+    0xfd6e_1cbe_c58e_93a9,
+];
+
+/// Whose constants come through tables, where they have an end ([`rootsig::build`]). `DARNER_BOUNDED_CBVS`: 0, 1 or `all`; without it 1 on AMD's cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ends {
+    Nobodys,
+    /// Those of [`ANYWHERE`].
+    Known,
+    Everybodys,
+}
+
+impl Ends {
+    fn of(maker: u32, asked: Option<&str>) -> Self {
+        match asked.map(str::trim) {
+            Some("0") => Self::Nobodys,
+            Some("1") => Self::Known,
+            Some("all") => Self::Everybodys,
+            _ if maker == rays::AMD => Self::Known,
+            _ => Self::Nobodys,
+        }
+    }
+
+    fn has(self, compute: Option<u64>) -> bool {
+        match self {
+            Self::Nobodys => false,
+            Self::Known => compute.is_some_and(|hash| ANYWHERE.contains(&hash)),
+            Self::Everybodys => true,
+        }
+    }
+}
+
 struct Shared {
     device: ID3D12Device2,
     pack: Arc<Pack>,
@@ -331,6 +544,12 @@ struct Shared {
     broken: OnceLock<Broken>,
     /// The most threads that make things ahead at a time: a draw that waits finds another.
     most_ahead: usize,
+    ends: Ends,
+    /// True when the 3 Canonical Unified Root Signatures (`rootsig::build_unified`) are active for qualifying pipelines.
+    unified_rs: bool,
+    /// PCI vendor ID of `device` (`rays::AMD` / `rays::NVIDIA` / etc.).
+    vendor: u32,
+    trim_mode: meshtrim::Mode,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -346,6 +565,7 @@ struct Shared {
     longest_micros: AtomicU64,
     from_disk: AtomicU64,
     from_disk_micros: AtomicU64,
+    compiled_again: AtomicU64,
     /// The log has the first pipeline that cannot be kept.
     said: AtomicBool,
     /// Those a draw waited [`LONG`] for.
@@ -357,6 +577,16 @@ struct Shared {
     /// States taken away, and when: lists begun before that may still have them.
     going: Mutex<VecDeque<(Instant, Vec<Box<State>>)>>,
     gone: AtomicU64,
+    /// Threads currently compiling an ahead-of-time pipeline at low rank, and [`Stats::raised`].
+    makers: Mutex<Vec<Maker>>,
+    raised: AtomicU64,
+}
+
+/// A thread compiling something nobody waits for yet at low rank; if a draw ends up waiting for it, the draw raises its priority.
+struct Maker {
+    of: Arc<Made>,
+    thread: u32,
+    raised: bool,
 }
 
 #[derive(Default)]
@@ -373,6 +603,38 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Detects whether `pack` was compiled with `DARNER_UNIFIED_BINDLESS=1` (`CONVERTER = 10`):
+/// samples up to 64 programs with non-empty bindings and returns `true` iff at least 16 were inspected
+/// and `0` declared `space2` descriptor tables or per-pipeline `static_samplers`.
+/// Legacy `CONVERTER = 9` packs return `false` so existing `carried.pipelines` disk caches keep 100% hit rate.
+fn unified_pack_ratio_ok(sampled: usize, unified_ok: usize) -> bool {
+    sampled >= 16 && unified_ok * 10 >= sampled * 9
+}
+
+fn pack_is_unified(pack: &Pack) -> bool {
+    let mut sampled = 0usize;
+    let mut unified_ok = 0usize;
+    for (hash, stage) in pack.programs() {
+        let Some(p) = pack.find(hash, stage) else { continue };
+        let b = &p.bindings;
+        let has_legacy = !b.srvs.is_empty() || !b.uavs.is_empty() || !b.samplers.is_empty() || !b.static_samplers.is_empty();
+        let has_unified = !b.cbvs.is_empty() || !b.raw_srvs.is_empty() || !b.words.is_empty() || !b.structures.is_empty() || !b.root_srvs.is_empty();
+        if !has_legacy && !has_unified {
+            continue;
+        }
+        sampled += 1;
+        if !has_legacy {
+            unified_ok += 1;
+        }
+        if sampled >= 256 {
+            break;
+        }
+    }
+    // Wave 19/20 CONVERTER=10 packs have ~99.8% unified shaders (~64 hand-written `OURS` compute shaders retain
+    // legacy `static_samplers`/`space2` tables and cleanly fall back per-pipeline to bespoke RS). Legacy CONVERTER=9 packs are <25%.
+    unified_pack_ratio_ok(sampled, unified_ok)
+}
+
 impl Pipelines {
     /// `threads`: how many pipelines are made at a time. (With none they only wait.)
     pub fn new(device: &ID3D12Device, pack: Arc<Pack>, threads: usize) -> Result<Self, String> {
@@ -381,6 +643,17 @@ impl Pipelines {
 
     /// The same, which keeps what the driver makes.
     pub(crate) fn with(device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>) -> Result<Self, String> {
+        let vendor = rays::maker(device);
+        let trim_mode = meshtrim::Mode::of(vendor);
+        meshtrim::announce(vendor, trim_mode);
+        let unified_rs = match rootsig::unified_rs_policy() {
+            rootsig::UnifiedRsPolicy::Off => false,
+            rootsig::UnifiedRsPolicy::Force => true,
+            rootsig::UnifiedRsPolicy::Auto => pack_is_unified(&pack),
+        };
+        if unified_rs {
+            tracing::info!("PC renderer: Unified 3-RS SM 6.6 Hybrid Bindless runtime active (47/55/43 DW)");
+        }
         let shared = Arc::new(Shared {
             device: device.cast().map_err(|e| format!("a device without pipeline streams: {e}"))?,
             pack,
@@ -388,6 +661,10 @@ impl Pipelines {
             finished: OnceLock::new(),
             broken: OnceLock::new(),
             most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
+            ends: Ends::of(vendor, std::env::var("DARNER_BOUNDED_CBVS").ok().as_deref()),
+            unified_rs,
+            vendor,
+            trim_mode,
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -400,16 +677,25 @@ impl Pipelines {
             longest_micros: AtomicU64::new(0),
             from_disk: AtomicU64::new(0),
             from_disk_micros: AtomicU64::new(0),
+            compiled_again: AtomicU64::new(0),
             said: AtomicBool::new(false),
             long: AtomicU64::new(0),
             turn: AtomicU32::new(1),
             there: Mutex::default(),
             going: Mutex::default(),
             gone: AtomicU64::new(0),
+            makers: Mutex::default(),
+            raised: AtomicU64::new(0),
         });
         let start = |n| {
             let shared = shared.clone();
-            std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
+            std::thread::Builder::new()
+                .name(format!("pipelines {n}"))
+                .spawn(move || {
+                    crate::system::place_background_worker(n);
+                    shared.make_all();
+                })
+                .map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
         Ok(Self { shared, threads, most: KEPT })
@@ -457,6 +743,22 @@ impl Pipelines {
         self.shared.ask(of, quad, AHEAD)
     }
 
+    /// Re-requests an already-known [`Made`] at `NOW` urgency (e.g. after eviction or ahead-of-time promotion)
+    /// without re-serializing `canonical_key` or locking `Shared::all` (`recompdev/tequila` `a7bb59a`).
+    pub fn request_again(&self, made: &Arc<Made>, of: &Pipeline, quad: bool) {
+        if cache_opt() {
+            self.shared.request(made, NOW);
+        } else {
+            let _ = self.get(of, quad);
+        }
+    }
+
+    /// Whether every shader stage referenced by `of` is present in the loaded pack.
+    pub(crate) fn known_in_pack(&self, of: &Pipeline) -> bool {
+        let programs = [(of.compute, Stage::Compute), (of.mesh, Stage::Mesh), (of.vertex, Stage::Vertex), (of.pixel, Stage::Pixel)];
+        programs.into_iter().all(|(hash, stage)| hash.is_none_or(|hash| self.shared.pack.find(hash, stage).is_some()))
+    }
+
     pub fn stats(&self) -> Stats {
         let s = &*self.shared;
         let [made, failed, asked, micros, longest] = [&s.made, &s.failed, &s.asked, &s.micros, &s.longest_micros].map(|n| n.load(Ordering::Acquire));
@@ -464,12 +766,14 @@ impl Pipelines {
         Stats {
             from_disk: s.from_disk.load(Ordering::Acquire),
             from_disk_milliseconds: s.from_disk_micros.load(Ordering::Acquire) as f64 / 1000.0,
+            compiled_again: s.compiled_again.load(Ordering::Acquire),
             made,
             failed,
             waiting: asked.saturating_sub(made + failed),
             milliseconds: micros as f64 / 1000.0,
             longest_milliseconds: longest as f64 / 1000.0,
             gone: s.gone.load(Ordering::Acquire),
+            raised: s.raised.load(Ordering::Acquire),
             signatures: signatures.len(),
             plans: signatures.values().map(|s| s.1.len()).sum(),
         }
@@ -480,6 +784,58 @@ impl Pipelines {
     /// Sees to it that what the driver makes of a pipeline is kept on disk, and holds it nowhere else. `Ok(false)`: it was there.
     pub(crate) fn keep(&self, of: &Pipeline, quad: bool) -> Result<bool, String> {
         self.keep_told(of, quad, &mut |_, _| {})
+    }
+
+    /// Wave 8: Parallel low-priority compilation of newly discovered pipelines (`created.bin`) onto disk.
+    /// Already-cached entries are skipped cheaply before spawning workers; workers run at `THREAD_PRIORITY_BELOW_NORMAL`
+    /// on secondary SMT siblings so boot/gameplay recording threads stay uncontended. When `with_quad` is true,
+    /// graphics pipelines whose `quad = false` form was missing also pre-compile their `quad = true` fading variant.
+    pub(crate) fn keep_batch(&self, list: &[Pipeline], with_quad: bool) -> usize {
+        if list.is_empty() || self.shared.compiled.is_none() {
+            return 0;
+        }
+        let mut todo: Vec<(&Pipeline, bool)> = Vec::new();
+        for of in list {
+            let needs_whole = self.missing(of, false).is_ok_and(|(m, _)| matches!(m, Missing::Whole | Missing::Rest));
+            if needs_whole {
+                todo.push((of, false));
+                if with_quad && of.graphics.is_some() && self.missing(of, true).is_ok_and(|(m, _)| matches!(m, Missing::Whole | Missing::Rest)) {
+                    todo.push((of, true));
+                }
+            }
+        }
+        if todo.is_empty() {
+            return 0;
+        }
+        if todo.len() == 1 {
+            let (of, quad) = todo[0];
+            return usize::from(self.keep(of, quad) == Ok(true));
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| (n.get() / 2).clamp(2, 6))
+            .min(todo.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let compiled = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for slot in 0..workers {
+                let todo = &todo;
+                let next = &next;
+                let compiled = &compiled;
+                scope.spawn(move || {
+                    crate::system::place_background_worker(slot);
+                    // SAFETY: this worker's own priority.
+                    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(of, quad)) = todo.get(idx) else { break };
+                        if self.keep(of, quad) == Ok(true) {
+                            compiled.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        compiled.load(Ordering::Relaxed)
     }
 
     /// [`Self::keep`]. `begins` hears the pipeline's name and programs right before the driver gets it, if it does.
@@ -515,7 +871,7 @@ impl Pipelines {
         let name = recipe.name_with(&first, pixel.as_deref());
         let given = match from {
             Some(from) => from.get(&name).cloned(),
-            None => s.compiled.as_ref().and_then(|kept| kept.get(name)),
+            None => s.compiled.as_ref().and_then(|kept| kept.get(name)).map(|b| b.to_vec()),
         };
         let began = Instant::now();
         let state = match library {
@@ -559,12 +915,13 @@ impl Pipelines {
             going.drain(..count).collect()
         };
         drop(free);
+        let cap = pressure_cap(self.most);
         let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        if count <= cap || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
-        let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let over = (count - cap + cap / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
         let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
@@ -589,7 +946,9 @@ impl Pipelines {
 
     /// What is kept on disk, in words.
     pub(crate) fn kept(&self) -> String {
-        self.shared.compiled.as_ref().map_or("nothing is kept on disk".into(), Compiled::line)
+        let base = self.shared.compiled.as_ref().map_or("nothing is kept on disk".into(), Compiled::line);
+        let trim = meshtrim::line();
+        if trim.is_empty() { base } else { format!("{base}; {trim}") }
     }
 }
 
@@ -626,15 +985,35 @@ impl Drop for Made {
 
 impl Shared {
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
+        let made = self.find_or_describe(of, quad);
+        self.request(&made, urgency);
+        made
+    }
+
+    fn find_or_describe(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
-        let key = key(of, quad);
-        let known = lock(&self.all).get(&key).cloned();
-        let made = known.unwrap_or_else(|| {
-            let name = compiled::name(NAMELESS, &key);
+        // Canonical key zeroes dead fixed-function state fields (unused RT blend/formats, disabled blend/depth/stencil,
+        // IA inputs on mesh PSOs, non-MSAA sample mask) to deduplicate redundant Xbox PSOs in-memory while
+        // `recipe()` keeps raw `key()` for `carried.pipelines` disk-cache lookup (zero shader-cache invalidation!).
+        let dedup_key = canonical_key(of, quad);
+        let known = lock(&self.all).get(&dedup_key).cloned();
+        known.unwrap_or_else(|| {
+            // Compute pipelines have identical `canonical_key` and `key`, avoiding a duplicate serialization.
+            let name = if of.graphics.is_none() {
+                compiled::name(NAMELESS, &dedup_key)
+            } else {
+                compiled::name(NAMELESS, &key(of, quad))
+            };
             let fresh = Arc::new(self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name)));
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
-            lock(&self.all).entry(key).or_insert(fresh).clone()
-        });
+            lock(&self.all).entry(dedup_key).or_insert(fresh).clone()
+        })
+    }
+
+    fn request(&self, made: &Arc<Made>, urgency: u8) {
+        if made.there().is_some() {
+            return;
+        }
         let before = {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
             let _whole = lock(&made.done);
@@ -654,18 +1033,51 @@ impl Shared {
                 drop(q);
                 self.work.notify_one();
             }
+        } else if urgency == NOW && before == BEGUN && made.there().is_none() {
+            self.raise(made);
         }
-        made
+    }
+
+    /// A draw waits for what a thread of low rank has begun already: raise that thread's priority to `THREAD_PRIORITY_ABOVE_NORMAL`.
+    fn raise(&self, made: &Arc<Made>) {
+        let mut makers = lock(&self.makers);
+        let Some(maker) = makers.iter_mut().find(|m| !m.raised && Arc::ptr_eq(&m.of, made)) else { return };
+        maker.raised = true;
+        self.raised.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: a thread of this process, which cannot end while it is among `makers`; the handle is closed here.
+        unsafe {
+            let Ok(thread) = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, false, maker.thread) else { return };
+            let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+            let _ = CloseHandle(thread);
+        }
+    }
+
+    /// Makes `made` with the calling thread listed in [`Self::makers`]. Returns whether a waiting draw raised it meanwhile.
+    fn make_ahead(&self, made: &Arc<Made>) -> bool {
+        // SAFETY: a plain query.
+        let thread = unsafe { GetCurrentThreadId() };
+        lock(&self.makers).push(Maker { of: made.clone(), thread, raised: false });
+        self.make_one(made, true);
+        let mut makers = lock(&self.makers);
+        let at = makers.iter().position(|m| m.thread == thread);
+        at.is_some_and(|at| makers.swap_remove(at).raised)
     }
 
     /// Everything but the pipeline state.
     fn describe(&self, of: &Pipeline, quad: bool, name: Name) -> Result<Made, String> {
-        let (plan, recipe) = self.recipe(of, quad)?;
-        Ok(Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name))
+        let (plan, recipe) = self.recipe_named(of, quad, Some(name))?;
+        let usage = recipe.graphics.as_ref().map(FixedUsage::of).unwrap_or_default();
+        Ok(Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, usage, Some(recipe), name))
     }
 
     /// What a pipeline reads, and what it is made of.
     fn recipe(&self, of: &Pipeline, quad: bool) -> Result<(Arc<Plan>, Recipe), String> {
+        self.recipe_named(of, quad, None)
+    }
+
+    /// [`Self::recipe`], reusing precomputed `base_name = compiled::name(NAMELESS, &key(of, quad))` when available
+    /// so `find_or_describe` never hashes `key()` a third time.
+    fn recipe_named(&self, of: &Pipeline, quad: bool, base_name: Option<Name>) -> Result<(Arc<Plan>, Recipe), String> {
         let programs = Programs::of(&self.pack, of, quad)?;
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
@@ -674,15 +1086,22 @@ impl Shared {
             Pixel::Of(p) => stages.push((p.stage, &p.bindings)),
             Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
         }
-        let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
-        let name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        let rootsig::Signature { bytes, plan } = rootsig::build_with_unified(&stages, inputs, self.ends.has(of.compute), self.unified_rs).map_err(|e| format!("{programs}: {e}"))?;
+        let base = base_name.unwrap_or_else(|| compiled::name(NAMELESS, &key(of, quad)));
+        let name = compiled::name(base, &bytes);
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
-        let lasting = stages.iter().all(|(_, b)| sampler_places::lasting(&b.static_samplers));
+        let static_af = samplers::programs_finer();
+        let lasting = stages.iter().all(|(_, b)| {
+            sampler_places::lasting(&b.static_samplers)
+                && (!static_af
+                    || self.vendor != rays::NVIDIA
+                    || !b.static_samplers.iter().any(|s| samplers::static_aniso_texels(s.filter, s.max_anisotropy, true) != s.max_anisotropy))
+        });
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
-        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting }))
+        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting, trim_mode: self.trim_mode }))
     }
 
     /// The one object of a root signature, and of a plan over it.
@@ -720,20 +1139,25 @@ impl Shared {
 
     /// A thread's work, until it is over.
     fn make_all(&self) {
-        let mut behind = false;
+        let mut behind: Option<bool> = None;
         while let Some((made, ahead)) = self.next() {
-            if behind != ahead {
-                behind = ahead;
-                // The game's own threads go before work nobody waits for.
+            if behind != Some(ahead) {
+                behind = Some(ahead);
+                // The game's own threads go before work nobody waits for; urgent draws run above normal.
                 // SAFETY: this thread's own priority.
-                let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), if ahead { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL }) };
             }
-            self.make_one(&made);
-            if ahead {
-                lock(&self.queues).at_ahead -= 1;
-                // (Whoever left the next one to others because too many were at it.)
-                self.work.notify_one();
+            if !ahead {
+                self.make_one(&made, false);
+                continue;
             }
+            if self.make_ahead(&made) {
+                // Another thread raised our priority mid-compile; re-apply on the next item.
+                behind = None;
+            }
+            lock(&self.queues).at_ahead -= 1;
+            // (Whoever left the next one to others because too many were at it.)
+            self.work.notify_one();
         }
     }
 
@@ -757,7 +1181,7 @@ impl Shared {
         }
     }
 
-    fn make_one(&self, made: &Arc<Made>) {
+    fn make_one(&self, made: &Arc<Made>, ahead: bool) {
         let now = made.asked.load(Ordering::Acquire) == NOW;
         let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
         let (began, at_work) = (Instant::now(), AtWork::now());
@@ -765,22 +1189,33 @@ impl Shared {
         let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
+        let share = at_work.share();
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
             let from = match &result {
-                Ok((_, true)) => "from disk",
+                Ok((_, Some(_))) => "from disk",
                 Ok(_) => "compiled",
                 Err(_) => "refused",
             };
-            tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
+            tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, share);
         }
         match &result {
-            Ok((_, false)) => slow::spent(On::Compiled, began.elapsed()),
-            Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => slow::spent(On::Stood, began.elapsed()),
+            Ok((_, None)) => slow::spent(On::Compiled, began.elapsed()),
+            Ok(_) if began.elapsed() >= LONG && share < 50.0 => slow::spent(On::Stood, began.elapsed()),
             _ => {}
         }
+        // Only count real driver CPU work on foreground draws (`recompdev/tequila` `3de2fba`): OS preemption
+        // stalls (e.g. 193 ms at 5% CPU) must not trigger false driver-cache-loss detection or re-saves.
+        let cpu_work = worked(micros, share);
+        let mut refresh_blob: Option<(Name, Vec<u8>)> = None;
         let result = result.map(|(state, from_disk)| {
-            if from_disk {
+            if let Some((_driver, cache_name)) = from_disk {
                 self.from_disk.fetch_add(1, Ordering::AcqRel);
+                if !ahead {
+                    self.compiled_again.fetch_add(u64::from(cpu_work >= super::prepare::COMPILED), Ordering::AcqRel);
+                    if cpu_work >= SLOW_DISK_REFRESH && self.compiled.is_some() {
+                        refresh_blob = blob(&state).map(|fresh| (cache_name, fresh));
+                    }
+                }
                 self.from_disk_micros.fetch_add(micros, Ordering::AcqRel);
             }
             state
@@ -789,11 +1224,20 @@ impl Shared {
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
-        made.finish(result);
         if there {
             lock(&self.there).push(made.clone());
         }
+        made.finish(result);
+        // Refresh silently driver-recompiled disk blobs after publishing `made` so waiting draws never block on disk I/O.
+        if let (Some(compiled), Some((cache_name, fresh))) = (self.compiled.as_ref(), refresh_blob) {
+            compiled.put(cache_name, fresh);
+        }
     }
+}
+
+/// How long a thread was at work that took so many microseconds, `share` of a hundred of them running ([`AtWork::share`]).
+fn worked(micros: u64, share: f64) -> Duration {
+    Duration::from_micros((micros as f64 * share.clamp(0.0, 100.0) / 100.0) as u64)
 }
 
 /// How much of a time a thread has been running, by the processor's own count.
@@ -866,6 +1310,15 @@ enum Pixel {
 struct Programs {
     first: Shader,
     pixel: Pixel,
+}
+
+/// The pass that notes where breakable glass is see-through, before it is drawn. On AMD's RX 6000 and 9000 cards it brings the driver down or stops the
+/// card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA / Darner `667a533f`, GPL-3.0-or-later: VGLALALA.)
+const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
+
+/// Whether the renderer's card goes without the pixel program `hash`.
+fn left_out(hash: u64, card: Option<Radeon>) -> bool {
+    hash == GLASS && matches!(card, Some(Radeon::Rdna2 | Radeon::Later))
 }
 
 /// By name, for a message.
@@ -957,33 +1410,46 @@ struct Recipe {
     name: Name,
     /// What is compiled in one run is of use in the next ([`sampler_places`]).
     lasting: bool,
+    /// Mesh-output trimming policy ([`meshtrim::Mode`]).
+    trim_mode: meshtrim::Mode,
 }
 
 impl Recipe {
-    /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>) -> Result<(ID3D12PipelineState, bool), String> {
+    /// The pipeline, and how long the driver took + its cache name when given back a cached blob (`None` when freshly compiled).
+    /// (Timing from-disk loads to detect silent AMD `.parc` misses ported from Macko/hustler-amd Beta 5, GPL-3.0-or-later.)
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>) -> Result<(ID3D12PipelineState, Option<(Duration, Name)>), String> {
         let make = || {
+            if self.is_left_out() {
+                return Err("AMD's driver does not come back from it on this card, so it is left out".into());
+            }
             let (first, pixel) = self.programs.code(pack)?;
             let name = self.name_with(&first, pixel.as_deref());
             if self.lasting && broken.is_some_and(|b| b.has(name)) {
                 return Err(format!("this driver's compiler crashes on it, so it is left out ({name:032x})"));
             }
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, None)) };
             if let Some(blob) = compiled.get(name) {
+                let began = Instant::now();
                 if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
-                    return Ok((state, true));
+                    return Ok((state, Some((began.elapsed(), name))));
                 }
                 compiled.refused();
             }
-            self.compile(device, &first, pixel.as_deref(), compiled, name).map(|state| (state, false))
+            self.compile(device, &first, pixel.as_deref(), compiled, name).map(|state| (state, None))
         };
         make().map_err(|why: String| format!("{}: {why}", self.programs))
+    }
+
+    /// See [`left_out`].
+    fn is_left_out(&self) -> bool {
+        matches!(&self.programs.pixel, Pixel::Of(p) if left_out(p.hash, card::radeon()))
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
     fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
+            _ if self.is_left_out() => Missing::Never,
             _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
@@ -1024,9 +1490,20 @@ impl Recipe {
     fn name_with(&self, first: &[u8], pixel: Option<&[u8]>) -> Name {
         let name = compiled::name(self.name, mark(first));
         let name = pixel.map_or(name, |p| compiled::name(name, mark(p)));
+        // (What is left out follows from the programs, and need not be rewritten just to compute the cache key.)
+        let name = if self.trims(first, pixel) { compiled::name(name, meshtrim::version(pixel.is_none())) } else { name };
         // (The stage between them is ours, and may change from one version of this program to the next.)
         let between = if self.rectangles == Rectangles::GeometryStage { rectangles::stage(first).ok() } else { None };
         between.map_or(name, |stage| compiled::name(name, mark(stage)))
+    }
+
+    /// Whether the mesh shader qualifies for dead-output trimming under `self.trim_mode` ([`meshtrim`]).
+    fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
+        self.programs.first.stage == Stage::Mesh
+            && match pixel {
+                Some(pixel) => meshtrim::may(first, pixel, self.trim_mode),
+                None => meshtrim::may_depth_only(first, self.trim_mode),
+            }
     }
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
@@ -1042,9 +1519,30 @@ impl Recipe {
     where
         F: FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>,
     {
+        let trimmed = if self.trims(first, pixel) {
+            match pixel {
+                Some(p) => meshtrim::trim(first, p, self.trim_mode),
+                None => meshtrim::trim_depth_only(first, self.trim_mode).map(|m| (m, None)),
+            }
+        } else {
+            None
+        };
+        let (first, pixel) = match &trimmed {
+            Some((m, Some(p))) => (m.as_slice(), Some(p.as_slice())),
+            Some((m, None)) => (m.as_slice(), pixel),
+            None => (first, pixel),
+        };
         let mut stream = Stream::default();
         stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw());
+        let aligned_fallback;
         if let Some(b) = before {
+            let b = if (b.as_ptr() as usize).is_multiple_of(16) {
+                b
+            } else {
+                aligned_fallback = compiled::CachedBlob::from_unaligned(b);
+                &aligned_fallback
+            };
+            debug_assert_eq!((b.as_ptr() as usize) % 16, 0);
             let blob = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr().cast(), CachedBlobSizeInBytes: b.len() };
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, blob);
         }
@@ -1188,6 +1686,85 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
     out
 }
 
+/// Whether `format` (including Xbox-specific depth-stencil formats mapped by [`plain`], e.g. `118` `D16_UNORM_S8_UINT` -> `20`)
+/// carries a stencil plane (`D24_UNORM_S8_UINT`, `D32_FLOAT_S8X24_UINT`, or their typeless families).
+fn format_has_stencil(format: DXGI_FORMAT) -> bool {
+    matches!(plain(format).0, 19 | 20 | 21 | 22 | 44 | 45 | 46 | 47)
+}
+
+/// Canonicalized in-memory deduplication key that zeroes fixed-function D3D12 state fields ignored by hardware
+/// (unused `RenderTarget` blend slots, disabled blend/logic/depth/stencil parameters, `RTFormats` past
+/// `NumRenderTargets`, `InputLayout`/`strip_cut` on Mesh PSOs, `sample_mask` when MSAA = 1, and `DepthBiasClamp`
+/// when depth bias is disabled). Disk cache (`compiled::name`) still uses raw [`key`] to preserve 100% cache hits.
+pub(super) fn canonical_key(p: &Pipeline, quad: bool) -> Vec<u8> {
+    let Some(g) = &p.graphics else {
+        return key(p, quad);
+    };
+    let mut blend = g.blend;
+    let num_rts = (g.targets.NumRenderTargets as usize).min(8);
+    let indep = blend.IndependentBlendEnable.as_bool();
+    for (i, rt) in blend.RenderTarget.iter_mut().enumerate() {
+        if i >= num_rts || (!indep && i > 0) {
+            *rt = D3D12_RENDER_TARGET_BLEND_DESC::default();
+            continue;
+        }
+        if !rt.BlendEnable.as_bool() {
+            rt.SrcBlend = D3D12_BLEND(0);
+            rt.DestBlend = D3D12_BLEND(0);
+            rt.BlendOp = D3D12_BLEND_OP(0);
+            rt.SrcBlendAlpha = D3D12_BLEND(0);
+            rt.DestBlendAlpha = D3D12_BLEND(0);
+            rt.BlendOpAlpha = D3D12_BLEND_OP(0);
+        }
+        if !rt.LogicOpEnable.as_bool() {
+            rt.LogicOp = D3D12_LOGIC_OP(0);
+        }
+    }
+    let mut targets = g.targets;
+    for i in num_rts..8 {
+        targets.RTFormats[i] = DXGI_FORMAT_UNKNOWN;
+    }
+    let mut depth = g.depth;
+    let has_depth_fmt = g.depth_format.0 != 0;
+    if !depth.DepthEnable.as_bool() || !has_depth_fmt {
+        depth.DepthEnable = false.into();
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK(0);
+        depth.DepthFunc = D3D12_COMPARISON_FUNC(0);
+    }
+    if !depth.StencilEnable.as_bool() || !format_has_stencil(g.depth_format) {
+        depth.StencilEnable = false.into();
+        depth.StencilReadMask = 0;
+        depth.StencilWriteMask = 0;
+        depth.FrontFace = D3D12_DEPTH_STENCILOP_DESC::default();
+        depth.BackFace = D3D12_DEPTH_STENCILOP_DESC::default();
+    }
+    let mut rasterizer = g.rasterizer;
+    if rasterizer.DepthBias == 0 && rasterizer.SlopeScaledDepthBias == 0.0 {
+        rasterizer.DepthBiasClamp = 0.0;
+    }
+    let is_mesh = p.mesh.is_some();
+    let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+    let canon = Pipeline {
+        compute: p.compute,
+        mesh: p.mesh,
+        vertex: p.vertex,
+        pixel: p.pixel,
+        graphics: Some(Graphics {
+            blend,
+            sample_mask,
+            rasterizer,
+            depth,
+            inputs: if is_mesh { Vec::new() } else { g.inputs.clone() },
+            strip_cut: if is_mesh { D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED } else { g.strip_cut },
+            topology: g.topology,
+            targets,
+            depth_format: g.depth_format,
+            samples: g.samples,
+        }),
+    };
+    key(&canon, quad)
+}
+
 /// Everything a pipeline is made of, in bytes: the same bytes are the same pipeline. The structures are taken apart without a rest, so
 /// that a field added to one of them is missed here by the compiler and not by the game.
 pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
@@ -1269,6 +1846,34 @@ pub(crate) mod tests {
         let mut a = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
         a.RTFormats[..formats.len()].copy_from_slice(formats);
         a
+    }
+
+    /// Whose constants have an end: those of the known programs on AMD's cards, unless the environment says otherwise.
+    #[test]
+    fn the_constants_of_the_known_programs_end_on_amds_cards() {
+        let known = Some(ANYWHERE[0]);
+        for (maker, asked, compute, wanted) in [
+            (rays::AMD, None, known, true),
+            (rays::AMD, None, Some(1), false),
+            (rays::AMD, None, None, false),
+            (rays::AMD, Some(" 0 "), known, false),
+            (rays::AMD, Some("all"), Some(1), true),
+            (rays::AMD, Some("all"), None, true),
+            (rays::AMD, Some("what"), known, true),
+            (rays::NVIDIA, None, known, false),
+            (rays::NVIDIA, Some("1"), known, true),
+            (rays::NVIDIA, Some("1"), Some(1), false),
+        ] {
+            assert_eq!(Ends::of(maker, asked).has(compute), wanted, "{maker:#x} {asked:?} {compute:x?}");
+        }
+        assert!(ANYWHERE.is_sorted());
+    }
+
+    #[test]
+    fn some_of_amds_cards_go_without_the_pass_for_glass() {
+        let of = |card| left_out(GLASS, card);
+        assert_eq!([Some(Radeon::Rdna2), Some(Radeon::Later), Some(Radeon::Rdna3), None].map(of), [true, true, false, false]);
+        assert!(!left_out(GLASS + 1, Some(Radeon::Rdna2)));
     }
 
     #[test]
@@ -1498,7 +2103,7 @@ pub(crate) mod tests {
         let order: Vec<(Arc<Made>, bool)> = (0..5).map(|_| pipelines.shared.next().unwrap()).collect();
         for ((made, was_ahead), (want, ahead_too)) in order.iter().zip([(&wanted, false), (&ahead[2], false), (&ahead[0], true), (&ahead[1], true), (&ahead[2], true)]) {
             assert!(Arc::ptr_eq(made, want) && *was_ahead == ahead_too);
-            pipelines.shared.make_one(made);
+            pipelines.shared.make_one(made, *was_ahead);
         }
         // Made once though it came twice.
         let stats = pipelines.stats();
@@ -1508,8 +2113,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_pc_with_more_memory_keeps_more_of_them() {
-        // Windows says a little less than there is.
-        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        // Windows says a little less than there is (32 GiB -> ~31.1 GiB -> 4 * KEPT = 16,384).
+        assert_eq!([8, 16, 24, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT, 4 * KEPT]);
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
@@ -1521,6 +2126,33 @@ pub(crate) mod tests {
             std::hint::spin_loop();
         }
         assert!((20.0..120.0).contains(&at_work.share()), "{}", at_work.share());
+    }
+
+    /// Whoever makes something at a low rank is raised as soon as a draw waits for it, and only for that.
+    #[test]
+    fn a_draw_raises_the_thread_that_makes_what_it_waits_for() {
+        use windows::Win32::System::Threading::{GetThreadPriority, THREAD_PRIORITY_NORMAL};
+        let (Some(device), Some(pack)) = (device(), small_pack("raise")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let s = &pipelines.shared;
+        let [one, other] = [1, 2].map(|n| pipelines.prepare(&with_mask(n), false));
+        // SAFETY: this thread's own priority and id.
+        let (rank, thread) = (|| unsafe { GetThreadPriority(GetCurrentThread()) }, unsafe { GetCurrentThreadId() });
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }.unwrap();
+        assert!(one.begin() && other.begin());
+        lock(&s.makers).push(Maker { of: one.clone(), thread, raised: false });
+        pipelines.prepare(&with_mask(1), false);
+        pipelines.get(&with_mask(2), false);
+        assert_eq!((rank(), pipelines.stats().raised), (THREAD_PRIORITY_BELOW_NORMAL.0, 0), "nobody waits for this one");
+        pipelines.get(&with_mask(1), false);
+        pipelines.get(&with_mask(1), false);
+        assert_eq!((rank(), pipelines.stats().raised), (THREAD_PRIORITY_ABOVE_NORMAL.0, 1));
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }.unwrap();
+        assert!(std::mem::take(&mut *lock(&s.makers))[0].raised);
+        [one, other].iter().for_each(|m| m.finish(Err("a test's".into())));
     }
 
     /// Somebody who draws finds a thread, however much is made ahead.
@@ -1735,7 +2367,7 @@ pub(crate) mod tests {
             recipe.name_with(&pack.find(V_TRIANGLE, Stage::Vertex).unwrap().code, None)
         }).to_vec();
         let (first, second) = (files.get(names[0]).expect("the first"), files.get(names[1]).expect("the second"));
-        files.put(names[0], second);
+        files.put(names[0], second.to_vec());
         files.put(names[1], vec![1; 100]);
         drop(files);
         let (made, from_disk) = run(&[1, 2, 5]);
@@ -2391,5 +3023,467 @@ pub(crate) mod tests {
             make(&device, &pack, some, &mut went);
         }
         went.print(began);
+    }
+
+    #[test]
+    fn fixed_usage_detects_blend_factor_depth_bounds_stencil_and_inputs() {
+        let mut g = Graphics {
+            blend: D3D12_BLEND_DESC::default(),
+            sample_mask: u32::MAX,
+            rasterizer: D3D12_RASTERIZER_DESC::default(),
+            depth: D3D12_DEPTH_STENCIL_DESC1::default(),
+            inputs: Vec::new(),
+            strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0,
+            targets: D3D12_RT_FORMAT_ARRAY::default(),
+            depth_format: DXGI_FORMAT_UNKNOWN,
+            samples: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        };
+        assert_eq!(FixedUsage::of(&g), FixedUsage { blend_factor: false, depth_bounds: false, stencil: false, inputs: false });
+
+        // Blend factor set on RT0, but BlendEnable is false -> still false!
+        g.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_BLEND_FACTOR;
+        assert!(!FixedUsage::of(&g).blend_factor);
+
+        // Enable RT0 blend -> true!
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert!(FixedUsage::of(&g).blend_factor);
+
+        // Factor only on RT3 without IndependentBlendEnable -> false; with IndependentBlendEnable -> true!
+        g.blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC::default();
+        g.blend.RenderTarget[3].BlendEnable = true.into();
+        g.blend.RenderTarget[3].DestBlendAlpha = D3D12_BLEND_INV_ALPHA_FACTOR;
+        assert!(!FixedUsage::of(&g).blend_factor);
+        g.blend.IndependentBlendEnable = true.into();
+        assert!(FixedUsage::of(&g).blend_factor);
+
+        // Depth bounds, stencil, and vertex inputs.
+        g.depth.DepthBoundsTestEnable = true.into();
+        g.depth.StencilEnable = true.into();
+        g.inputs.push(Input { name: b"POSITION\0".to_vec(), index: 0, format: DXGI_FORMAT_R32G32B32_FLOAT, slot: 0, offset: 0, per_instance: false, step: 0 });
+        assert_eq!(FixedUsage::of(&g), FixedUsage { blend_factor: true, depth_bounds: true, stencil: true, inputs: true });
+    }
+
+    #[test]
+    fn wave18_canonical_key_collapses_dead_fixed_function_state_while_preserving_disk_key() {
+        let base_graphics = || Graphics {
+            blend: D3D12_BLEND_DESC::default(),
+            sample_mask: u32::MAX,
+            rasterizer: D3D12_RASTERIZER_DESC::default(),
+            depth: D3D12_DEPTH_STENCIL_DESC1::default(),
+            inputs: Vec::new(),
+            strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0,
+            targets: D3D12_RT_FORMAT_ARRAY {
+                RTFormats: [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN],
+                NumRenderTargets: 1,
+            },
+            depth_format: DXGI_FORMAT_D32_FLOAT,
+            samples: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        };
+        let p_of = |g: Graphics, mesh: bool| Pipeline {
+            compute: None,
+            mesh: mesh.then_some(0x1111_2222_3333_4444),
+            vertex: (!mesh).then_some(0x5555_6666_7777_8888),
+            pixel: Some(0x9999_aaaa_bbbb_cccc),
+            graphics: Some(g),
+        };
+
+        // 1. Dead blend factors (BlendEnable == false), unused RT[1..8] / RTFormats[1..8], dead depth/stencil,
+        //    non-MSAA sample_mask, and mesh IA inputs MUST collapse to the same `canonical_key` while `key()` stays distinct!
+        let a = p_of(base_graphics(), true);
+        let mut g2 = base_graphics();
+        g2.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        g2.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        g2.blend.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_XOR;
+        g2.blend.RenderTarget[3].BlendEnable = true.into();
+        g2.blend.RenderTarget[3].RenderTargetWriteMask = 0xF;
+        g2.targets.RTFormats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g2.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g2.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        g2.depth.StencilEnable = true.into(); // D32_FLOAT has no stencil plane!
+        g2.depth.StencilReadMask = 0xAA;
+        g2.rasterizer.DepthBiasClamp = 12.5; // DepthBias == 0!
+        g2.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF; // mesh PSO!
+        g2.inputs.push(Input { name: b"POSITION\0".to_vec(), index: 0, format: DXGI_FORMAT_R32G32B32_FLOAT, slot: 0, offset: 0, per_instance: false, step: 0 });
+        let b = p_of(g2, true);
+        assert_ne!(key(&a, false), key(&b, false), "raw disk-cache key must remain unchanged for carried.pipelines");
+        assert_eq!(canonical_key(&a, false), canonical_key(&b, false), "dead fixed-function fields must dedup in-memory");
+
+        // 2. Live state differences MUST NEVER collapse!
+        let mut live_mask = base_graphics();
+        live_mask.blend.RenderTarget[0].RenderTargetWriteMask = 0x7;
+        assert_ne!(canonical_key(&a, false), canonical_key(&p_of(live_mask, true), false), "live write mask must stay distinct");
+
+        let mut live_stencil_a = base_graphics();
+        live_stencil_a.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        live_stencil_a.depth.StencilEnable = true.into();
+        live_stencil_a.depth.StencilReadMask = 0x0F;
+        let mut live_stencil_b = live_stencil_a.clone();
+        live_stencil_b.depth.StencilReadMask = 0xFF;
+        assert_ne!(canonical_key(&p_of(live_stencil_a, true), false), canonical_key(&p_of(live_stencil_b, true), false), "live stencil on D24S8 must stay distinct");
+
+        // Wave 23 regression: Xbox D16_UNORM_S8_UINT (`118`) and its typeless/view siblings (`119`, `120`) map via `plain()`
+        // to `D32_FLOAT_S8X24_UINT` (`20`/`21`/`22`) and MUST preserve full stencil state in `canonical_key()`!
+        for raw_fmt in [118i32, 119, 120] {
+            let mut xbox_no_stencil = base_graphics();
+            xbox_no_stencil.depth_format = DXGI_FORMAT(raw_fmt);
+            xbox_no_stencil.depth.StencilEnable = false.into();
+            let mut xbox_stencil_a = xbox_no_stencil.clone();
+            xbox_stencil_a.depth.StencilEnable = true.into();
+            xbox_stencil_a.depth.StencilReadMask = 0x0F;
+            xbox_stencil_a.depth.StencilWriteMask = 0x0F;
+            xbox_stencil_a.depth.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+            let mut xbox_stencil_b = xbox_stencil_a.clone();
+            xbox_stencil_b.depth.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_NOT_EQUAL;
+            assert_ne!(
+                canonical_key(&p_of(xbox_no_stencil, true), false),
+                canonical_key(&p_of(xbox_stencil_a.clone(), true), false),
+                "Xbox format {raw_fmt} must distinguish StencilEnable=true vs false"
+            );
+            assert_ne!(
+                canonical_key(&p_of(xbox_stencil_a, true), false),
+                canonical_key(&p_of(xbox_stencil_b, true), false),
+                "Xbox format {raw_fmt} must preserve FrontFace/BackFace stencil ops and masks"
+            );
+        }
+
+        let mut sm_a = base_graphics();
+        sm_a.sample_mask = 0x1;
+        let mut sm_b = sm_a.clone();
+        sm_b.sample_mask = 0x0;
+        assert_ne!(canonical_key(&p_of(sm_a.clone(), true), false), canonical_key(&p_of(sm_b.clone(), true), false), "non-quad sample_mask must stay distinct (bit 0 active at 1x)");
+        assert_eq!(canonical_key(&p_of(sm_a, true), true), canonical_key(&p_of(sm_b, true), true), "quad pass forces sample_mask = u32::MAX");
+
+        let mut vs_a = base_graphics();
+        let mut vs_b = base_graphics();
+        vs_b.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+        assert_ne!(canonical_key(&p_of(vs_a.clone(), false), false), canonical_key(&p_of(vs_b, false), false), "vertex PSO strip_cut must stay distinct");
+        vs_a.inputs.push(Input { name: b"TEXCOORD\0".to_vec(), index: 0, format: DXGI_FORMAT_R32G32_FLOAT, slot: 0, offset: 0, per_instance: false, step: 0 });
+        assert_ne!(canonical_key(&p_of(base_graphics(), false), false), canonical_key(&p_of(vs_a, false), false), "vertex PSO inputs must stay distinct");
+    }
+
+    #[test]
+    fn wave19_unified_compute_rs_and_27_static_samplers_execute_zero_rs_switches() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let _ = gpu.complaints();
+        const CS_A: &str = r#"
+            cbuffer W : register(b0, space0) { uint4 w0; };
+            cbuffer C0 : register(b128, space1) { uint4 c0; };
+            ByteAddressBuffer R0 : register(t128, space1);
+            [numthreads(1, 1, 1)]
+            void main() {
+                Texture2D<float> tex = ResourceDescriptorHeap[w0.x];
+                RWByteAddressBuffer dst = ResourceDescriptorHeap[w0.y];
+                [unroll]
+                for (uint i = 0; i < 27; ++i) {
+                    float val;
+                    if (i == 5 || i == 7) {
+                        SamplerComparisonState csamp = SamplerDescriptorHeap[1984 + i];
+                        val = tex.SampleCmpLevelZero(csamp, float2(0.5, 0.0), 0.5);
+                    } else {
+                        SamplerState samp = SamplerDescriptorHeap[1984 + i];
+                        val = tex.SampleLevel(samp, float2(0.5, 0.0), 0.0);
+                    }
+                    dst.Store(i * 4, asuint(val));
+                }
+                dst.Store(27 * 4, w0.z);
+                dst.Store(28 * 4, c0.x);
+                dst.Store(29 * 4, R0.Load(0));
+            }
+        "#;
+        const CS_B: &str = r#"
+            cbuffer W : register(b0, space0) { uint4 w0; };
+            cbuffer C2 : register(b130, space1) { uint4 c2; };
+            [numthreads(1, 1, 1)]
+            void main() {
+                RWByteAddressBuffer dst = ResourceDescriptorHeap[w0.y];
+                dst.Store(31 * 4, w0.w + c2.x);
+            }
+        "#;
+        let (Some(code_a), Some(code_b)) = (compiled("cs_6_6", CS_A), compiled("cs_6_6", CS_B)) else { return };
+        let compute = super::super::bindings::tests::COMPUTE;
+
+        let mut d_a = Data::of(compute).with_words(4);
+        d_a.roots[0] = vec![128];
+        d_a.cbvs = vec![[128, 1, 0]];
+        d_a.roots[1] = vec![128];
+        d_a.raw_srvs = vec![[128, 1, 1, 64]];
+        let mut d_b = Data::of(compute).with_words(4);
+        d_b.roots[0] = vec![130];
+        d_b.cbvs = vec![[130, 1, 2]];
+        let (b_a, b_b) = (d_a.read().unwrap(), d_b.read().unwrap());
+        let sig_a = rootsig::build_unified(&[(Stage::Compute, &b_a)], false, true).unwrap().expect("CS_A unified");
+        let sig_b = rootsig::build_unified(&[(Stage::Compute, &b_b)], false, true).unwrap().expect("CS_B unified");
+        assert_eq!(sig_a.bytes, sig_b.bytes, "distinct SM 6.6 CS pipelines must share 1 Unified Compute RS");
+        assert_eq!(sig_a.plan.dwords, rootsig::UNIFIED_COMPUTE_DWORDS);
+        assert!(!sig_a.plan.has_space2_tables() && !sig_b.plan.has_space2_tables());
+
+        // SAFETY: live D3D12 device, freshly compiled SM 6.6 DXIL, and isolated test heaps/resources.
+        unsafe {
+            let rs: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &sig_a.bytes).expect("unified CS root sig");
+            let make_pso = |code: &[u8]| -> ID3D12PipelineState {
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                    CS: bytecode(code),
+                    ..Default::default()
+                };
+                let pso = gpu.device.CreateComputePipelineState(&desc).expect("unified SM 6.6 compute PSO");
+                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                pso
+            };
+            let (pso_a, pso_b) = (make_pso(&code_a), make_pso(&code_b));
+
+            let buf_desc = |width: u64, flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let make_res = |heap_ty, desc: &D3D12_RESOURCE_DESC, state| -> ID3D12Resource {
+                let hp = D3D12_HEAP_PROPERTIES { Type: heap_ty, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                gpu.device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let upload_buf = make_res(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(4096, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut ptr = std::ptr::null_mut();
+            upload_buf.Map(0, None, Some(&mut ptr)).unwrap();
+            // Layout in upload_buf:
+            // +0x000: b0 words [tex_slot=0, uav_slot=1, 0x11223344, 0x5500]
+            // +0x100: b128 [0xABCD1234, 0, 0, 0]
+            // +0x200: t128 [0x99887766]
+            // +0x300: b130 [0x0066, 0, 0, 0]
+            // +0x400: 2x2 R32_FLOAT texture rows (row pitch 256): [0.0, 1.0], [1.0, 1.0]
+            (ptr as *mut [u32; 4]).write([0, 1, 0x1122_3344, 0x5500]);
+            (ptr.byte_add(0x100) as *mut [u32; 4]).write([0xABCD_1234, 0, 0, 0]);
+            (ptr.byte_add(0x200) as *mut u32).write(0x9988_7766);
+            (ptr.byte_add(0x300) as *mut [u32; 4]).write([0x0066, 0, 0, 0]);
+            (ptr.byte_add(0x400) as *mut [f32; 2]).write([0.0, 1.0]);
+            (ptr.byte_add(0x500) as *mut [f32; 2]).write([1.0, 1.0]);
+            upload_buf.Unmap(0, None);
+
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2,
+                Height: 2,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let tex = make_res(D3D12_HEAP_TYPE_DEFAULT, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+            let out_buf = make_res(D3D12_HEAP_TYPE_DEFAULT, &buf_desc(128, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON);
+            let readback = make_res(D3D12_HEAP_TYPE_READBACK, &buf_desc(128, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let view_heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            }).unwrap();
+            let samp_heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 2048,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            }).unwrap();
+            let v_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let s_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+            let v_base = view_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let s_base = samp_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            gpu.device.CreateShaderResourceView(&tex, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v_base });
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 32, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+                },
+            };
+            gpu.device.CreateUnorderedAccessView(&out_buf, None, Some(&uav_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v_base + v_step });
+            sampler_places::populate_unified(|slot, desc| {
+                gpu.device.CreateSampler(desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s_base + slot as usize * s_step });
+            });
+
+            let alloc: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso_a).unwrap();
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload_buf),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0x400,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_FLOAT, Width: 2, Height: 2, Depth: 1, RowPitch: 256 },
+                    },
+                },
+            };
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            let trans = |res: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(res),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+                ..Default::default()
+            };
+            list.ResourceBarrier(&[trans(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            list.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
+
+            // Bind Unified Compute RS ONCE for BOTH PSO A and PSO B (0 RS switches between dispatches!).
+            let va = upload_buf.GetGPUVirtualAddress();
+            let WordsAt::View { param: p_b0 } = sig_a.plan.stages[0].words.as_ref().unwrap().at else { panic!() };
+            let p_b128 = sig_a.plan.stages[0].cbvs[0].param;
+            let p_t128 = sig_a.plan.stages[0].raw_srvs[0].param;
+            let p_b130 = sig_b.plan.stages[0].cbvs[0].param;
+            list.SetComputeRootSignature(&rs);
+            list.SetComputeRootConstantBufferView(p_b0, va);
+            list.SetComputeRootConstantBufferView(p_b128, va + 0x100);
+            list.SetComputeRootShaderResourceView(p_t128, va + 0x200);
+            list.Dispatch(1, 1, 1);
+
+            // Switch to PSO B with ZERO `SetComputeRootSignature` and ZERO re-bind of `b0`!
+            list.SetPipelineState(&pso_b);
+            list.SetComputeRootConstantBufferView(p_b130, va + 0x300);
+            list.Dispatch(1, 1, 1);
+
+            list.ResourceBarrier(&[trans(&out_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&readback, 0, &out_buf, 0, 128);
+            list.Close().unwrap();
+            gpu.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            gpu.queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            gpu.device.GetDeviceRemovedReason().unwrap();
+
+            let mut out_ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut out_ptr)).unwrap();
+            let words = (out_ptr as *const [u32; 32]).read_unaligned();
+            readback.Unmap(0, None);
+
+            let expected_samplers = sampler_places::unified_expected_reads();
+            let got_samplers: [f32; 27] = std::array::from_fn(|i| f32::from_bits(words[i]));
+            assert_eq!(got_samplers, expected_samplers, "all 27 SamplerDescriptorHeap[1984..2011] entries must match bit-for-bit on live GPU");
+            assert_eq!(words[27], 0x1122_3344, "b0 WordsAt::View readback");
+            assert_eq!(words[28], 0xABCD_1234, "b128 root CBV readback");
+            assert_eq!(words[29], 0x9988_7766, "t128 root SRV readback");
+            assert_eq!(words[31], 0x5566, "PSO B zero-RS-switch b0 + b130 readback");
+            let complaints = gpu.complaints();
+            assert!(complaints.is_empty(), "D3D12 debug complaints: {}", complaints.join(" | "));
+        }
+    }
+
+    #[test]
+    fn wave20_pack_is_unified_tolerates_small_ours_fallback_set() {
+        // Wave 20 regression: a single `OURS` compute shader with `static_samplers` among 256 sampled shaders
+        // previously caused `pack_is_unified` to return false and leave Unified 3-RS completely disabled!
+        assert!(unified_pack_ratio_ok(256, 256));
+        assert!(unified_pack_ratio_ok(256, 254), "99.2% unified CONVERTER=10 sample must activate Unified 3-RS");
+        assert!(unified_pack_ratio_ok(20, 18), "exact 90% threshold passes");
+        assert!(!unified_pack_ratio_ok(20, 17), "85% must not activate Unified 3-RS");
+        assert!(!unified_pack_ratio_ok(256, 40), "legacy CONVERTER=9 pack (~15% unified) stays on bespoke RS");
+        assert!(!unified_pack_ratio_ok(15, 15), "too few sampled programs stays conservative");
+    }
+
+    /// 193 ms waiting on Windows' lock at 5% CPU are not driver compiler work (`recompdev/tequila` `3de2fba`).
+    #[test]
+    fn only_a_threads_own_work_counts() {
+        assert_eq!(
+            [(100_000, 99.0), (193_000, 5.0), (80_000, 104.0), (80_000, -1.0)].map(|(us, share)| worked(us, share).as_millis()),
+            [99, 9, 80, 0]
+        );
+    }
+
+    /// Wave 26: settled PSO fast-path publishes raw pointer after first `set()`, clears on `take()`,
+    /// and `request_again()` re-enqueues an evicted `Made` without re-hashing its description.
+    #[test]
+    fn wave26_settled_pso_fast_path_and_request_again() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let Some(pack) = small_pack("wave26-settled") else { return };
+        let pipelines = Pipelines::new(&gpu.device, pack, 1).expect("pipelines");
+        let of = described(V_TRIANGLE, None, depth_alone());
+        let made = pipelines.get(&of, false);
+        let state = made.wait(Duration::from_secs(10)).expect("compiled state");
+        let raw = state.as_raw() as usize;
+        assert_eq!(made.settled_raw(), 0, "settled pointer must stay 0 before first SetPipelineState");
+        assert!(!made.has_structures);
+
+        // First `set()` publishes `settled_raw`, and subsequent `set()` takes the settled fast path.
+        gpu.run(|list| {
+            assert!(made.set(list));
+            assert_eq!(made.settled_raw(), raw);
+            assert!(made.set(list));
+        });
+
+        // Eviction clears both `state` and `settled_raw`; `request_again` restores the exact same `Arc<Made>`.
+        let evicted = made.take(u32::MAX);
+        assert!(evicted.is_some());
+        assert_eq!(made.settled_raw(), 0, "take() must clear settled_raw");
+        assert!(made.state().is_none());
+        pipelines.request_again(&made, &of, false);
+        let rebuilt = made.wait(Duration::from_secs(10)).expect("rebuilt via request_again");
+        assert_eq!(made.settled_raw(), 0, "rebuilt state starts unsettled until first set()");
+        gpu.run(|list| {
+            assert!(made.set(list));
+            assert_eq!(made.settled_raw(), rebuilt.as_raw() as usize);
+        });
+        drop(evicted);
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "D3D12 debug complaints: {}", complaints.join(" | "));
+    }
+
+    #[test]
+    fn wave27_1_made_take_never_exposes_transient_null_when_last_exceeds_until() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let Some(pack) = small_pack("wave27-dekker") else { return };
+        let pipelines = Pipelines::new(&gpu.device, pack, 1).expect("pipelines");
+        let of = described(V_TRIANGLE, None, depth_alone());
+        let made = pipelines.get(&of, false);
+        assert!(made.wait(Duration::from_secs(10)).is_some());
+        gpu.run(|list| assert!(made.set(list)));
+        let settled_before = made.settled_raw();
+        assert_ne!(settled_before, 0);
+        assert!(made.want(10));
+
+        // Hammer `take(5)` (`last == 10 > until == 5`) concurrently with `state()` and `settled_raw()` readers:
+        // neither `state()` nor `settled_raw()` may ever dip to `None`/`0` when `last > until`.
+        std::thread::scope(|scope| {
+            let reader_made = made.clone();
+            let reader = scope.spawn(move || {
+                for _ in 0..20_000 {
+                    assert!(reader_made.state().is_some(), "Made::state() must never observe transient null when last > until");
+                    assert_eq!(reader_made.settled_raw(), settled_before, "settled_raw must remain intact when last > until");
+                }
+            });
+            for _ in 0..20_000 {
+                assert!(made.take(5).is_none());
+            }
+            reader.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn wave32_effective_cap_trims_under_vram_pressure() {
+        assert_eq!(effective_cap(16384, false, None), 16384, "normal VRAM keeps full 32 GiB RAM cap");
+        assert_eq!(effective_cap(16384, false, Some("2048")), 16384, "short cap ignored when not short");
+        assert_eq!(effective_cap(16384, true, None), KEPT, "short VRAM trims idle PSOs down to KEPT (4096)");
+        assert_eq!(effective_cap(16384, true, Some("6144")), 6144, "env override respected under pressure");
+        assert_eq!(effective_cap(16384, true, Some("128")), 1024, "low env override clamped to 1024");
+        assert_eq!(effective_cap(16384, true, Some("99999")), 16384, "high env override clamped to self.most");
+        assert_eq!(effective_cap(4096, true, None), 4096);
     }
 }

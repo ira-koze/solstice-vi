@@ -1,7 +1,8 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --other] [--raw]`: makes the pack from
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --other] [--raw]`: makes the pack from
 //! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`). `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list).
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use darner_shader::emit::validator::Validator;
-use darner_pack::{Card, has_raw, hash, make, make_raw, of_game, of_game_raw};
+use darner_pack::{Card, has_raw, hash, make, make_raw, of_game, of_game_raw, program, set_card};
 
 /// The containers of Darner's file: `VICPSHD1`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
@@ -43,29 +44,128 @@ fn validator() -> Option<PathBuf> {
     })
 }
 
+fn patch_pack(
+    base_path: &str,
+    out_path: &str,
+    containers: &[(u64, Vec<u8>)],
+    card: Card,
+    check: bool,
+) -> Result<(), String> {
+    const ENTRY_LEN: usize = 56;
+    let of_base = |e: std::io::Error| format!("{base_path}: {e}");
+    let of_out = |e: std::io::Error| format!("{out_path}: {e}");
+    set_card(card);
+    let mut val = if check { Some(Validator::load(validator().as_deref())?) } else { None };
+
+    let mut base = std::fs::File::open(base_path).map_err(of_base)?;
+    let mut head = [0u8; 16];
+    base.read_exact(&mut head).map_err(of_base)?;
+    if &head[..8] != b"HUSTLER2" {
+        return Err(format!("{base_path}: not a HUSTLER2 pack"));
+    }
+    let count = u32::from_le_bytes(head[8..12].try_into().expect("four")) as usize;
+    let mut table = vec![0u8; count * ENTRY_LEN];
+    base.read_exact(&mut table).map_err(of_base)?;
+    drop(base);
+
+    std::fs::copy(base_path, out_path).map_err(of_out)?;
+    let mut out = std::fs::OpenOptions::new().read(true).write(true).open(out_path).map_err(of_out)?;
+    let mut tail = out.seek(SeekFrom::End(0)).map_err(of_out)?;
+
+    let mut patched = 0usize;
+    for (h, container) in containers {
+        for res in program(*h, container) {
+            let m = res.map_err(|e| format!("{:016x} {:?}: {}", e.hash, e.stage, e.why))?;
+            if let Some(v) = val.as_mut() {
+                v.validate(&mut m.code.clone()).map_err(|why| format!("DXIL validation failed for {:016x} {:?}: {why}", m.hash, m.stage))?;
+            }
+            let stage_u8 = m.stage as u8;
+            let row_idx = (0..count).find(|&i| {
+                let r = &table[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
+                u64::from_le_bytes(r[..8].try_into().unwrap()) == m.hash && r[8] == stage_u8 && r[9] == m.form
+            });
+            let Some(i) = row_idx else {
+                eprintln!("  skip {:016x} stage={} form={} (not in base pack)", m.hash, stage_u8, m.form);
+                continue;
+            };
+            let row = &mut table[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
+            let old_code = u32::from_le_bytes(row[12..16].try_into().unwrap());
+            let old_bind = u32::from_le_bytes(row[48..52].try_into().unwrap());
+            out.write_all(&m.bindings).map_err(of_out)?;
+            out.write_all(&m.code).map_err(of_out)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&m.bindings).update(&m.code);
+            let digest = hasher.finalize();
+            row[12..16].copy_from_slice(&(m.code.len() as u32).to_le_bytes());
+            row[16..24].copy_from_slice(&tail.to_le_bytes());
+            row[24..48].copy_from_slice(&digest.as_bytes()[..24]);
+            row[48..52].copy_from_slice(&(m.bindings.len() as u32).to_le_bytes());
+            tail += (m.bindings.len() + m.code.len()) as u64;
+            patched += 1;
+            println!(
+                "  patched {:016x} stage={} ours={} bind {}->{} code {}->{} ({:+})",
+                m.hash,
+                stage_u8,
+                m.ours,
+                old_bind,
+                m.bindings.len(),
+                old_code,
+                m.code.len(),
+                m.code.len() as i64 - old_code as i64
+            );
+        }
+    }
+    out.seek(SeekFrom::Start(16)).map_err(of_out)?;
+    out.write_all(&table).map_err(of_out)?;
+    out.sync_all().map_err(of_out)?;
+    println!("Patched {patched} shader entries into {out_path} (validated={check})");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let mut raw = false;
-    let mut card = Card { nvidia: true, amd: false, lanes: 32 };
+    let mut patch_base: Option<String> = None;
+    let mut patch_hashes: HashSet<u64> = HashSet::new();
+    let mut card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32 };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
             "--check" => check = true,
             "--raw" => raw = true,
             "--against" => against = arguments.next(),
+            "--patch" => patch_base = arguments.next(),
+            "--hashes" => {
+                let raw_list = arguments.next().ok_or("--hashes wants comma-separated hex hashes")?;
+                for item in raw_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let h = u64::from_str_radix(item.trim_start_matches("0x"), 16)
+                        .map_err(|_| format!("invalid hex hash: {item}"))?;
+                    patch_hashes.insert(h);
+                }
+            }
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
-            "--amd" => card = Card { nvidia: false, amd: true, lanes: 64 },
-            "--other" => card = Card { nvidia: false, amd: false, lanes: 32 },
+            "--amd" => card = Card { nvidia: false, amd: true, rdna2: false, lanes: 64 },
+            "--rdna2" => card = Card { nvidia: false, amd: true, rdna2: true, lanes: 64 },
+            "--other" => card = Card { nvidia: false, amd: false, rdna2: false, lanes: 32 },
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--amd | --other] [--raw]".to_owned()) };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--patch <base.pack> --hashes <hex,...>] [--threads n] [--amd | --rdna2 | --other] [--raw]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
-    let containers = if std::path::Path::new(from).is_dir() {
+    let mut containers: Vec<(u64, Vec<u8>)> = if std::path::Path::new(from).is_dir() {
         if raw { of_game_raw(from.as_ref(), threads) } else { of_game(from.as_ref(), threads) }.map_err(of)?
     } else {
         collected(&std::fs::read(from).map_err(of)?)?.into_iter().map(|c| (hash(c), c.to_vec())).filter(|c| !raw || has_raw(c.0)).collect()
     };
+    if let Some(base) = patch_base {
+        if patch_hashes.is_empty() {
+            return Err("--patch requires --hashes <hex,...>".to_owned());
+        }
+        let mut seen = HashSet::new();
+        containers.retain(|(h, _)| patch_hashes.contains(h) && seen.insert(*h));
+        println!("Found {}/{} requested containers in {from}", containers.len(), patch_hashes.len());
+        return patch_pack(&base, to, &containers, card, check);
+    }
     // (One each: a validator takes one program at a time.)
     let validators: Vec<Mutex<Validator>> = if check { (0..threads).map(|_| Validator::load(validator().as_deref()).map(Mutex::new)).collect::<Result<_, _>>()? } else { Vec::new() };
     let turn = AtomicUsize::new(0);

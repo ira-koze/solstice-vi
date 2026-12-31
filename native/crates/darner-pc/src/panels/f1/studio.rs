@@ -928,8 +928,14 @@ fn entries(s: &State, page: PageId) -> Vec<(String, String)> {
             list
         }
         PageId::About => vec![
-            row("Darner", crate::panels::f1::base::gpu::build_name()),
-            row("Project", "git.gtahub.st/trustno1/darner"),
+            row("Edition", "Solstice VI (Native PC Edition)"),
+            row("Build", crate::panels::f1::base::gpu::build_name()),
+            row("Engine Core", "TrustNo1/Darner · CoinTosser/Hustler · hustler-amd · Tequila"),
+            row("CPU & Scheduler", "larp-more-better · larp-frontier · EngineHook · Coroq · Mothercore"),
+            row("KBM & PC Layer", "FiveNine/truekeys · skuza/VODKA · VCRR · PengVIn"),
+            row("Trainer & Mods", "WorldSmithTrainerVI · Kerosene · VISE · ViceHook"),
+            row("Upscaling & RT", "AMD FidelityFX FSR 4.1.2 / 3.1.6 FG · Standalone RTAO"),
+            row("Full Credits", "CREDITS.md & Solstice Studio"),
             row("Back", ""),
         ],
         PageId::Rename => vec![row("Profile name", &format!("{}|", u.typing))],
@@ -1168,15 +1174,54 @@ pub(super) fn act(s: &mut State, a: u32) {
         _ => {}
     }
 }
-pub(super) fn click(s: &mut State, hit: dmenu::Hit) {
+pub(super) fn cursor(s: &State) -> Option<usize> {
+    active(s).then(|| ui(s).cursor)
+}
+pub(super) fn hover(s: &mut State, hit: Option<dmenu::Hit>) -> bool {
+    let Some(page) = ui(s).page else { return false };
+    if let Some(dmenu::Hit::Row { row, .. }) = hit
+        && row > 0
+        && row <= entries(s, page).len()
+        && ui(s).cursor != row - 1
+    {
+        edit(s).cursor = row - 1;
+        edit(s).armed = None;
+        s.menu.note = None;
+        return true;
+    }
+    false
+}
+pub(super) fn click(s: &mut State, hit: dmenu::Hit, was_cursor: Option<usize>) {
+    let Some(page) = ui(s).page else { return };
     match hit {
         dmenu::Hit::Tab(i) if i < PAGES.len() => open(s, PAGES[i]),
-        dmenu::Hit::Row { row, .. } if row > 0 && row <= entries(s, ui(s).page.unwrap()).len() => {
-            if ui(s).cursor != row - 1 {
+        dmenu::Hit::Row { row, back, control, .. } if row > 0 && row <= entries(s, page).len() => {
+            let idx = row - 1;
+            let already = was_cursor == Some(idx);
+            if ui(s).cursor != idx {
+                edit(s).armed = None;
+                s.menu.note = None;
+            }
+            edit(s).cursor = idx;
+            if !already && !control {
+                return;
+            }
+            let choice_row = page == PageId::Plan
+                || (page == PageId::Profiles && idx == 0)
+                || (page == PageId::Home && idx == 8);
+            if back && choice_row {
+                act(s, LEFT);
+            } else {
+                act(s, CONFIRM);
+            }
+        }
+        dmenu::Hit::Scrollbar(permille) => {
+            let len = entries(s, page).len();
+            if len > 1 {
+                let idx = ((len - 1) * usize::from(permille) + 500) / 1000;
+                edit(s).cursor = idx.min(len - 1);
                 edit(s).armed = None;
             }
-            edit(s).cursor = row - 1;
-            act(s, CONFIRM);
         }
         dmenu::Hit::More => leave(s),
         _ => {}
@@ -1211,7 +1256,7 @@ pub(super) fn decorate(s: &State, v: &mut View) {
     v.expert = false;
     // The tools are a page of their own, not the simple view: its title says so (Expert
     // stays as it was underneath; anth_iv, 12-17).
-    v.title = "DARNER TOOLS".to_owned();
+    v.title = "SOLSTICE VI TOOLS".to_owned();
     v.graph.clear();
     let data = entries(s, page);
     let at = u.cursor.min(data.len() - 1);
@@ -1243,7 +1288,10 @@ pub(super) fn decorate(s: &State, v: &mut View) {
         PageId::Profiles=>"Six settings slots, separate from player saves. Loading imports shareable graphics and controls. Duplicate writes to the next slot. Existing slots require confirmation.".into(),
         PageId::Changes=>"Opening values are shown. Select one to restore it without changing other settings.".into(),
         PageId::Rename=>"Type letters, spaces or numbers. Enter saves. Esc cancels.".into(),
-        PageId::About=>format!("{}\nUse F1 to return to the game. F3 displays performance statistics.",u.result),
+        PageId::About => format!(
+            "{}\nSolstice VI builds directly on TrustNo1/Darner, CoinTosser/Hustler, Macko/hustler-amd, recompdev/Tequila, larp-more-better, cuddlyblanket/larp-frontier, EngineHook, InternalEXE/Coroq, sh4rron/VCRR, ERROR890/Mothercore, PengVIn, FiveNine/truekeys, skuza/VODKA, WorldSmithTrainerVI, Kerosene, VISE, ViceHook, and AMD FidelityFX.\nF1 Control Center · F3 HUD Stats · F4 Solstice Trainer · F11 Visual Forensics.",
+            u.result
+        ),
         PageId::Home if s.menu.look.pad => format!("{}\nHold L3 (left stick click) for fullscreen preview. Hold R3 (right stick click) to compare live graphics with the last edit. Undo and Redo are rows in this list. View goes back from these tools.",u.origin.map(|i|label_of(s,i)).unwrap_or_default()),
         PageId::Home=>format!("{}\nHold V for fullscreen preview. Hold B to compare live graphics with the last edit. Ctrl + Z / Y undoes or redoes graphics changes. T opens these tools.",u.origin.map(|i|label_of(s,i)).unwrap_or_default()),
     };

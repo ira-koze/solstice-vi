@@ -52,6 +52,7 @@ pub(super) fn made(d: &Desk, lists: Arc<Submission>, screen: Arc<Screen>, base: 
         met: Arc::new(Met::new(Arc::new(pack("of the device", &[(7, 3, 0, Vec::new(), Vec::new())])))),
         memory: (take, give),
         pace: Pace::new(|| None, |_| FRAMES.fetch_add(1, Relaxed) + 1),
+        ahead: None,
     })
 }
 
@@ -308,5 +309,37 @@ fn what_the_engine_creates_is_what_it_described() {
     let signature = asked!(device, 0x80, 1 => u32, blob.as_ptr() => *const u32, 16 => usize, 0 => usize);
     let others = [signature, asked!(device, 0x138, 0 => usize, 0 => usize), asked!(device, 0x148, 0 => usize, 0 => usize, 0 => usize)];
     assert!(others.iter().all(|o| o.0 == 0 && call!(o.1, 0x10) as u32 == 0));
+    d.quiet();
+}
+
+#[test]
+fn compute_pipeline_notifies_eager_compile_ahead() {
+    let Some(d) = Desk::new("ahead", &[], &[]) else { return };
+    let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_cb = seen.clone();
+    let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());
+    let screen = Arc::new(Screen::new(&d.gpu.device, d.gpu.queue.clone(), d.r.textures.clone(), Box::new(Asked), |_| None, |_| Vec::new()).unwrap());
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    let its = Device::new(Parts {
+        objects: Objects::new(lists, screen, 0),
+        writer: Writer::new(d.r.views.clone(), d.r.engine.views),
+        files: d.r.views.files.clone(),
+        hears: d.r.views.clone(),
+        met: Arc::new(Met::new(Arc::new(pack("of ahead", &[(7, 3, 0, Vec::new(), Vec::new())])))),
+        memory: (take, give),
+        pace: Pace::new(|| None, |_| FRAMES.fetch_add(1, Relaxed) + 1),
+        ahead: Some(Box::new(move |of| {
+            if let Some(h) = of.compute {
+                seen_cb.lock().unwrap().push(h);
+            }
+        })),
+    });
+    let dev = its.address();
+    let code = b"compute shader for eager compile";
+    let plain = [0x1234u64, code.as_ptr() as u64, code.len() as u64, 0, 0, 0, 0];
+    let (said, computing) = asked!(dev, 0x1f0, plain.as_ptr() => *const u64, 0 => u32, 0 => usize, 0 => usize);
+    assert_eq!(said, 0);
+    assert_eq!(*seen.lock().unwrap(), [created::hash(code)]);
+    assert_eq!(call!(computing, 0x10) as u32, 0);
     d.quiet();
 }

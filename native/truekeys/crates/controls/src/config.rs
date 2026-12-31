@@ -136,11 +136,24 @@ impl CameraMode {
     }
 }
 
+/// Opt-in mouse steering for aircraft (`[mouse] mouse_flight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseFlight {
+    /// Mouse moves the aircraft camera (default; pitch/roll stay on numpad).
+    Off,
+    /// Mouse controls pitch + roll (standard flight-sim stick; hold RMB to free-look).
+    PitchRoll,
+    /// Mouse controls pitch + yaw (arcade flight stick; hold RMB to free-look).
+    PitchYaw,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mouse {
     pub camera: CameraMode,
     pub sensitivity: f32,
     pub aim_sensitivity: f32,
+    /// Extra turn multiplier applied when zoomed into a sniper scope or binoculars.
+    pub scope_sensitivity: f32,
     pub vehicle_sensitivity: f32,
     pub invert_y: bool,
     /// Zoomed aim (scopes) turns slower, by the field of view.
@@ -167,6 +180,10 @@ pub struct Mouse {
     /// Vehicles: the follow camera's auto-center (camera.rs): 0 on (the game's), 1 off, 2 auto
     /// (held for a moment after the mouse moves).
     pub vehicle_auto_center: u8,
+    /// Opt-in aircraft mouse steering (`off`, `pitch_roll`, `pitch_yaw`; hold RMB to free-look).
+    pub mouse_flight: MouseFlight,
+    /// Sensitivity multiplier for `mouse_flight` (`0.1..=5.0`, default `1.0`).
+    pub mouse_flight_sensitivity: f32,
 }
 
 impl Default for Mouse {
@@ -175,6 +192,7 @@ impl Default for Mouse {
             camera: CameraMode::Native,
             sensitivity: 1.0,
             aim_sensitivity: 0.7,
+            scope_sensitivity: 1.0,
             vehicle_sensitivity: 1.0,
             invert_y: false,
             zoom_scale: true,
@@ -188,6 +206,8 @@ impl Default for Mouse {
             menu_pointer_speed: 1.0,
             phone_navigation_sensitivity: 0.0,
             vehicle_auto_center: 1,
+            mouse_flight: MouseFlight::Off,
+            mouse_flight_sensitivity: 1.0,
         }
     }
 }
@@ -226,16 +246,33 @@ pub struct Config {
     pub pressure_actions: Vec<String>,
     /// The world map: W A S D pan speed (screen pixels per second).
     pub map_pan_speed: f32,
+    /// The world map: mouse-at-screen-edge pan speed (screen pixels per second; 0 = off).
+    pub map_edge_pan_speed: f32,
     /// The world map's cursor: screen pixels per mouse count (at 1920 x 1080).
     pub map_cursor_speed: f32,
     /// The world map: mouse counts the left button may move and still be a click (a waypoint), not a drag.
     pub map_click_slop: i32,
+    /// Keyboard vehicle steering ramp rise time in ms (0 = instant / off).
+    pub steer_ramp_ms: u64,
+    /// On-foot slow-walk key (Grave / `~` by default; empty = off).
+    pub walk_key: Option<u16>,
+    /// On-foot movement stick magnitude while walking (0.1..=1.0).
+    pub walk_scale: f32,
+    /// Whether `walk_key` toggles walking on/off (`true`) or acts while held (`false`).
+    pub walk_toggle: bool,
+    /// Keys defined more than once in the same section (for conflict diagnostics).
+    pub duplicate_binds: Vec<(String, u16)>,
     /// F8 recordings also watch the equipped weapon with hardware watchpoints (devtools.rs).
     pub write_watch: bool,
     /// The world map: a drag moves the map the other way / the wheel zooms the other way.
     pub map_drag_invert: bool,
     pub map_wheel_invert: bool,
-    /// Actions the mod also writes into the game's own rows (write-side test).
+    /// Home gym equipment mouse lift/lower on RMB hold (`on` by default).
+    pub gym_mouse: bool,
+    /// Opt-in double-tap forward key (`W`) to sprint on foot (`off` by default).
+    pub double_tap_sprint: bool,
+    /// Actions the mod also writes into the game's own rows, for game code that reads those itself:
+    /// a motorbike's and a bicycle's lean, unless the file names others.
     pub write_actions: Vec<String>,
     /// Action whose whole object is dumped 80 ms into every key press (SNAP lines).
     pub snap_action: Option<String>,
@@ -263,7 +300,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, vodka: false, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, vodka: false, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_edge_pan_speed: 450.0, map_cursor_speed: 1.0, map_click_slop: 30, steer_ramp_ms: 120, walk_key: Some(0xC0), walk_scale: 0.38, walk_toggle: true, duplicate_binds: Vec::new(), write_watch: false, map_drag_invert: false, map_wheel_invert: false, gym_mouse: true, double_tap_sprint: false, write_actions: alloc::vec![String::from("VEH_MOVE_UD")], snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -640,10 +677,13 @@ impl Config {
                     notes.push(alloc::format!("line {}: {e}", n + 1));
                 }
             }
-            let binds = &mut cfg.sections[sec].binds;
-            match binds.iter_mut().find(|(c, _)| *c == code) {
-                Some(b) => b.1 = targets,
-                None => binds.push((code, targets)),
+            let sec_ref = &mut cfg.sections[sec];
+            match sec_ref.binds.iter_mut().find(|(c, _)| *c == code) {
+                Some(b) => {
+                    cfg.duplicate_binds.push((sec_ref.name.clone(), code));
+                    b.1 = targets;
+                }
+                None => sec_ref.binds.push((code, targets)),
             }
         }
         for s in &cfg.sections {
@@ -702,6 +742,62 @@ impl Config {
                     "map_pan_speed" => self.map_pan_speed = v,
                     _ => self.map_cursor_speed = v,
                 }
+            }
+            "map_edge_pan_speed" => {
+                if matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+                    self.map_edge_pan_speed = 0.0;
+                } else {
+                    self.map_edge_pan_speed = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=5000.0).contains(v))
+                        .ok_or_else(|| alloc::format!("{key}: expected 0-5000 (or off)"))?;
+                }
+            }
+            "steer_ramp_ms" => {
+                if matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+                    self.steer_ramp_ms = 0;
+                } else {
+                    self.steer_ramp_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|v| *v <= 1000)
+                        .ok_or_else(|| alloc::format!("{key}: expected 0-1000 ms (or off)"))?;
+                }
+            }
+            "walk_key" if value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "none" | "off") => {
+                self.walk_key = None;
+            }
+            "walk_key" => {
+                self.walk_key = Some(key_code(value).ok_or_else(|| alloc::format!("unknown key {value}"))?);
+            }
+            "walk_scale" => {
+                self.walk_scale = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.1..=1.0).contains(v))
+                    .ok_or_else(|| alloc::format!("{key}: expected 0.1-1.0"))?;
+            }
+            "walk_toggle" => {
+                self.walk_toggle = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    _ => return Err(alloc::format!("{key}: expected on or off")),
+                };
+            }
+            "gym_mouse" => {
+                self.gym_mouse = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    _ => return Err(alloc::format!("{key}: expected on or off")),
+                };
+            }
+            "double_tap_sprint" => {
+                self.double_tap_sprint = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    _ => return Err(alloc::format!("{key}: expected on or off")),
+                };
             }
             "map_click_slop" => self.map_click_slop = value.parse::<i32>().ok().filter(|v| (0..=200).contains(v)).ok_or_else(|| alloc::format!("{key}: expected 0-200"))?,
             "write_watch" => {
@@ -818,6 +914,7 @@ impl Config {
             }
             "sensitivity" => m.sensitivity = num(0.05, 10.0)?,
             "aim_sensitivity" => m.aim_sensitivity = num(0.05, 10.0)?,
+            "scope_sensitivity" => m.scope_sensitivity = num(0.05, 10.0)?,
             "vehicle_sensitivity" => m.vehicle_sensitivity = num(0.05, 10.0)?,
             "wheel_sensitivity" => m.wheel_sensitivity = num(0.05, 10.0)?,
             "invert_y" => m.invert_y = flag()?,
@@ -838,6 +935,15 @@ impl Config {
                     _ => return Err(alloc::format!("{key}: expected on, off or auto")),
                 }
             }
+            "mouse_flight" => {
+                m.mouse_flight = match value.to_ascii_lowercase().as_str() {
+                    "off" | "false" | "0" | "no" => MouseFlight::Off,
+                    "pitch_roll" | "roll" | "on" | "true" | "1" => MouseFlight::PitchRoll,
+                    "pitch_yaw" | "yaw" => MouseFlight::PitchYaw,
+                    _ => return Err(alloc::format!("{key}: expected off, pitch_roll or pitch_yaw")),
+                }
+            }
+            "mouse_flight_sensitivity" => m.mouse_flight_sensitivity = num(0.1, 5.0)?,
             _ => return Err(alloc::format!("unknown mouse setting {key}")),
         }
         Ok(())
@@ -1068,6 +1174,9 @@ impl Config {
         if let Some(p) = self.pressure_key {
             v.push(p);
         }
+        if let Some(w) = self.walk_key {
+            v.push(w);
+        }
         v.extend(self.keybind.iter().map(|(_, c)| *c));
         v.sort_unstable();
         v.dedup();
@@ -1096,6 +1205,83 @@ impl Config {
         self.sections
             .iter()
             .any(|s| s.binds.iter().any(|(_, t)| t.iter().any(|t| matches!(t.what, What::Pad(_)))))
+    }
+
+    /// Detects actionable keybind conflicts without false positives on stock `truekeys.ini`:
+    /// - duplicate key definitions inside the same section;
+    /// - duplicate `[native]` action bound to two different keys (excluding intentional combos like `SPECIAL_ABILITY`);
+    /// - gameplay/native bindings colliding with Darner overlay hotkeys (`F1/F3/F5/F7/F9/F10/F12`);
+    /// - special option keys (`aim_key`, `pressure_key`, `walk_key`) colliding with each other or `[foot]`/`[common]`.
+    pub fn detect_conflicts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (sec, code) in &self.duplicate_binds {
+            let msg = alloc::format!("[{sec}]: {} is bound more than once (last line wins)", key_name(*code));
+            if !out.contains(&msg) {
+                out.push(msg);
+            }
+        }
+        // Native actions assigned to two different keys (SPECIAL_ABILITY legitimately uses a 2-key combo).
+        let mut seen_native: Vec<(&str, u16)> = Vec::new();
+        for (action, code) in &self.keybind {
+            if action == "SPECIAL_ABILITY" {
+                continue;
+            }
+            if let Some(&(_, prev)) = seen_native.iter().find(|&&(a, _)| a == action) {
+                if prev != *code {
+                    let msg = alloc::format!(
+                        "[native]: {action} bound to both {} and {}",
+                        key_name(prev),
+                        key_name(*code)
+                    );
+                    if !out.contains(&msg) {
+                        out.push(msg);
+                    }
+                }
+            } else {
+                seen_native.push((action.as_str(), *code));
+            }
+        }
+        // Reserved host hotkeys (F1/F3/F5/F7/F9/F10/F12).
+        const RESERVED: &[(u16, &str)] = &[
+            (0x70, "F1 settings"),
+            (0x72, "F3 overlay"),
+            (0x74, "F5 clean HUD"),
+            (0x76, "F7 first-person"),
+            (0x78, "F9 overlay cycle"),
+            (0x79, "F10 settings"),
+            (0x7B, "F12 screenshot"),
+        ];
+        for &(rkey, what) in RESERVED {
+            if let Some((action, _)) = self.keybind.iter().find(|(_, k)| *k == rkey) {
+                out.push(alloc::format!("[native]: {} ({action}) collides with {what}", key_name(rkey)));
+            }
+            for sec in &self.sections {
+                if sec.binds.iter().any(|(k, ts)| *k == rkey && !ts.is_empty()) {
+                    out.push(alloc::format!("[{}]: {} collides with {what}", sec.name, key_name(rkey)));
+                }
+            }
+        }
+        if let (Some(a), Some(p)) = (self.aim_key, self.pressure_key) {
+            if a == p {
+                out.push(alloc::format!("[options]: aim_key and pressure_key both use {}", key_name(a)));
+            }
+        }
+        if let Some(w) = self.walk_key {
+            if self.aim_key == Some(w) {
+                out.push(alloc::format!("[options]: walk_key and aim_key both use {}", key_name(w)));
+            }
+            if self.pressure_key == Some(w) {
+                out.push(alloc::format!("[options]: walk_key and pressure_key both use {}", key_name(w)));
+            }
+            for sec_name in ["foot", "common"] {
+                if let Some(i) = self.index(sec_name) {
+                    if self.sections[i].binds.iter().any(|(k, ts)| *k == w && !ts.is_empty()) {
+                        out.push(alloc::format!("[{sec_name}]: {} is also bound as walk_key", key_name(w)));
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn summary(&self) -> String {
@@ -1440,6 +1626,13 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         let on = |a: &str, k: &str| c.keybind.iter().any(|(n, kk)| n == a && *kk == key_code(k).unwrap());
         assert!(on("INTERACT_LOCKON_VEH", "E") && !on("INTERACT_LOCKON_VEH", "Up"));
         assert!(on("VEH_HORN", "G") && !on("VEH_HORN", "E"));
+        // The boost needs the horn's action with it.
+        for state in ["car", "motorbike"] {
+            let t = c.lookup(&c.chain(state, false), key_code("B").unwrap()).expect("B in a vehicle");
+            for action in ["VEH_CAR_BOOST", "VEH_HORN"] {
+                assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, _, v) if n == action && *v == 1.0)), "{state}: {action}");
+            }
+        }
         let e = key_code("E").unwrap();
         for state in ["car", "boat", "passenger"] {
             let t = c.lookup(&c.chain(state, false), e).expect("E in a vehicle");
@@ -1554,12 +1747,14 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
 
     #[test]
     fn new_mouse_settings_parse() {
-        let (c, notes) = Config::parse("[mouse]\nvertical_sensitivity = 0.8\nno_coast = on\nmenu_hover = off\nmenu_click_on_item = false\nmenu_pointer_speed = 2\nphone_navigation_sensitivity = 0.33\n");
+        let (c, notes) = Config::parse("[mouse]\nvertical_sensitivity = 0.8\nscope_sensitivity = 0.6\nno_coast = on\nmenu_hover = off\nmenu_click_on_item = false\nmenu_pointer_speed = 2\nphone_navigation_sensitivity = 0.33\n");
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(c.mouse.vertical_sensitivity, 0.8);
+        assert_eq!(c.mouse.scope_sensitivity, 0.6);
         assert!(c.mouse.no_coast && !c.mouse.menu_hover && !c.mouse.menu_click_on_item);
         assert_eq!(c.mouse.menu_pointer_speed, 2.0);
         assert_eq!(c.mouse.phone_navigation_sensitivity, 0.33);
+        assert_eq!(Config::default().mouse.scope_sensitivity, 1.0);
     }
 
     #[test]
@@ -1606,5 +1801,79 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         for n in ["W", "7", "F10", "Mouse2", "WheelUp", "LShift", "Num8", "Period"] {
             assert_eq!(key_name(key_code(n).unwrap()), n);
         }
+    }
+
+    #[test]
+    fn wave10_options_parse_and_stock_file_has_zero_conflicts() {
+        let (stock, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(stock.map_edge_pan_speed, 450.0);
+        assert_eq!(stock.steer_ramp_ms, 120);
+        assert_eq!(stock.walk_key, key_code("Grave"));
+        assert!((stock.walk_scale - 0.38).abs() < 1e-5);
+        assert!(stock.walk_toggle);
+        assert!(stock.keys().contains(&key_code("Grave").unwrap()));
+        let conflicts = stock.detect_conflicts();
+        assert!(conflicts.is_empty(), "stock truekeys.ini must have zero conflicts: {conflicts:?}");
+        // Photo mode on F6, radio volume on Equals/Minus (no Mouse2/Tab collision).
+        let on = |a: &str| -> Vec<u16> { stock.keybind.iter().filter(|(n, _)| n == a).map(|&(_, k)| k).collect() };
+        assert_eq!(on("OPEN_PHOTO_MODE"), [key_code("F6").unwrap()]);
+        assert_eq!(on("FRONTEND_PHOTO_MODE"), [key_code("F6").unwrap()]);
+        assert_eq!(on("HUD_QUICK_SELECT_AUDIO_VOLUME_INCREASE"), [key_code("Equals").unwrap()]);
+        assert_eq!(on("HUD_QUICK_SELECT_AUDIO_VOLUME_DECREASE"), [key_code("Minus").unwrap()]);
+
+        // Off / custom values parse cleanly.
+        let (custom, notes) = Config::parse(
+            "[options]\nmap_edge_pan_speed = off\nsteer_ramp_ms = off\nwalk_key = none\nwalk_scale = 0.5\nwalk_toggle = off\n",
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(custom.map_edge_pan_speed, 0.0);
+        assert_eq!(custom.steer_ramp_ms, 0);
+        assert_eq!(custom.walk_key, None);
+        assert_eq!(custom.walk_scale, 0.5);
+        assert!(!custom.walk_toggle);
+    }
+
+    #[test]
+    fn conflict_detector_catches_duplicates_reserved_keys_and_option_collisions() {
+        let bad = "[options]\naim_key = LAlt\npressure_key = LAlt\nwalk_key = W\n[native]\nF1 = JUMP\nA = SPRINT\nB = SPRINT\n[foot]\nW = MOVE_UP_ONLY\nW = JUMP\n";
+        let (cfg, notes) = Config::parse(bad);
+        assert!(notes.is_empty(), "{notes:?}");
+        let conflicts = cfg.detect_conflicts();
+        assert!(conflicts.iter().any(|c| c.contains("[foot]: W is bound more than once")), "{conflicts:?}");
+        assert!(conflicts.iter().any(|c| c.contains("SPRINT bound to both A and B")), "{conflicts:?}");
+        assert!(conflicts.iter().any(|c| c.contains("F1 (JUMP) collides with F1 settings")), "{conflicts:?}");
+        assert!(conflicts.iter().any(|c| c.contains("aim_key and pressure_key")), "{conflicts:?}");
+        assert!(conflicts.iter().any(|c| c.contains("walk_key")), "{conflicts:?}");
+    }
+
+    #[test]
+    fn wave13_nitro_bike_lean_gym_flight_and_double_tap_sprint_parse_cleanly() {
+        let (stock, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(stock.write_actions, ["VEH_MOVE_UD"]);
+        assert!(stock.gym_mouse);
+        assert!(!stock.double_tap_sprint);
+        assert_eq!(stock.mouse.mouse_flight, MouseFlight::Off);
+        assert_eq!(stock.mouse.mouse_flight_sensitivity, 1.0);
+        // Bike lean on Num8/Num5 uses native lean actions rather than pad:LS_UP/DOWN.
+        for state in ["motorbike", "bicycle"] {
+            let chain = stock.chain(state, false);
+            let fwd = stock.lookup(&chain, key_code("Num8").unwrap()).unwrap();
+            let back = stock.lookup(&chain, key_code("Num5").unwrap()).unwrap();
+            assert!(fwd.iter().any(|t| matches!(&t.what, What::Action(n, _, v) if n == "VEH_MOVE_UD" && *v < 0.0)));
+            assert!(back.iter().any(|t| matches!(&t.what, What::Action(n, _, v) if n == "VEH_MOVE_UD" && *v > 0.0)));
+        }
+        let (custom, notes) = Config::parse(
+            "[options]\ngym_mouse = off\ndouble_tap_sprint = on\n[mouse]\nmouse_flight = pitch_yaw\nmouse_flight_sensitivity = 1.75\n",
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!custom.gym_mouse);
+        assert!(custom.double_tap_sprint);
+        assert_eq!(custom.mouse.mouse_flight, MouseFlight::PitchYaw);
+        assert_eq!(custom.mouse.mouse_flight_sensitivity, 1.75);
+        assert_eq!(Config::parse("[mouse]\nmouse_flight = pitch_roll\n").0.mouse.mouse_flight, MouseFlight::PitchRoll);
+        let (_, bad) = Config::parse("[options]\ngym_mouse = maybe\ndouble_tap_sprint = 2\n[mouse]\nmouse_flight = warp\nmouse_flight_sensitivity = 99\n");
+        assert_eq!(bad.len(), 4, "{bad:?}");
     }
 }

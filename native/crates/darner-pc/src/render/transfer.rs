@@ -81,6 +81,97 @@ impl Uploads {
     }
 }
 
+/// Committed `D3D12_HEAP_TYPE_DEFAULT` ring buffer used to stage `ResolveQueryData` before
+/// `CopyBufferRegion` into tiled `CreateReservedResource` `Space` windows.
+///
+/// On AMD RDNA 2 (`RX 6950 XT`), `ResolveQueryData` directly targeting a `CreateReservedResource`
+/// tiled buffer silently writes zeroes, whereas resolving into a committed `DEFAULT` buffer and
+/// copying via `CopyBufferRegion` writes the exact hardware occlusion/timestamp values.
+#[derive(Default)]
+struct QueryRing {
+    buffer: OnceLock<ID3D12Resource>,
+    cursor: AtomicU64,
+}
+
+impl QueryRing {
+    /// 1 MiB per queue (131,072 8-byte query answers): lazily allocated, lock-free ring across in-flight frames.
+    const BYTES: u64 = 1 << 20;
+
+    fn buffer(&self, device: &ID3D12Device) -> Result<ID3D12Resource, String> {
+        if let Some(b) = self.buffer.get() {
+            return Ok(b.clone());
+        }
+        let made = create_query_scratch(device, Self::BYTES)?;
+        Ok(self.buffer.get_or_init(|| made).clone())
+    }
+
+    fn take(&self, device: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
+        debug_assert!(bytes != 0 && bytes <= Self::BYTES && bytes.is_multiple_of(8));
+        let buffer = self.buffer(device)?;
+        let mut cur = self.cursor.load(Relaxed);
+        loop {
+            let off = cur % Self::BYTES;
+            let (start, next) = if off + bytes <= Self::BYTES {
+                (off, cur.wrapping_add(bytes))
+            } else {
+                (0, cur.wrapping_sub(off).wrapping_add(Self::BYTES).wrapping_add(bytes))
+            };
+            match self.cursor.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                Ok(_) => return Ok((buffer, start)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+fn create_query_scratch(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, String> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = super::super::space::buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed DEFAULT buffer creation for query resolve staging.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut made,
+        )
+    }
+    .map_err(err("a staging buffer for queries"))?;
+    made.ok_or_else(|| "no staging buffer for queries".into())
+}
+
+/// Emits an Enhanced Buffer Barrier (`SYNC_COPY -> SYNC_COPY`) on a query staging buffer.
+///
+/// # Safety
+/// `list` must be open and `resource` must remain alive for the duration of the call.
+pub(super) unsafe fn query_scratch_barrier(
+    list: &ID3D12GraphicsCommandList7,
+    resource: &ID3D12Resource,
+    before: D3D12_BARRIER_ACCESS,
+    after: D3D12_BARRIER_ACCESS,
+) {
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: before,
+        AccessAfter: after,
+        // SAFETY: borrowed interface pointer, never dropped; `resource` outlives the barrier call.
+        pResource: unsafe { std::mem::transmute::<usize, ManuallyDrop<Option<ID3D12Resource>>>(resource.as_raw() as usize) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+    };
+    // SAFETY: valid single-element buffer barrier group on an open list.
+    unsafe { list.Barrier(&[group]) };
+}
+
 /// The card's queries.
 #[derive(Default)]
 pub(crate) struct Queries {
@@ -89,6 +180,11 @@ pub(crate) struct Queries {
     /// The card's clock, which answers at once: places are used one after the other.
     clock: OnceLock<ID3D12QueryHeap>,
     asked: AtomicU32,
+    /// Per-queue committed `DEFAULT` staging rings (`[0]` Direct, `[1]` Compute) for tiled `Space` windows.
+    staging: [QueryRing; 2],
+    /// Oversized one-shot staging buffers (`bytes > QueryRing::BYTES`), retired after `FRAMES`.
+    oversize: Mutex<VecDeque<(u64, ID3D12Resource)>>,
+    frame: AtomicU64,
 }
 
 impl Queries {
@@ -107,6 +203,29 @@ impl Queries {
             }
         };
         Ok((heap, self.asked.fetch_add(1, Relaxed) % Self::CLOCKS))
+    }
+
+    /// Reserves `bytes` (8-byte aligned) in a committed `DEFAULT` staging buffer for `compute_queue`.
+    pub(super) fn stage(&self, device: &ID3D12Device, compute_queue: bool, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
+        if bytes <= QueryRing::BYTES {
+            return self.staging[usize::from(compute_queue)].take(device, bytes);
+        }
+        let made = create_query_scratch(device, bytes.next_multiple_of(65536))?;
+        let now = self.frame.load(Relaxed);
+        self.oversize.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, made.clone()));
+        Ok((made, 0))
+    }
+
+    pub(super) fn frame(&self) {
+        let now = self.frame.fetch_add(1, Relaxed) + 1;
+        let mut gone = Vec::new();
+        let mut q = self.oversize.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|(since, _)| since + FRAMES <= now) {
+            gone.push(q.pop_front().expect("just seen").1);
+        }
+        drop(q);
+        // (Freed outside the lock.)
+        drop(gone);
     }
 }
 
@@ -236,9 +355,20 @@ impl Recorder {
             if targets.is_empty() && !depth && !stencil || !self.begin() {
                 return;
             }
+            self.flush_mesh_batch();
             self.put(at::WORKED, 1u8);
             self.barriers();
             let (r, list) = (self.shared(), self.list());
+            let mut diverted_dsv = None;
+            if depth && !stencil
+                && let Ok((tex, t)) = self.targets.get(&r.textures, of_depth, true)
+                && t.bound.first().is_some_and(|b| b.1 == Layout::Depth)
+            {
+                diverted_dsv = self.local_shadow.clear(&r.device, &tex, pc_format(t.format()), r.space.frames());
+                if diverted_dsv.is_some() {
+                    self.targets_of = None;
+                }
+            }
             if let Err(why) = self.bind_targets(&list) {
                 r.why(&format!("a clear: {why}"));
                 return;
@@ -258,7 +388,7 @@ impl Recorder {
             }
             if depth || stencil {
                 match self.targets.get(&r.textures, of_depth, true) {
-                    Ok((_, t)) => {
+                    Ok((tex, t)) => {
                         // What a view only tests against is not cleared through it.
                         let writes = |plane: usize| t.bound.get(plane).is_some_and(|b| b.1 == Layout::Depth);
                         let mut what = D3D12_CLEAR_FLAGS(0);
@@ -269,7 +399,8 @@ impl Recorder {
                         }
                         if what.0 != 0 {
                             let at = value(of_depth);
-                            list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4), None::<&[RECT]>);
+                            let dsv = diverted_dsv.or_else(|| self.local_shadow.diverted_handle(&tex)).unwrap_or(t.at);
+                            list.ClearDepthStencilView(dsv, what, get::<f32>(at), get::<u8>(at + 4), None::<&[RECT]>);
                         }
                     }
                     Err(why) => r.why(&format!("a clear: {why}")),
@@ -292,6 +423,7 @@ impl Recorder {
             if !self.begin() {
                 return;
             }
+            self.flush_mesh_batch();
             self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let r = self.shared();
@@ -331,10 +463,15 @@ impl Recorder {
 
     /// Copies bytes from one title address to another.
     pub(crate) fn copy_bytes(&mut self, to: u64, from: u64, len: u64) -> Result<(), String> {
+        self.flush_mesh_batch();
         let r = self.shared();
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
+        if let Some(touch) = self.touch() {
+            touch.bytes(r.space.va(to), len, true);
+            touch.bytes(r.space.va(from), len, false);
+        }
         let list = self.list();
         self.tracker.emit(&list);
         while len != 0 {
@@ -347,7 +484,7 @@ impl Recorder {
             (to, from, len) = (to + run, from + run, len - run);
         }
         // (What reads them waits for the copy.)
-        self.tracker.memory();
+        self.tracker.memory_copy();
         Ok(())
     }
 
@@ -373,6 +510,44 @@ impl Recorder {
         Ok(())
     }
 
+    /// Rows of a texture of ours into the title's memory at `address`, staged into a bounded VRAM shelf on the Direct queue and
+    /// DMA'd over PCIe by the dedicated D3D12 `COPY` queue (falling back transparently to direct `rows_to` if the shelf is full).
+    #[allow(clippy::too_many_arguments)]
+    fn rows_to_offloaded(
+        &self,
+        list: &ID3D12GraphicsCommandList7,
+        t: &Tex,
+        part: u32,
+        rows: Rows,
+        shown: Result<bool, String>,
+        offload: &super::super::submit::CopyOffload,
+        list_key: (usize, u64),
+    ) -> Result<(), String> {
+        let (r, Rows { address, bytes, footprint }) = (self.shared(), rows);
+        match shown {
+            Ok(true) => {}
+            Ok(false) => return Err("rows for the processor lie where the card has memory of its own".into()),
+            Err(why) => return Err(format!("rows for the processor: {why}")),
+        }
+        let (buffer, at) = r.space.place(address).ok_or("rows for the processor outside the space")?;
+        if at % u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0 || r.space.room(address) < bytes {
+            return Err(format!("rows for the processor at a place no copy goes to: {:#x}", at % 4096));
+        }
+        let from = Spot { resource: t.resource.clone(), rows: None, part };
+        if let Some((vram_buf, src_offset)) = offload.stage_readback(list_key, buffer.clone(), at, bytes) {
+            let to_vram = Spot { resource: vram_buf, rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: src_offset, Footprint: footprint }), part: 0 };
+            // SAFETY: VRAM texture (`DIRECT_QUEUE_COMMON`/`COMMON`) -> exclusive VRAM staging buffer (`DEFAULT`/`COMMON`).
+            unsafe { list.CopyTextureRegion(&to_vram.api(), 0, 0, 0, &from.api(), None) };
+        } else {
+            let to = Spot { resource: buffer.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
+            // SAFETY: zero-stall direct fallback when VRAM shelf is temporarily full.
+            unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), None) };
+        }
+        r.textures.counts.rows.fetch_add(1, Relaxed);
+        r.textures.counts.row_bytes.fetch_add(bytes, Relaxed);
+        Ok(())
+    }
+
     /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through.
     ///
     /// # Safety
@@ -381,27 +556,62 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
-        let written = self.r.textures.written();
+        let mut written = self.r.textures.written();
         // SAFETY: the caller's.
         if written.is_empty() || !unsafe { self.begin() } {
             return;
         }
+        self.flush_mesh_batch();
+        if overlap::live() && !listing::on() {
+            // (Those go first as well as in front: two may lie in the same memory, and these were written before.)
+            let [mut ahead, at_the_end] = overlap::at_an_end(written);
+            if !ahead.is_empty() {
+                self.end();
+                // SAFETY: as above.
+                if unsafe { self.begin() } {
+                    // SAFETY: as above.
+                    unsafe { self.barriers() };
+                    self.put_all_in_place(&ahead);
+                    self.end();
+                    ahead.clear();
+                }
+                // SAFETY: as above.
+                if at_the_end.is_empty() && ahead.is_empty() || !unsafe { self.begin() } {
+                    return;
+                }
+            }
+            ahead.extend(at_the_end);
+            written = ahead;
+        }
         // SAFETY: as above.
         unsafe { self.barriers() };
+        self.put_all_in_place(&written);
+    }
+
+    /// These textures go to where the title's processor reads them, in the open list (using hardware `COPY` offload when active).
+    fn put_all_in_place(&mut self, written: &[Arc<Tex>]) {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        if let Some(touch) = self.touch() {
+            written.iter().for_each(|t| touch.reads(t.id, By::Copy));
+        }
         self.mark(clock::COPIES, || "rows for the title's processor".into());
         let list = self.list();
+        let offload_key = (!self.compute_queue).then(|| self.open.as_ref().map(|o| (o.number, o.name))).flatten();
         self.tracker.emit(&list);
-        for t in &written {
-            self.put_in_place(&list, t);
+        for t in written {
+            self.put_in_place_for(&list, t, offload_key);
             self.tracker.after_visit(t, Range::whole(t));
         }
-        self.tracker.memory();
+        // CPU-only readback into title memory at frame end; `leave()` flushes the list boundary.
         self.worked = true;
     }
 
     /// One of those, in a list that has it at home.
     pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) {
+        self.put_in_place_for(list, t, None);
+    }
+
+    fn put_in_place_for(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>, offload_key: Option<(usize, u64)>) {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
         let shown = p.show(&self.r.space);
@@ -413,7 +623,15 @@ impl Recorder {
             self.r.textures.wrote(vec![t.clone()]);
             return;
         }
-        if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
+        let res = if let Some(list_key) = offload_key
+            && super::super::submit::copy_queue_readback_enabled()
+            && let Some(offload) = self.r.lists.copy_offload()
+        {
+            self.rows_to_offloaded(list, t, 0, p.rows, shown, offload, list_key)
+        } else {
+            self.rows_to(list, t, 0, p.rows, shown)
+        };
+        if let Err(why) = res {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
         }
     }
@@ -462,9 +680,10 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function for the address of its object.
         unsafe {
             let to = get::<u64>(item + 0x50);
-            if to == 0 || !self.begin() {
+            if to == 0 || !self.begin_apart(false) {
                 return;
             }
+            self.flush_mesh_batch();
             self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);
@@ -501,6 +720,9 @@ impl Recorder {
             let (b, b_len) = self.buffer_of(get(from + end::OBJECT))?;
             let (a_at, b_at, size) = (get::<u64>(to + end::FROM), get::<u64>(from + end::FROM), get::<u64>(from + end::SIZE));
             let size = if size == u64::MAX { a_len.saturating_sub(a_at).min(b_len.saturating_sub(b_at)) } else { size };
+            if !self.begin_apart(false) {
+                return Err("no list to be had".into());
+            }
             self.copy_bytes(a + a_at, b + b_at, size)
         }
     }
@@ -515,6 +737,9 @@ impl Recorder {
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
+            if let Some(touch) = self.touch() {
+                touch.bytes(r.space.va(address), len, true);
+            }
             let list = self.list();
             self.tracker.emit(&list);
             while len != 0 {
@@ -524,7 +749,7 @@ impl Recorder {
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
-            self.tracker.memory();
+            self.tracker.memory_copy();
             Ok(())
         }
     }
@@ -749,6 +974,9 @@ impl Recorder {
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
+                if let Some(touch) = self.touch() {
+                    touch.reads(t.id, By::Copy);
+                }
             }
         }
         let list = self.list();
@@ -759,6 +987,9 @@ impl Recorder {
     fn wrote(&mut self, side: &Side) {
         if let Side::Ours(t) = side {
             self.tracker.wrote(t);
+            if let Some(touch) = self.touch() {
+                touch.writes.push(t.id);
+            }
         }
     }
 
@@ -769,7 +1000,7 @@ impl Recorder {
             }
         }
         // (What reads it waits for the copy.)
-        self.tracker.memory();
+        self.tracker.memory_copy();
         self.worked = true;
     }
 
@@ -823,6 +1054,7 @@ impl Recorder {
             if !self.begin() {
                 return;
             }
+            self.flush_mesh_batch();
             match self.query_heap(q) {
                 Ok((heap, kind)) => {
                     self.list().BeginQuery(&heap, kind, n);
@@ -841,6 +1073,7 @@ impl Recorder {
     pub(crate) unsafe fn query_ends_at(&mut self, q: usize, n: u32) {
         // SAFETY: the caller's.
         unsafe {
+            self.flush_mesh_batch();
             match self.query_heap(q) {
                 Ok((heap, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
                     Some(k) => {
@@ -883,17 +1116,34 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function that notes who was asked.
         unsafe {
             let to = get::<u64>(q + ANSWERS) + 8 * u64::from(i);
-            if self.begin() {
+            if self.begin_apart(true) {
+                self.flush_mesh_batch();
                 let r = self.shared();
                 self.barriers();
                 let list = self.list();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
+                self.answers_at(to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
-                        list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, buffer, at);
-                        self.tracker.memory();
+                        if r.space.is_shown_span(to, 8) {
+                            list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, buffer, at);
+                        } else {
+                            match r.queries.stage(&r.device, self.compute_queue, 8) {
+                                Ok((scratch, scratch_at)) => {
+                                    list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, &scratch, scratch_at);
+                                    query_scratch_barrier(&list, &scratch, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+                                    list.CopyBufferRegion(buffer, at, &scratch, scratch_at, 8);
+                                    query_scratch_barrier(&list, &scratch, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
+                                }
+                                Err(why) => {
+                                    r.why(&why);
+                                    list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, buffer, at);
+                                }
+                            }
+                        }
+                        self.tracker.memory_copy();
                         self.worked = true;
                     }
                     (Err(why), _) => r.why(&why),
@@ -944,6 +1194,7 @@ impl Recorder {
             if runs.is_empty() || !self.begin() {
                 return;
             }
+            self.flush_mesh_batch();
             let r = self.shared();
             let (heap, kind) = match self.query_heap(q) {
                 Ok(h) => h,
@@ -955,15 +1206,50 @@ impl Recorder {
             self.barriers();
             let list = self.list();
             self.tracker.emit(&list);
+            let mut staged: Vec<(ID3D12Resource, u64, ID3D12Resource, u64, u64)> = Vec::new();
             for (from, count) in runs {
+                let bytes = 8 * u64::from(count);
                 let to = address + 8 * u64::from(from);
-                self.reach("a query's result", to, 8 * u64::from(count));
+                self.reach("a query's result", to, bytes);
+                self.answers_at(to, bytes);
                 match r.space.place_of_any(to) {
-                    Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
+                    Some((buffer, at)) => {
+                        if r.space.is_shown_span(to, bytes) {
+                            list.ResolveQueryData(&heap, kind, from, count, buffer, at);
+                        } else {
+                            match r.queries.stage(&r.device, self.compute_queue, bytes) {
+                                Ok((scratch, scratch_at)) => {
+                                    list.ResolveQueryData(&heap, kind, from, count, &scratch, scratch_at);
+                                    staged.push((buffer.clone(), at, scratch, scratch_at, bytes));
+                                }
+                                Err(why) => {
+                                    r.why(&why);
+                                    list.ResolveQueryData(&heap, kind, from, count, buffer, at);
+                                }
+                            }
+                        }
+                    }
                     None => r.why("answers to queries outside the space"),
                 }
             }
-            self.tracker.memory();
+            if !staged.is_empty() {
+                let mut distinct: Vec<ID3D12Resource> = Vec::with_capacity(1);
+                for (_, _, scratch, _, _) in &staged {
+                    if !distinct.iter().any(|seen| seen.as_raw() == scratch.as_raw()) {
+                        distinct.push(scratch.clone());
+                    }
+                }
+                for scratch in &distinct {
+                    query_scratch_barrier(&list, scratch, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+                }
+                for (dst, dst_at, scratch, scratch_at, bytes) in &staged {
+                    list.CopyBufferRegion(dst, *dst_at, scratch, *scratch_at, *bytes);
+                }
+                for scratch in &distinct {
+                    query_scratch_barrier(&list, scratch, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
+                }
+            }
+            self.tracker.memory_copy();
             self.worked = true;
         }
     }

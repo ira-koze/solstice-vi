@@ -53,6 +53,8 @@
     0xd2b169b82f67ec5b, // The ray pre-pass (alpha)
     0xdd411d22d78b3625, // The ray bin builder
     0xdf3cf10a274e26ca, // The static cylinder emitter
+    // The static sphere emitter: inactive lanes can keep a float's bits as the address of the read at 0x4128.
+    0x06cf47dbd76827cd, // The static sphere emitter
     0xe24dff38794241ab, // The classified sky ambient map (16 form)
     0xeae3498e6553afa8, // The raster classification's list counts
     0xe798cc38df9dabc0, // The light map propagation

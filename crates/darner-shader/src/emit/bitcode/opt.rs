@@ -665,6 +665,7 @@ impl Module {
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
         self.optimise_in(passes, false);
+        self.look_at_both_ballot_words();
     }
 
     /// [`Self::optimise`] of a program: a compute program that requires waves of 32 lanes
@@ -747,11 +748,101 @@ impl Module {
         if plain && self.branch_on_plain_conditions() && passes & DEAD != 0 {
             self.optimise_in(DEAD, wave32);
         }
+        if !wave32 {
+            self.look_at_both_ballot_words();
+        }
+    }
+
+    /// A console program of 32 lanes takes the first lane that is there from the first word of a
+    /// ballot alone. A host may run it with 64 (AMD's driver does so with pixel programs, which
+    /// cannot ask for a width): once the first 32 lanes are gone there is no such bit, the lane
+    /// read is none, and what is drawn is black in blocks. So where only that bit is taken of a
+    /// ballot and nobody reads its second word, that one is looked at too, preserving `-1` when
+    /// both words are zero. Nothing changes where the host's waves have 32 lanes at the most.
+    /// `DARNER_BOTH_BALLOT_WORDS=0`: the first alone.
+    /// Adapted from Macko/hustler-amd Beta 6 (`pyrodonkey/Hustler-AMD 3f038a6`, GPL-3.0-or-later).
+    pub(crate) fn look_at_both_ballot_words(&mut self) {
+        if !crate::emit::lower::both_ballot_words_enabled() {
+            return;
+        }
+        let mut readers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &i in self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)) {
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(of) = v {
+                    readers.entry(of).or_default().push(i);
+                }
+            });
+        }
+        // The first bit's place in a first word, by the instruction that asks for it.
+        let mut found: FxHashMap<u32, (V, u32)> = FxHashMap::default();
+        for &word in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Extract(ballot @ V::Inst(at), 0) = self.insts[word as usize].op else {
+                continue;
+            };
+            let Some(&[bit]) = readers.get(&word).map(Vec::as_slice) else {
+                continue;
+            };
+            let is_ballot = matches!(
+                &self.insts[at as usize].op,
+                &Op::Call(f, _) if self.funcs[f as usize].name == "dx.op.waveActiveBallot"
+            );
+            let is_firstbit_lo = matches!(
+                &self.insts[bit as usize].op,
+                &Op::Call(f, ref args)
+                    if self.funcs[f as usize].name == "dx.op.unaryBits.i32"
+                        && args.len() == 2
+                        && self.int_value(args[0]) == Some(32)
+                        && args[1] == V::Inst(word)
+            );
+            if is_ballot
+                && is_firstbit_lo
+                && !readers[&at]
+                    .iter()
+                    .any(|&i| matches!(self.insts[i as usize].op, Op::Extract(_, 1)))
+            {
+                found.insert(bit, (ballot, word));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let (i1t, i32t, zero, n32) = (self.int(1), self.int(32), self.i32(0), self.i32(32));
+        for b in 0..self.blocks.len() {
+            if !self.blocks[b].body.iter().any(|i| found.contains_key(i)) {
+                continue;
+            }
+            let old = std::mem::take(&mut self.blocks[b].body);
+            let mut body = Vec::with_capacity(old.len() + 7);
+            for i in old {
+                if let Some(&(ballot, word)) = found.get(&i) {
+                    let Op::Call(f, args) = self.insts[i as usize].op.clone() else {
+                        unreachable!()
+                    };
+                    let word = V::Inst(word);
+                    let mut new = |ty, op| {
+                        let at = self.insts.len() as u32;
+                        self.insts.push(Inst { ty, op });
+                        body.push(at);
+                        V::Inst(at)
+                    };
+                    let second = new(i32t, Op::Extract(ballot, 1));
+                    let low = new(i32t, Op::Call(f, vec![args[0], word]));
+                    let high = new(i32t, Op::Call(f, vec![args[0], second]));
+                    let high = new(i32t, Op::Bin(Bin::Add, high, n32));
+                    let no_low = new(i1t, Op::Cmp(pred::EQ, word, zero));
+                    let has_high = new(i1t, Op::Cmp(pred::NE, second, zero));
+                    let in_high = new(i1t, Op::Bin(Bin::And, no_low, has_high));
+                    self.insts[i as usize].op = Op::Select(in_high, high, low);
+                }
+                body.push(i);
+            }
+            self.blocks[b].body = body;
+        }
     }
 
     /// Exchanges the targets of a branch on a negated condition, once per negation, and says
     /// whether any was. Edges and so the joins' predecessors stay as they are. (vodka #3969.)
-    fn branch_on_plain_conditions(&mut self) -> bool {
+    pub(crate) fn branch_on_plain_conditions(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else { continue };
@@ -4790,5 +4881,130 @@ mod tests {
             );
             k.m.write();
         }
+    }
+
+    /// A lane taken from the ballot of `left`, by its first word alone or (`both`) by both words.
+    fn first_lane_left(both: bool) -> (crate::emit::shader::Shader, usize, V) {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(true);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let ptr = s.m.global("out", i32t, 3);
+        let four = s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let index = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let n3 = s.m.i32(3);
+        let left = s.m.cmp(b, pred::NE, index, n3);
+        let ballot = s.op(b, "waveActiveBallot", Attr::NoUnwind, four, 116, &[left]);
+        let low = s.m.extract(b, ballot, 0);
+        let mut lane = s.op(b, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[low]);
+        if both {
+            let (zero, n32) = (s.m.i32(0), s.m.i32(32));
+            let high = s.m.extract(b, ballot, 1);
+            let high = s.op(b, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[high]);
+            let high = s.m.bin(b, Bin::Add, high, n32);
+            let in_low = s.m.cmp(b, pred::NE, low, zero);
+            lane = s.m.select(b, in_low, lane, high);
+        }
+        s.m.store(b, ptr, lane);
+        s.m.terminate(b, Term::Ret);
+        (s, b, ballot)
+    }
+
+    fn ballot_words_read(m: &Module, b: usize, ballot: V) -> Vec<u32> {
+        let mut words: Vec<u32> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match m.insts[i as usize].op {
+                Op::Extract(of, word) if of == ballot => Some(word),
+                _ => None,
+            })
+            .collect();
+        words.sort_unstable();
+        words
+    }
+
+    struct HostWaveGuard(Option<bool>, Option<bool>);
+    impl HostWaveGuard {
+        fn new(wave32: bool, switch: Option<bool>) -> Self {
+            Self(
+                crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32)),
+                crate::emit::lower::TEST_BOTH_BALLOT_WORDS.replace(switch),
+            )
+        }
+    }
+    impl Drop for HostWaveGuard {
+        fn drop(&mut self) {
+            crate::emit::lower::TEST_HOST_WAVE32.set(self.0);
+            crate::emit::lower::TEST_BOTH_BALLOT_WORDS.set(self.1);
+        }
+    }
+
+    #[test]
+    fn the_first_lane_left_is_looked_for_in_both_words_where_waves_have_64() {
+        let _host = HostWaveGuard::new(false, None);
+        let (mut s, b, ballot) = first_lane_left(false);
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(ballot_words_read(&s.m, b, ballot), [0, 1]);
+        let stored = s.m.blocks[b].body.iter().find_map(|&i| match s.m.insts[i as usize].op {
+            Op::Store(_, v) => Some(v),
+            _ => None,
+        });
+        let Some(&Op::Select(in_high, high, low)) = s.m.op_of(stored.unwrap()) else {
+            panic!("expected select between high and low ballot words");
+        };
+        let firstbit_arg = |v: V| match s.m.op_of(v) {
+            Some(&Op::Call(f, ref args))
+                if s.m.funcs[f as usize].name == "dx.op.unaryBits.i32"
+                    && s.m.int_value(args[0]) == Some(32) =>
+            {
+                s.m.op_of(args[1])
+            }
+            _ => None,
+        };
+        assert!(matches!(firstbit_arg(low), Some(&Op::Extract(of, 0)) if of == ballot));
+        let Some(&Op::Bin(Bin::Add, high_bit, n32)) = s.m.op_of(high) else {
+            panic!("high word lane index must add 32");
+        };
+        assert!(matches!(firstbit_arg(high_bit), Some(&Op::Extract(of, 1)) if of == ballot));
+        assert_eq!(s.m.int_value(n32), Some(32));
+        let Some(&Op::Bin(Bin::And, no_low, has_high)) = s.m.op_of(in_high) else {
+            panic!("expected (lo == 0) & (hi != 0) guard so empty ballots keep -1");
+        };
+        assert!(matches!(
+            s.m.op_of(no_low),
+            Some(&Op::Cmp(pred::EQ, w0, z))
+                if matches!(s.m.op_of(w0), Some(&Op::Extract(of, 0)) if of == ballot)
+                    && s.m.int_value(z) == Some(0)
+        ));
+        assert!(matches!(
+            s.m.op_of(has_high),
+            Some(&Op::Cmp(pred::NE, w1, z))
+                if matches!(s.m.op_of(w1), Some(&Op::Extract(of, 1)) if of == ballot)
+                    && s.m.int_value(z) == Some(0)
+        ));
+        // Idempotent on second run.
+        let b1 = s.m.write();
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(s.m.write(), b1, "look_at_both_ballot_words must be idempotent");
+    }
+
+    #[test]
+    fn a_ballot_that_needs_no_second_word_stays() {
+        {
+            let _host = HostWaveGuard::new(true, None);
+            let (mut s, b, ballot) = first_lane_left(false);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(ballot_words_read(&s.m, b, ballot), [0]);
+        }
+        {
+            let _host = HostWaveGuard::new(false, Some(false));
+            let (mut s, b, ballot) = first_lane_left(false);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(ballot_words_read(&s.m, b, ballot), [0]);
+        }
+        let _host = HostWaveGuard::new(false, None);
+        let (mut s, b, ballot) = first_lane_left(true);
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(ballot_words_read(&s.m, b, ballot), [0, 1]);
     }
 }

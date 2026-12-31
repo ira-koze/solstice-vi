@@ -7,8 +7,8 @@ use super::super::paint::Canvas;
 use super::draw::{wide, width};
 
 const WHITE: Colour = [255, 255, 255];
-const LABEL: Colour = [213, 162, 212];
-const SHOWN: Colour = [253, 116, 175];
+const LABEL: Colour = [156, 166, 184];
+const SHOWN: Colour = [232, 184, 98];
 /// It is laid out for a screen so many lines high.
 const LINES: f32 = 941.0;
 /// How large its text is there, how much larger the figures are, and the room at both ends.
@@ -53,14 +53,22 @@ impl Said {
     /// corners (top left, top right, bottom left, bottom right).
     pub(super) fn paint(&self, pen: &mut Pen, height: u32, scale: f32, strength: f32, colours: &[Colour; 4]) -> ([u32; 2], Vec<u32>) {
         let k = (height as f32 / LINES).max(0.5) * scale;
-        let (mut x, mut before, mut drawn) = (PAD, None, Vec::new());
+        let (mut x, mut before, mut drawn, mut dividers) = (PAD, None, Vec::new(), Vec::new());
         for (text, kind) in &self.words {
             let figure = matches!(kind, Kind::Figure | Kind::Shown);
-            x += match before {
+            let gap = match before {
                 None => 0.0,
-                Some(Kind::Label) if figure => 14.0,
+                Some(Kind::Label) if figure => {
+                    dividers.push(((x + 7.0) * k).round() as i32);
+                    14.0
+                }
+                Some(Kind::Label | Kind::Shown) if *kind == Kind::Before => {
+                    dividers.push(((x + 7.0) * k).round() as i32);
+                    14.0
+                }
                 _ => 6.0,
             };
+            x += gap;
             before = Some(*kind);
             // (Every text's middle on the line's; the figures' letters sit a little lower than the others'.)
             let (size, lift) = if figure { (SIZE * FIGURES, 1.5) } else { (SIZE, 0.0) };
@@ -77,17 +85,28 @@ impl Said {
         }
         let size = [((x + PAD) * k).ceil() as u32, (34.0 * k).ceil() as u32];
         let mut laid = Laid { size, texels: vec![[0; 4]; (size[0] * size[1]) as usize] };
+        let styled_capsule = *colours != [[0; 3]; 4];
         for (at, mask, colour, off) in &drawn {
-            // (A dark halo, so that it can be read over a bright picture too.)
-            const BLACK: Colour = [0; 3];
+            // Subtle crisp anchor shadow so numerals read over bright skies without heavy halo blur.
+            const BLACK: Colour = [4, 5, 8];
             let off = *off;
-            for (by, colour, covers) in
-                [([off, off], BLACK, 0.8), ([off, 0], BLACK, 0.55), ([0, off], BLACK, 0.55), ([-off, 0], BLACK, 0.3), ([0, -off], BLACK, 0.3), ([0, 0], *colour, 1.0)]
-            {
+            for (by, colour, covers) in [([off, off], BLACK, 0.65), ([off, 0], BLACK, 0.35), ([0, off], BLACK, 0.35), ([0, 0], *colour, 1.0)] {
                 laid.put([at[0] + by[0], at[1] + by[1]], mask, colour, covers);
             }
         }
+        if styled_capsule {
+            let y0 = (size[1] as f32 * 0.26).round() as usize;
+            let y1 = (size[1] as f32 * 0.74).round() as usize;
+            for dx in dividers {
+                if dx > 2 && (dx as u32) + 2 < size[0] {
+                    laid.vline(dx as usize, y0, y1, WHITE, 0.14);
+                }
+            }
+        }
         laid.shade(strength, colours);
+        if styled_capsule {
+            laid.round_capsule((size[1] as f32 * 0.24).clamp(4.0, 10.0), 0.11);
+        }
         (size, laid.texels.iter().map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b])).collect())
     }
 }
@@ -109,6 +128,54 @@ impl Laid {
             let texel = &mut self.texels[y as usize * self.size[0] as usize + x as usize];
             for (old, new) in texel.iter_mut().zip([r, g, b, 255]) {
                 *old = (f32::from(new) * a + f32::from(*old) * (1.0 - a)).round() as u8;
+            }
+        }
+    }
+
+    /// Subtle 1px translucent vertical separator between metric clusters.
+    fn vline(&mut self, x: usize, y0: usize, y1: usize, [r, g, b]: Colour, alpha: f32) {
+        let w = self.size[0] as usize;
+        let h = self.size[1] as usize;
+        for y in y0.min(h)..y1.min(h) {
+            let texel = &mut self.texels[y * w + x];
+            for (old, new) in texel.iter_mut().zip([r, g, b, 255]) {
+                *old = (f32::from(new) * alpha + f32::from(*old) * (1.0 - alpha)).round() as u8;
+            }
+        }
+    }
+
+    /// SDF anti-aliased rounded corners + crisp 1px translucent hairline border for Obsidian Pro mini HUD.
+    fn round_capsule(&mut self, radius: f32, border_alpha: f32) {
+        let [w, h] = self.size;
+        let (wf, hf) = (w as f32, h as f32);
+        let r = radius.min(wf * 0.5).min(hf * 0.5);
+        let (cx, cy) = (wf * 0.5, hf * 0.5);
+        let (hx, hy) = (wf * 0.5 - r, hf * 0.5 - r);
+        for py in 0..h as usize {
+            let fy = py as f32 + 0.5;
+            for px in 0..w as usize {
+                let fx = px as f32 + 0.5;
+                let qx = (fx - cx).abs() - hx;
+                let qy = (fy - cy).abs() - hy;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                let mask = (0.5 - outside).clamp(0.0, 1.0);
+                let texel = &mut self.texels[py * w as usize + px];
+                if mask <= 0.0 {
+                    *texel = [0, 0, 0, 0];
+                    continue;
+                }
+                let edge = (mask * (0.5 + outside + 1.0).clamp(0.0, 1.0) * border_alpha).clamp(0.0, 1.0);
+                if edge > 0.0 {
+                    for c in 0..3 {
+                        texel[c] = (f32::from(texel[c]) * (1.0 - edge) + 255.0 * edge).round().clamp(0.0, 255.0) as u8;
+                    }
+                    texel[3] = (f32::from(texel[3]) + (255.0 - f32::from(texel[3])) * edge).round().clamp(0.0, 255.0) as u8;
+                }
+                if mask < 1.0 {
+                    for ch in texel.iter_mut() {
+                        *ch = (f32::from(*ch) * mask).round() as u8;
+                    }
+                }
             }
         }
     }

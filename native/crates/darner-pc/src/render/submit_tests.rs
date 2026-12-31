@@ -253,7 +253,7 @@ fn lists_are_used_again_when_their_batch_is_through() {
     let c = &b.s.counts;
     assert_eq!([&c.wrong, &c.stale, &c.nowhere].map(|c| c.load(Relaxed)), [1, 1, 1]);
     assert_eq!(b.s.free.each_ref().map(|f| lock(f).len()), [3, 1]);
-    assert!(b.s.line().contains("12+0+0+0+0 run in 4+0+0+0+0 calls"), "{}", b.s.line());
+    assert!(b.s.line().contains("12+0+0+0+0+0+0 run in 4+0+0+0+0+0+0 calls"), "{}", b.s.line());
     b.quiet();
 }
 
@@ -393,5 +393,503 @@ fn a_thread_follows_the_queues() {
         assert_eq!(word.load(Relaxed), n, "a batch is through before a word it wrote is in memory");
     }
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
+    b.quiet();
+}
+
+/// A frame's end that does not get on: compute `Order::Alone` copies a number, and a list behind it copies that.
+#[test]
+fn the_next_frame_waits_for_the_end_of_the_last_only_where_they_meet() {
+    let _overlap = overlap::test_guard();
+    let Some(b) = Bench::new() else { return };
+    overlap::is_ready(true);
+    b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
+    // SAFETY: a plain question.
+    let va = unsafe { b.places.GetGPUVirtualAddress() };
+    let copy = |compute: bool, from: u64, to: u64| {
+        let Order::Run(mut open) = b.copy(compute, from, to) else { unreachable!() };
+        let mut touch = Box::new(overlap::Touch { program: 7, ..Default::default() });
+        touch.bytes(va + 4 * from, 4, false);
+        touch.bytes(va + 4 * to, 4, true);
+        open.touch = Some(touch);
+        open
+    };
+    let done = Arc::new(Word::default());
+    let word = AtomicU64::new(0);
+    let at = word.as_ptr() as u64;
+    // SAFETY: a plain creation, and a fence that lives as long as the test.
+    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: as above.
+    unsafe { b.s.cards[LAST].queue.Wait(&hold, 1) }.unwrap();
+    b.s.go(0, vec![b.copy(false, 0, 4), Order::Alone(copy(true, 4, 5)), Order::Run(copy(false, 5, 6)), Order::Write { address: at, value: 1 }]);
+    b.s.signal(0, &done, 1);
+    assert!(b.s.at_the_end());
+    b.s.is_over(&[]);
+    assert!(!b.s.at_the_end());
+    // The next frame has begun, and is not told of before the last.
+    // (It says the last's word again, which is no reason to wait.)
+    b.s.go(0, vec![Order::Write { address: at, value: 2 }, Order::Run(copy(false, 1, 7))]);
+    b.s.signal(0, &done, 2);
+    b.until("the next frame waited", || b.has(8)[7] == 2);
+    b.s.land();
+    assert_eq!((b.has(8), done.now(), word.load(Relaxed)), (vec![1, 2, 3, 4, 1, 1, 0, 2], 0, 0));
+    assert_eq!(b.s.overlaps.waited.load(Relaxed), 0);
+    // One that reads what the end writes does wait, and one queue's wait is not another's.
+    b.s.go(1, vec![Order::Run(copy(true, 6, 2))]);
+    b.s.signal(1, &Arc::default(), 1);
+    b.s.go(0, vec![Order::Run(copy(false, 6, 3)), Order::Run(copy(false, 3, 0)), Order::Write { address: at, value: 3 }]);
+    b.s.signal(0, &done, 3);
+    assert_eq!(b.s.overlaps.waited.load(Relaxed), 2);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done.now(), word.load(Relaxed)), (0, 0));
+    // SAFETY: as above.
+    unsafe { hold.Signal(1) }.unwrap();
+    b.until("the frames", || done.now() == 3 && word.load(Relaxed) == 3);
+    b.until("the other queue", || b.has(8)[2] == 1);
+    assert_eq!(b.has(8), [1, 2, 1, 1, 1, 1, 1, 2]);
+    // One that does not say what it touches waits; and an end without a present goes on as one queue would.
+    b.s.go(0, vec![Order::Alone(copy(true, 1, 4)), Order::Run(copy(false, 4, 5))]);
+    b.s.goes_on();
+    assert!(!b.s.at_the_end());
+    b.s.go(0, vec![Order::Run(copy(false, 5, 6))]);
+    b.s.signal(0, &done, 4);
+    b.until("the frame without a present", || done.now() == 4);
+    assert_eq!(b.has(8), [1, 2, 1, 1, 2, 2, 2, 2]);
+    b.s.goes_on();
+    // Where the window is on another queue it all stays on one.
+    overlap::is_ready(false);
+    b.s.go(0, vec![Order::Alone(copy(true, 0, 4)), Order::Run(copy(false, 4, 5))]);
+    assert!(!b.s.at_the_end());
+    b.s.signal(0, &done, 5);
+    b.until("the frame on one queue", || done.now() == 5);
+    assert_eq!(b.has(6), [1, 2, 1, 1, 1, 1]);
+    b.quiet();
+}
+
+/// What an end left in our own memory waits there for the next end, and goes to its place in a frame that has none.
+#[test]
+fn the_lights_measure_is_brought_when_a_frame_has_no_end() {
+    let _overlap = overlap::test_guard();
+    let Some(b) = Bench::new() else { return };
+    overlap::is_ready(true);
+    b.put(&[1, 0, 0, 0, 2, 0, 0, 0]);
+    // SAFETY: a plain question.
+    let va = unsafe { b.places.GetGPUVirtualAddress() };
+    let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() };
+    // SAFETY: a plain creation, and a plain question; the heap lives as long as the test.
+    let heap: ID3D12DescriptorHeap = unsafe { b.gpu.device.CreateDescriptorHeap(&heap) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    // (A list that says it writes the sixteen bytes at `to`, and copies a number elsewhere.)
+    let measures = |to: u64| {
+        let Order::Run(mut open) = b.copy(false, 0, 7) else { unreachable!() };
+        let mut touch = Box::new(overlap::Touch { program: overlap::MEASURES, ..Default::default() });
+        touch.bytes(va + to, 16, true);
+        touch.later = Some(overlap::Later { buffer: b.places.clone(), from: to, va: va + to, place: 0, at });
+        open.touch = Some(touch);
+        Order::Run(open)
+    };
+    let begins = || {
+        let Order::Run(mut open) = b.copy(false, 0, 6) else { unreachable!() };
+        open.touch = Some(Box::default());
+        Order::Alone(open)
+    };
+    let pending = || lock(&b.s.end).light.is_pending();
+    let present = || {
+        b.s.is_over(&[]);
+        b.s.goes_on();
+    };
+    let done = Arc::new(Word::default());
+    b.s.go(0, vec![measures(0), measures(16)]);
+    present();
+    b.s.go(0, vec![begins(), measures(0)]);
+    present();
+    assert!(pending());
+    // The next frame has no end: its present brings the measure there, behind the last end.
+    let waited = b.s.overlaps.waited.load(Relaxed);
+    b.s.goes_on();
+    assert!(!pending());
+    b.s.signal(0, &done, 1);
+    b.until("the frames", || done.now() == 1);
+    assert!(b.s.overlaps.waited.load(Relaxed) - waited <= 1);
+    overlap::is_ready(false);
+    assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
+    b.quiet();
+}
+
+/// Textures that the end of a frame has nothing to do with go to the title's processor in front of it, and the frame's word is behind both.
+#[test]
+fn what_the_end_leaves_alone_goes_ahead_of_it() {
+    let _overlap = overlap::test_guard();
+    let Some(b) = Bench::new() else { return };
+    overlap::is_ready(true);
+    b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
+    let copy = |compute: bool, from: u64, to: u64, reads: u32| {
+        let Order::Run(mut open) = b.copy(compute, from, to) else { unreachable!() };
+        let mut touch = Box::<overlap::Touch>::default();
+        touch.reads(reads, overlap::By::Copy);
+        open.touch = Some(touch);
+        open
+    };
+    let done = Arc::new(Word::default());
+    let word = AtomicU64::new(0);
+    let at = word.as_ptr() as u64;
+    // SAFETY: a plain creation, and fences that live as long as the test.
+    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: as above.
+    unsafe { b.s.cards[LAST].queue.Wait(&hold, 1) }.unwrap();
+    // (The end reads texture 9; uses Direct `Order::Alone` -> runs directly on `LAST`!)
+    b.s.go(0, vec![Order::Alone(copy(false, 0, 4, 9)), Order::Run(copy(false, 1, 5, 8)), Order::Run(copy(false, 2, 6, 9)), Order::Write { address: at, value: 1 }]);
+    b.s.is_over(&[]);
+    b.s.signal(0, &done, 1);
+    b.until("what goes ahead", || b.has(8)[5] == 2);
+    // Who begins a frame goes on meanwhile when `DARNER_RUNS_ON` is enabled: nothing of the end is any of his business.
+    if overlap::runs_on() {
+        b.until("who begins the next frame but one", || {
+            b.s.land();
+            done.soon.load(Relaxed) == 1
+        });
+        done.wait_soon(1);
+    }
+    assert_eq!((b.has(8)[6], done.now(), word.load(Relaxed)), (0, 0, 0));
+    // SAFETY: as above.
+    unsafe { hold.Signal(1) }.unwrap();
+    b.until("the end", || done.now() == 1 && word.load(Relaxed) == 1);
+    assert_eq!(b.has(8), [1, 2, 3, 4, 1, 2, 3, 0]);
+    // With the engine's queue held up, the end's word waits for what went ahead.
+    // SAFETY: as above.
+    unsafe { b.s.cards[0].queue.Wait(&hold, 2) }.unwrap();
+    b.s.go(0, vec![Order::Alone(copy(false, 3, 4, 9)), Order::Run(copy(false, 0, 7, 8)), Order::Write { address: at, value: 2 }]);
+    b.s.is_over(&[]);
+    b.s.signal(0, &done, 2);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done.now(), word.load(Relaxed), done.soon.load(Relaxed)), (1, 1, 1));
+    // SAFETY: as above.
+    unsafe { hold.Signal(2) }.unwrap();
+    b.until("the second end", || done.now() == 2 && word.load(Relaxed) == 2);
+    assert_eq!(b.has(8), [1, 2, 3, 4, 4, 2, 3, 1]);
+    // An end with an answer for the processor is waited for.
+    let asks = Order::Run({
+        let mut open = copy(false, 2, 6, 9);
+        open.touch.as_mut().unwrap().asks = true;
+        open
+    });
+    // SAFETY: as above.
+    unsafe { b.s.cards[LAST].queue.Wait(&hold, 3) }.unwrap();
+    b.s.go(0, vec![Order::Alone(copy(false, 0, 4, 9)), asks]);
+    b.s.is_over(&[]);
+    b.s.signal(0, &done, 3);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done.now(), done.soon.load(Relaxed)), (2, 2));
+    // SAFETY: as above.
+    unsafe { hold.Signal(3) }.unwrap();
+    b.until("the third end", || done.now() == 3);
+    // A frame without an end is not behind the end of the one before it: that is waited for.
+    // SAFETY: as above.
+    unsafe { b.s.cards[LAST].queue.Wait(&hold, 4) }.unwrap();
+    b.s.go(0, vec![Order::Alone(copy(false, 0, 4, 9)), Order::Run(copy(false, 1, 5, 8))]);
+    b.s.is_over(&[]);
+    b.s.goes_on();
+    b.s.signal(0, &done, 4);
+    b.s.goes_on();
+    b.s.signal(0, &done, 5);
+    if overlap::runs_on() {
+        b.until("the fourth frame", || {
+            b.s.land();
+            done.soon.load(Relaxed) == 4
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        b.s.land();
+        assert_eq!((done.now(), done.soon.load(Relaxed)), (3, 4));
+    }
+    // SAFETY: as above.
+    unsafe { hold.Signal(4) }.unwrap();
+    b.until("the frame without an end", || done.now() == 5);
+    overlap::is_ready(false);
+    assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
+    b.quiet();
+}
+
+/// AMD RDNA 2 Direct-queue `Order::Alone` (`LAST`, zero `ALONE` hop) + `CopyOffload` hardware `COPY` queue readback
+/// + `DIRECT_QUEUE_COMMON` home layout + `overlap::Twin` (`COMMON`) + `Light` exposure redirect + multi-frame
+/// GPU wall-clock overlap proof under `HUSTLER_D3D_DEBUG=1`.
+#[test]
+fn amd_direct_queue_overlap_coexists_with_copy_offload_direct_home_twins_and_light() {
+    use super::super::layouts;
+    let _overlap = overlap::test_guard();
+    let Some(b) = Bench::new() else { return };
+    overlap::is_ready(true);
+
+    // 1. Create a real engine texture at active `home_layout()` (`DIRECT_QUEUE_COMMON` when `DARNER_DIRECT_HOME=1`, `COMMON` when `=0`)
+    //    and a matching `COMMON` twin texture, plus a CPU-visible readback destination buffer for `CopyOffload`.
+    let dev10: ID3D12Device10 = b.gpu.device.cast().unwrap();
+    let home = layouts::home_layout();
+    let tex_desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut engine_tex: Option<ID3D12Resource> = None;
+    let mut twin_tex: Option<ID3D12Resource> = None;
+    // SAFETY: plain texture creations at `home_layout()` and `COMMON`.
+    unsafe {
+        dev10.CreateCommittedResource3(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, home, None, None, None, &mut engine_tex).unwrap();
+        dev10.CreateCommittedResource3(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut twin_tex).unwrap();
+    }
+    let (engine_tex, twin_tex) = (engine_tex.unwrap(), twin_tex.unwrap());
+    let row_pitch = 256u32;
+    let total_bytes = u64::from(row_pitch) * 64;
+    let mut pattern = vec![0u8; total_bytes as usize];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let i = y * row_pitch as usize + x * 4;
+            pattern[i] = (x as u8).wrapping_mul(3).wrapping_add(17);
+            pattern[i + 1] = (y as u8).wrapping_mul(5).wrapping_add(31);
+            pattern[i + 2] = ((x ^ y) as u8).wrapping_add(7);
+            pattern[i + 3] = 0xFF;
+        }
+    }
+    let upload = super::super::testgpu::committed(&b.gpu.device, D3D12_HEAP_TYPE_UPLOAD, total_bytes, D3D12_RESOURCE_FLAG_NONE);
+    let readback = super::super::testgpu::committed(&b.gpu.device, D3D12_HEAP_TYPE_READBACK, total_bytes, D3D12_RESOURCE_FLAG_NONE);
+    // SAFETY: upload buffer stays alive for the test; mapped and unmapped cleanly.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::copy_nonoverlapping(pattern.as_ptr(), p.cast::<u8>(), pattern.len());
+        upload.Unmap(0, None);
+    }
+    let fp = D3D12_SUBRESOURCE_FOOTPRINT {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        Width: 64,
+        Height: 64,
+        Depth: 1,
+        RowPitch: row_pitch,
+    };
+    let tex_barrier = |list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, before: D3D12_BARRIER_LAYOUT, after: D3D12_BARRIER_LAYOUT| {
+        if before == after {
+            return;
+        }
+        let bar = [D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            LayoutBefore: before,
+            LayoutAfter: after,
+            // SAFETY: borrowed COM pointer live for the test.
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }];
+        let grp = [D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: bar.as_ptr() } }];
+        // SAFETY: valid open Direct list and texture.
+        unsafe { list.Barrier(&grp) };
+    };
+
+    // Frame 1 on `queue[0]`: populate `engine_tex` (`home_layout()`), bridge `home -> COMMON`, copy to `twin_tex`, bridge `COMMON -> home`.
+    let mut prep = b.s.open(false).unwrap();
+    prep.name = 101;
+    prep.touch = Some(Box::new(overlap::Touch { ours: true, ..Default::default() }));
+    // SAFETY: live Direct list and textures.
+    unsafe {
+        let src_buf = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&upload),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: fp } },
+        };
+        let dst_eng = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&engine_tex),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let dst_twin = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&twin_tex),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let copy_flush = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        }];
+        let flush_grp = [D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: copy_flush.as_ptr() },
+        }];
+        tex_barrier(&prep.list, &engine_tex, home, D3D12_BARRIER_LAYOUT_COMMON);
+        prep.list.CopyTextureRegion(&dst_eng, 0, 0, 0, &src_buf, None);
+        prep.list.Barrier(&flush_grp);
+        prep.list.CopyTextureRegion(&dst_twin, 0, 0, 0, &dst_eng, None);
+        tex_barrier(&prep.list, &engine_tex, D3D12_BARRIER_LAYOUT_COMMON, home);
+        prep.list.Close().unwrap();
+    }
+
+    // Frame 1 Direct-queue `Order::Alone` (AMD FSR path -> executes directly on `LAST`!) reading `twin_tex` (`COMMON`) and writing `engine_tex` (`home_layout()`).
+    let mut alone_direct = b.s.open(false).unwrap();
+    alone_direct.name = 102;
+    let mut t_alone = Box::<overlap::Touch>::default();
+    t_alone.writes.push(42);
+    alone_direct.touch = Some(t_alone);
+    // SAFETY: live Direct list on `LAST`; bridges `engine_tex` `home -> COMMON -> home` cleanly.
+    unsafe {
+        tex_barrier(&alone_direct.list, &engine_tex, home, D3D12_BARRIER_LAYOUT_COMMON);
+        let src_twin = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&twin_tex),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let dst_eng = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&engine_tex),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        alone_direct.list.CopyTextureRegion(&dst_eng, 0, 0, 0, &src_twin, None);
+        tex_barrier(&alone_direct.list, &engine_tex, D3D12_BARRIER_LAYOUT_COMMON, home);
+        alone_direct.list.Close().unwrap();
+    }
+
+    // Frame 1 readback list on `LAST` (or hoisted ahead if independent): stages into `CopyOffload` VRAM shelf -> hardware `COPY` queue DMA to `readback`!
+    let mut rb_list = b.s.open(false).unwrap();
+    rb_list.name = 103;
+    let mut t_rb = Box::<overlap::Touch>::default();
+    t_rb.reads(42, overlap::By::Copy);
+    rb_list.touch = Some(t_rb);
+    let rb_key = (rb_list.number, rb_list.name);
+    let used_offload = if copy_queue_readback_enabled()
+        && let Some(offload) = b.s.copy_offload()
+        && let Some((vram_buf, src_offset)) = offload.stage_readback(rb_key, readback.clone(), 0, total_bytes)
+    {
+        // SAFETY: `engine_tex` (`home_layout()`) -> `vram_buf` (`DEFAULT`/`COMMON`) on `LAST`, then hardware `COPY` queue -> `readback`.
+        unsafe {
+            let src_eng = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&engine_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst_vram = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&vram_buf),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: src_offset, Footprint: fp } },
+            };
+            rb_list.list.CopyTextureRegion(&dst_vram, 0, 0, 0, &src_eng, None);
+            rb_list.list.Close().unwrap();
+        }
+        true
+    } else {
+        // SAFETY: fallback direct readback when `DARNER_COPY_QUEUE_READBACK=0`.
+        unsafe {
+            let src_eng = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&engine_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst_rb = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: fp } },
+            };
+            rb_list.list.CopyTextureRegion(&dst_rb, 0, 0, 0, &src_eng, None);
+            rb_list.list.Close().unwrap();
+        }
+        false
+    };
+
+    let done = Arc::new(Word::default());
+    let ran_alone_before = b.s.counts.ran[ALONE].load(Relaxed);
+    let ran_last_before = b.s.counts.ran[LAST].load(Relaxed);
+    b.s.go(0, vec![Order::Run(prep), Order::Alone(alone_direct), Order::Run(rb_list)]);
+    assert!(b.s.at_the_end(), "Direct-queue Order::Alone must enter LAST end-of-frame mode");
+    b.s.is_over(&[42]);
+    b.s.goes_on();
+    b.s.signal(0, &done, 1);
+    b.until("Direct-queue overlap + CopyOffload batch", || done.now() == 1);
+
+    // Verify Direct `Order::Alone` went straight to `LAST` with ZERO `ALONE` compute hops!
+    assert_eq!(b.s.counts.ran[ALONE].load(Relaxed), ran_alone_before, "Direct Order::Alone must skip ALONE compute queue");
+    assert!(b.s.counts.ran[LAST].load(Relaxed) >= ran_last_before + 2, "Direct Order::Alone + readback must execute on LAST");
+
+    // Verify CPU readback buffer received bit-exact pixels BEFORE `done.now() == 1` returned!
+    let mut got = vec![0u8; total_bytes as usize];
+    // SAFETY: `done.now() == 1` waited for both `LAST` AND `CopyOffload` DMA completion.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::copy_nonoverlapping(p.cast::<u8>(), got.as_mut_ptr(), got.len());
+        readback.Unmap(0, None);
+    }
+    assert_eq!(got, pattern, "bit-exact readback mismatch (direct_home={}, copy_offload={used_offload})", layouts::direct_home());
+
+    // 2. Multi-frame RX 6950 XT GPU overlap wall-clock timing proof:
+    //    Independent 48 MiB VRAM copies on `queue[0]` (Frame N+1 G-buffer) vs `LAST` (Frame N FSR+PostFX).
+    const WORK_BYTES: u64 = 48 << 20;
+    const FRAMES: u64 = 12;
+    let [q0_src, q0_dst, last_src, last_dst] = [(); 4].map(|()| own_buffer(&b.gpu.device, WORK_BYTES).unwrap());
+    let run_heavy = |overlapped: bool| -> Duration {
+        overlap::is_ready(overlapped);
+        let done = Arc::new(Word::default());
+        let began = Instant::now();
+        for f in 1..=FRAMES {
+            let mut gbuf = b.s.open(false).unwrap();
+            let mut t0 = Box::<overlap::Touch>::default();
+            t0.reads(100, overlap::By::View(1));
+            t0.writes.push(101);
+            gbuf.touch = Some(t0);
+            // SAFETY: distinct 48 MiB VRAM buffers for queue[0].
+            unsafe {
+                gbuf.list.CopyBufferRegion(&q0_dst, 0, &q0_src, 0, WORK_BYTES);
+                gbuf.list.Close().unwrap();
+            }
+            let mut end_work = b.s.open(false).unwrap();
+            let mut t1 = Box::<overlap::Touch>::default();
+            t1.reads(200, overlap::By::View(overlap::RAYS));
+            t1.writes.push(201);
+            end_work.touch = Some(t1);
+            // SAFETY: distinct 48 MiB VRAM buffers for LAST.
+            unsafe {
+                end_work.list.CopyBufferRegion(&last_dst, 0, &last_src, 0, WORK_BYTES);
+                end_work.list.Close().unwrap();
+            }
+            b.s.go(0, vec![Order::Run(gbuf), Order::Alone(end_work)]);
+            if overlapped {
+                b.s.is_over(&[201]);
+                b.s.goes_on();
+            }
+            b.s.signal(0, &done, f);
+            // Pipeline up to 2 frames in flight so Frame N's `LAST` overlaps Frame N+1's `queue[0]`.
+            if f >= 2 {
+                b.until("pipelined frame", || done.now() >= f - 1);
+            }
+        }
+        b.until("all benchmark frames", || done.now() == FRAMES);
+        began.elapsed()
+    };
+    let serial = run_heavy(false);
+    let overlapped = run_heavy(true);
+    println!(
+        "RX6950XT OVERLAP BENCH ({FRAMES} frames x 48 MiB+48 MiB, direct_home={}, copy_offload={used_offload}, runs_on={}): serial={:.2} ms ({:.3} ms/f), overlapped={:.2} ms ({:.3} ms/f), ends={}, free={}, waited={}, soon={}",
+        layouts::direct_home(),
+        overlap::runs_on(),
+        serial.as_secs_f64() * 1000.0,
+        serial.as_secs_f64() * 1000.0 / FRAMES as f64,
+        overlapped.as_secs_f64() * 1000.0,
+        overlapped.as_secs_f64() * 1000.0 / FRAMES as f64,
+        b.s.overlaps.ends.load(Relaxed),
+        b.s.overlaps.free.load(Relaxed),
+        b.s.overlaps.waited.load(Relaxed),
+        b.s.counts.soon.load(Relaxed),
+    );
+    assert!(b.s.overlaps.ends.load(Relaxed) >= FRAMES, "all overlapped frames must complete through LAST");
+    assert_eq!(b.s.overlaps.waited.load(Relaxed), 0, "disjoint queue[0] and LAST buffers must overlap with 0 waits");
+    overlap::is_ready(false);
     b.quiet();
 }

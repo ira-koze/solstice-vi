@@ -6,15 +6,15 @@
 //! reads nothing or something else of the same buffer, but never an address that is nobody's. Pieces are dealt out from the front, where
 //! there is memory already if they fit, so what is used stays together and the blocks behind it run empty.
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::w;
+use windows::core::{HSTRING, w};
 
 use super::card;
 use super::mapper::{Mapper, Row};
-use super::space::buffer_desc;
+use super::space::{GpuEpoch, buffer_desc};
 use crate::d3d::err;
 
 const TILE: u64 = 64 << 10;
@@ -25,15 +25,18 @@ const TILES: u32 = (BLOCK / TILE) as u32;
 pub(super) const ALIGN: u64 = 256;
 /// Frames after which no list uses what was given back any more.
 pub(super) const FRAMES: u64 = 6;
-/// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]). (Whoever drives through a town comes for it
-/// again at once.)
-const KEPT: u64 = 300;
+/// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]).
+/// Wave 32: tightened from 300 -> 90 frames (~2–3 s) so empty `MAXIMUM`-priority 2 MiB RTAS heaps return to
+/// Windows promptly instead of forcing WDDM to evict `NORMAL`-priority streamed road/city textures in `files.rs`.
+const KEPT: u64 = 90;
 
 /// See the module. Places are counted from its beginning.
 pub(super) struct Field {
     device: ID3D12Device,
     mapper: Arc<Mapper>,
+    gpu_epoch: OnceLock<Arc<GpuEpoch>>,
     resource: ID3D12Resource,
+    structures: bool,
     pub(super) va: u64,
     books: Mutex<Books>,
 }
@@ -60,8 +63,8 @@ struct Books {
     blocks: Box<[Block]>,
     /// Blocks whose last piece went, in which frame and when.
     empty: VecDeque<(u64, u32, Instant)>,
-    /// Memory nothing leads to any more once the mapper has come so far.
-    gone: VecDeque<(u64, ID3D12Heap)>,
+    /// Memory nothing leads to any more once both the mapper and the graphics GPU epoch have come so far.
+    gone: VecDeque<(u64, u64, ID3D12Heap)>,
     /// Bytes of addresses dealt out, and blocks with memory.
     taken: u64,
     backed: u64,
@@ -137,8 +140,21 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
-            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
+            Ok(Field {
+                device: device.clone(),
+                mapper: mapper.clone(),
+                gpu_epoch: OnceLock::new(),
+                va: resource.GetGPUVirtualAddress(),
+                resource,
+                structures,
+                books: Mutex::new(books),
+            })
         }
+    }
+
+    /// Attaches the shared hardware-fence [`GpuEpoch`] watermark so retired RTAS heaps are never dropped while in-flight GPU work may touch them.
+    pub(super) fn attach_gpu_epoch(&self, epoch: Arc<GpuEpoch>) {
+        let _ = self.gpu_epoch.set(epoch);
     }
 
     fn lock(&self) -> MutexGuard<'_, Books> {
@@ -187,6 +203,9 @@ impl Field {
             // SAFETY: a plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
             let heap = heap.ok_or("no memory for a field")?;
+            let kind = if self.structures { "structures" } else { "beside" };
+            // SAFETY: a plain debug name on a newly created heap.
+            let _ = unsafe { heap.SetName(&HSTRING::from(format!("field heap ({kind} block {n})"))) };
             card::stays(&self.device, &heap, true);
             self.map(n, Some(&heap));
             b.blocks[n].heap = Some(heap);
@@ -232,8 +251,10 @@ impl Field {
                 b.join(at, bytes);
             }
         }
+        let retire_epoch = self.gpu_epoch.get().map_or(0, |ep| ep.current());
+        let completed_epoch = self.gpu_epoch.get().map_or(u64::MAX, |ep| ep.completed());
         let mut freed = Vec::new();
-        while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {
+        while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || (since + FRAMES <= now && card::is_done_with(at))) {
             let (since, n, _) = b.empty.pop_front().expect("just seen");
             // (Used again since: if it ran empty again, that is written down behind this one.)
             let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);
@@ -248,9 +269,9 @@ impl Field {
         }
         if !freed.is_empty() {
             let sent = self.mapper.sent();
-            b.gone.extend(freed.into_iter().map(|h| (sent, h)));
+            b.gone.extend(freed.into_iter().map(|h| (sent, retire_epoch, h)));
         }
-        while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
+        while b.gone.front().is_some_and(|(sent, epoch, _)| *sent <= self.mapper.done() && *epoch <= completed_epoch) {
             b.gone.pop_front();
         }
     }

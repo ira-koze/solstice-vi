@@ -9,7 +9,7 @@ pub(super) const GRAPHS: usize = 4;
 pub(super) const HISTORY: usize = 240;
 const GRAPH_LOOKS: [(&str, Colour); GRAPHS] = [("FPS/60", theme::CYAN), ("CPU", theme::PINK), ("RAM", theme::AMBER), ("VRAM", theme::MINT)];
 /// The ground of a bar beyond its mark.
-const OVER_BG: Colour = [64, 22, 40];
+const OVER_BG: Colour = [46, 20, 26];
 const WIDTH: u32 = 264;
 /// The short name of the small parts together.
 pub(super) const OTHER: &str = "OTH";
@@ -143,7 +143,7 @@ pub(super) fn paint(of: &Stats, pct: u32, ground: f32) -> Result<([u32; 2], Vec<
     let size = size(of, pct);
     let (m, w, line) = (Measures::of(pct), size[0], border(pct));
     let mut c = Sheet::new(size)?;
-    c.ground(line, s(3, layout_scale(pct)));
+    c.ground(line, s(2, layout_scale(pct)).max(1));
     let mut y = m.top;
     for row in &of.rows {
         draw(&mut c, row, y, &m);
@@ -156,18 +156,30 @@ pub(super) fn paint(of: &Stats, pct: u32, ground: f32) -> Result<([u32; 2], Vec<
     let (x0, x1) = (m.pad, w - m.pad);
     for (samples, (name, colour)) in of.graphs.iter().flatten().zip(GRAPH_LOOKS) {
         c.fill([x0, y], [x1, y + m.graph], theme::GRAPH_BG);
+        // Subtle 50% mid-scale hairline inside the elevated graph well.
+        let mid_g = y + m.graph / 2;
+        c.fill([x0, mid_g], [x1, mid_g + 1], theme::DIVIDER);
+        let crest = [
+            ((u16::from(colour[0]) * 3 + u16::from(theme::TEXT[0])) / 4) as u8,
+            ((u16::from(colour[1]) * 3 + u16::from(theme::TEXT[1])) / 4) as u8,
+            ((u16::from(colour[2]) * 3 + u16::from(theme::TEXT[2])) / 4) as u8,
+        ];
         for dx in 0..x1 - x0 {
             // (All of the history across it, however wide it is.)
             let back = (x1 - x0 - 1 - dx) as usize * HISTORY / (x1 - x0) as usize;
             let Some(&value) = samples.len().checked_sub(1 + back).and_then(|k| samples.get(k)) else { continue };
             let high = (value.clamp(0.0, 1.0) * m.graph as f32).round() as u32;
-            c.fill([x0 + dx, y + m.graph - high], [x0 + dx + 1, y + m.graph], colour);
+            if high > 0 {
+                let top = y + m.graph - high;
+                c.fill([x0 + dx, top], [x0 + dx + 1, y + m.graph], colour);
+                c.fill([x0 + dx, top], [x0 + dx + 1, (top + 1).min(y + m.graph)], crest);
+            }
         }
         // (On a patch of the ground: what is under it is bright.)
         let face = Face(text_px(9, pct), true);
         let patch = c.width(name, face).max(0) as u32 + 2 * line + 2;
         c.fill([x0, y], [(x0 + patch).min(x1), y + (face.0 + 2 * line).min(m.graph)], theme::GRAPH_BG);
-        c.text([x0 as i32 + 2, y as i32], name, face, theme::TEXT, 0, false);
+        c.text([x0 as i32 + 2, y as i32], name, face, theme::LABEL, 0, false);
         y += m.graph + m.gap;
     }
     for row in &of.below {
@@ -267,11 +279,20 @@ mod tests {
         assert_eq!((at, texels.len()), (size(&of, 117), (at[0] * at[1]) as usize));
         assert!(texels.iter().all(|t| t >> 24 == 255));
         let part = |t: u32| [t >> 16 & 255, t >> 8 & 255, t & 255];
-        assert_eq!((part(texels[0]), part(texels[at[0] as usize - 1])), ([255, 79, 163], [92, 235, 255]));
+        assert_eq!(
+            (part(texels[0]), part(texels[at[0] as usize - 1])),
+            (theme::PINK.map(u32::from), theme::CYAN.map(u32::from))
+        );
         // Its ground alone lets something through.
         let (_, half) = paint(&of, 117, 0.5).unwrap();
         let ground = |of: &[u32]| of.iter().filter(|&&t| t >> 24 == 128).count();
-        assert_eq!(ground(&half), texels.iter().filter(|&&t| t == 0xff11_0d1c).count());
-        assert!(half.contains(&0x8009_070e), "multiplied by how much it covers");
+        let [br, bg, bb] = theme::BG.map(u32::from);
+        let solid_bg = 0xff00_0000 | (br << 16) | (bg << 8) | bb;
+        let half_bg = (128u32 << 24)
+            | (((br * 128 + 127) / 255) << 16)
+            | (((bg * 128 + 127) / 255) << 8)
+            | ((bb * 128 + 127) / 255);
+        assert_eq!(ground(&half), texels.iter().filter(|&&t| t == solid_bg).count());
+        assert!(half.contains(&half_bg), "multiplied by how much it covers");
     }
 }

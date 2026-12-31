@@ -37,6 +37,8 @@ fn flavor(build: &str) -> &'static str {
     let has = |word: &str| name.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == word);
     if name == "dev" {
         "a development build, not a release"
+    } else if has("solstice") {
+        "Solstice VI AMD build"
     } else if has("amd") {
         "AMD build"
     } else if has("linux") {
@@ -156,6 +158,11 @@ fn lines(build: &str, commit: &str, exe: Option<(u64, [u8; 32])>, system: &Syste
     ]
 }
 
+/// `edition ...`: identifies the Solstice VI PC Edition in column-16 log format.
+fn edition_line() -> &'static str {
+    "edition        Solstice VI (Darner Native PC Edition)"
+}
+
 /// Says the header, and keeps the build's line for the summary of a run
 /// that crashes. `options` are `darner run`'s own, in words.
 pub fn print(options: &str) {
@@ -164,7 +171,9 @@ pub fn print(options: &str) {
         .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
         .collect();
     let system = system();
+    darner_core::runinfo::set("edition", "Solstice VI (Darner Native PC Edition)".to_owned());
     darner_core::runinfo::set("darner", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
+    println!("{}", edition_line());
     for line in lines(build_name(), commit(), exe.as_deref().and_then(hash_file), &system, options, &env) {
         println!("{line}");
     }
@@ -439,6 +448,14 @@ mod tests {
                 "launch         no option; no DARNER_* variable set",
             ]
         );
+    }
+
+    #[test]
+    fn edition_line_and_solstice_flavor_keep_log_column() {
+        let ed = edition_line();
+        assert!(ed.len() > 15 && ed.as_bytes()[14] == b' ' && ed.as_bytes()[15] != b' ', "{ed}");
+        assert!(ed.contains("Solstice VI"));
+        assert_eq!(flavor("v1.0.0-solstice"), "Solstice VI AMD build");
     }
 
     #[test]

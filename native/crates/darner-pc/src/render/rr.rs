@@ -130,6 +130,12 @@ pub(super) fn on() -> bool {
     ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed)
 }
 
+/// Whether the player asked for Ray Reconstruction (before initialization checks whether it is available).
+#[inline]
+pub(super) fn asked() -> bool {
+    ASKED.load(Relaxed)
+}
+
 pub(super) use filters::{frame, off as filters_off};
 use filters::{BACK, OFF, STAY};
 
@@ -248,11 +254,11 @@ type Matrix = [[f32; 4]; 4];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct View {
     /// From the world's axes to the camera's, and back.
-    turned: Matrix,
+    pub(super) turned: Matrix,
     back: Matrix,
     eye: [f32; 3],
     /// By how much the picture is moved.
-    jitter: [f32; 2],
+    pub(super) jitter: [f32; 2],
     /// From the camera to the picture, which is not moved here.
     pub(super) projection: Matrix,
 }
@@ -291,6 +297,11 @@ impl View {
     /// Whether a picture drawn with it is moved by so many pixels.
     fn moved(&self, jitter: [f32; 2], render: [u32; 2]) -> bool {
         (0..2).all(|a| (self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a] - jitter[a]).abs() < 0.015)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_rtao_test(turned: Matrix, projection: Matrix, jitter: [f32; 2]) -> View {
+        View { turned, back: turned, eye: [0.0; 3], jitter, projection }
     }
 }
 
@@ -431,9 +442,72 @@ impl Recorder {
             }
         }
     }
+    /// Lightweight camera-only capture for Standalone RTAO when DLSS Ray Reconstruction is off.
+    ///
+    /// # Safety
+    /// As [`Recorder::draw`] / [`Recorder::dispatch`], immediately after recording.
+    pub(super) unsafe fn tell_of_rtao_camera(&mut self, pipe: Pipe) {
+        let draw = pipe == Pipe::Graphics;
+        let [compute, vertex, pixel] = self.hashes();
+        let (camera, drawn) = match (compute, vertex, pixel) {
+            (Some(c), ..) if TRACED.contains(&c) => ((1, 18), false),
+            (Some(FILTERED_GROUPS), ..) => ((1, 11), false),
+            (None, Some(v), Some(p)) if [v, p] == MOVED || [p, v] == MOVED => ((1, 1), true),
+            (None, Some(FILTERED), Some(p)) if FILTERED_PIXELS.contains(&p) => ((1, 12), false),
+            _ => return,
+        };
+        // SAFETY: the caller's; reads camera constant buffer & bound/SRV depth texture.
+        unsafe {
+            let Some(Says::Constant { address, size: bytes }) = self.says(pipe, camera.0, camera.1) else { return };
+            let r = self.shared();
+            let mut constants = [0u8; VIEW];
+            if (bytes as usize) < VIEW || !r.space.read(r.space.title_address(address), constants.as_mut_ptr(), VIEW as u64) {
+                return;
+            }
+            let Some(view) = View::of(&constants) else { return };
+            let frame = r.space.frames();
+            let depth = if drawn {
+                self.bound_depth()
+            } else {
+                match self.says(pipe, DEPTH.0, DEPTH.1) {
+                    Some(Says::Shader { resource, .. }) => r.textures.get(resource.object),
+                    _ => None,
+                }
+            };
+            let Some(depth) = depth else { return };
+            let picture = if draw {
+                let viewport: [u32; 6] = get(self.ctx() + super::engine::at::VIEWPORT);
+                [viewport[2], viewport[3]].map(|v| f32::from_bits(v).round() as u32)
+            } else {
+                size(&depth)
+            };
+            let mut told = held(&TOLD);
+            keep(&mut told.cameras, Camera { frame, depth: depth.id, size: picture, drawn, view });
+        }
+    }
 }
 
-// ---- What there is for a picture ------------------------------------------------------------------------------------------------------------
+/// Returns the latest G-Buffer normal texture (`Surfaces.textures[1]`, RGBA8 oct-encoded `.yzw`) and
+/// matching camera [`View`] for Standalone RTAO.
+pub(super) fn latest_normal_and_view(depth_id: u32, render: [u32; 2], now: u64) -> Option<(Arc<Tex>, View)> {
+    let told = held(&TOLD);
+    let surfaces = told
+        .surfaces
+        .iter()
+        .rev()
+        .find(|s| s.depth == depth_id && s.size == render && now.abs_diff(s.frame) <= FRESH)?;
+    let normal = surfaces.textures[1].upgrade()?;
+    let fits = |c: &&Camera| c.depth == depth_id && c.size == render && now.abs_diff(c.frame) <= FRESH;
+    let view = told
+        .cameras
+        .iter()
+        .rev()
+        .filter(fits)
+        .find(|c| c.drawn)
+        .or_else(|| told.cameras.iter().rev().find(fits))
+        .map(|c| c.view)?;
+    Some((normal, view))
+}
 
 /// What was told so many frames ago still counts: lists of a frame are recorded beside each other, and a picture may come before what is told of it.
 const FRESH: u64 = 12;
