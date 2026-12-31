@@ -1,0 +1,64 @@
+name: Benchmark & Hardware Feedback
+description: Share your FPS, 1% lows, GPU/CPU frame times, and feedback on what can be faster or smoother.
+title: "[Benchmark]: "
+labels: ["benchmark", "feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Hardware data across different GPUs and CPUs directly guides what Solstice VI optimizes next! Press **F3** in-game (or open **Solstice Studio → Benchmark Lab**) to grab your numbers.
+
+  - type: input
+    id: version
+    attributes:
+      label: Solstice VI Release Tag or Commit
+      placeholder: "e.g. v0.33.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: System Specs & Driver
+      placeholder: |
+        - GPU: e.g. RX 7800 XT 16 GB / RTX 4080 16 GB
+        - Driver: e.g. Adrenalin 26.12.1 / NVIDIA 581.xx
+        - CPU: e.g. Ryzen 5 5600 / Core i7-14700K
+        - RAM: e.g. 32 GB DDR5-6000
+        - ReBAR / SAM: Enabled
+        - Resolution & Refresh: e.g. 1440p 165 Hz
+    validations:
+      required: true
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Preset & Upscaler Settings
+      placeholder: |
+        - Preset: e.g. Solstice Quality / Solstice Ultra RT / 80fps No-FG
+        - Upscaler: e.g. FSR 4.1.2 Quality / DLSS Quality
+        - Frame Gen: Off / FSR 3.1.6 2x / DLSS FG
+        - RT Settings: e.g. GI High, Reflections High, RT Shadows Low
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured Performance (FPS, 1% Lows, Frame Times, VRAM)
+      placeholder: |
+        - Scene / Area: e.g. Downtown Vice City daytime driving (5 min)
+        - Avg FPS (Native / FG): e.g. 54 FPS / 108 FG
+        - 1% Low FPS: e.g. 41 FPS
+        - GPU Busy / CPU Frame Time: e.g. 14.8 ms GPU / 11.2 ms CPU
+        - Peak VRAM / RAM: e.g. 11.4 GB VRAM / 19.2 GB RAM
+    validations:
+      required: true
+
+  - type: textarea
+    id: feedback
+    attributes:
+      label: What Felt Great & What Could Be Better?
+      description: Note any stutters, visual quirks, Solstice Studio UX rough edges, or presets you would like to see tuned.
+    validations:
+      required: true

@@ -1,29 +1,37 @@
-# Contributing to darner
+# Contributing to Solstice VI
 
-Thank you for helping improve `darner`! Because this project moves fast across Windows NVIDIA, Windows AMD, and Linux/Proton, please follow these guidelines so maintainers can review and merge your work quickly and safely.
+Thank you for helping push Solstice VI forward! Whether you are profiling a GPU bottleneck, testing on NVIDIA/AMD/Intel hardware, fixing a visual edge case, or polishing Solstice Studio's UI, these rules keep every change clean, bisect-friendly, and safe across platforms.
 
-## Pull Request Rules
-1. **Keep PRs small and focused.** One PR = one bug fix, optimization, or feature. Large multi-feature PRs are hard to bisect and will be asked to split.
-2. **Never break Windows NVIDIA Stable (`main`).** Any AMD-only or Linux/Wine-only workaround must be cleanly vendor-gated (`is_amd()`, `on_wine()`).
-3. **State cache impact honestly.** Any change to `crates/darner-shader/` or `shaders/` invalidates users' compiled shader/pipeline caches — note `NONE`, `PARTIAL`, or `FULL` in the PR template.
-4. **Add tests that fail without the fix, and report real hardware honestly.** Undo the fix and check that the new test fails before you open the PR. Always run:
-   ```pwsh
-   cargo test --workspace
-   cargo check --workspace --features diagnostics
-   cargo build --release -p darner
+## Pull request rules
+
+1. **Keep PRs focused.** One PR = one clear bug fix, optimization, or feature. Split unrelated refactors so regressions stay easy to bisect.
+2. **Never break other GPU vendors or platforms.** Gate AMD-only workarounds behind `is_amd()`, Zen-specific CPU patches behind CPUID vendor/family checks, and Wine/Proton workarounds behind `on_wine()`.
+3. **State shader & pipeline cache impact honestly.** Changes to `crates/darner-shader/` or `shaders/` can invalidate cached packs or PSOs — state `NONE`, `PARTIAL`, or `FULL` clearly in the PR template.
+4. **Add tests and report real hardware honestly.** Write a unit or regression test that fails without your fix, run the relevant suites, and clearly state whether your change was tested in-game (listing GPU, CPU, driver, OS, and preset) or unit-tested only:
+   ```powershell
+   # Repo map & shader/pack checks
+   cargo test -p darner-core --test repo_map
+   cargo test -p darner-shader --lib
+   cargo test -p darner-pack --lib
+
+   # Native runtime unit tests
+   Push-Location native
+   cargo test -p darner-pc --lib -- --test-threads=1
+   Pop-Location
+
+   # Solstice Launcher & Solstice Studio tests
+   Push-Location apps\solstice-launcher
+   cargo test
+   Pop-Location
+   python -m unittest discover -s apps\solstice-studio\tests -v
    ```
-   Clearly state whether a change was tested in-game (and on which GPU/driver/OS) or unit-tested only.
-5. **Respect `blobs.rs` scoping.** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).
-6. **Zero copyrighted or binary files.** Never commit `.exe`, `.dll`, `.pdb`, game files, dumps, keys, or piracy/repack links. All contributions are licensed under **GPL-3.0-or-later**.
-7. **Keep `MAP.md` current.** A PR that adds, moves or removes a crate, folder or doc updates `MAP.md` in the same PR; `crates/darner-core/tests/repo_map.rs` checks it.
+5. **Respect `blobs.rs` PSO scoping.** Native Windows PSO blobs must remain scoped by adapter, driver version, and PIX mode.
+6. **Zero copyrighted files, binaries, or personal paths.** Never commit `.exe`, `.dll`, `.pdb`, `.rpf`, `render.pack`, game assets, keys, saves, or hardcoded local drive paths (`C:\Users\...`, `W:\...`). Use environment variables (`SOLSTICE_*` / `DARNER_*`) for optional local test fixtures.
+7. **Keep `MAP.md` current.** Adding, moving, or removing a crate, app, tool, top-level `.md`, or `docs/*.md` file requires updating [MAP.md](MAP.md) in the same PR (`crates/darner-core/tests/repo_map.rs` enforces it).
+8. **Preserve license & upstream credits.** All contributions are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). Any ported idea, address, or patch from another open-source project must be credited in [NOTICE.md](NOTICE.md) and [CREDITS.md](CREDITS.md) (keeping GPL-3.0 §7(b) attribution notices intact).
 
-## Becoming a Triage or Subsystem Maintainer
-Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:
-1. **Triage role:** label issues, request missing `zip-logs`, close verified duplicates.
-2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). There is no CI, so every merge to `main` needs a PR review and the checks in Rule 4 run by hand; release tags (`v*`) remain repository-admin only.
+## High-impact ways to help right now
 
-### Maintainer Triage Queues
-Filter by label on https://git.gtahub.st/TrustNo1/Darner (the labels are explained in #698):
-- **Pull requests waiting for a tester:** the `status/needs-test-report` label
-- **Pull requests ready for review:** the `status/ready-for-review` label
-- **Issues waiting on the reporter:** the `needs-info` and `needs-logs` labels
+- **Submit hardware benchmarks** using the [Benchmark & Feedback template](https://github.com/ira-koze/solstice-vi/issues/new?template=benchmark_report.yml) (especially RDNA 3/4, RTX 30/40/50, and 6–16 core CPUs).
+- **Capture F11 visual forensics bursts** (`burst.json` + `jumpiness_heatmap.png`) whenever you spot shadow swimming, reflection glitches, LOD pop, or FG ghosting.
+- **Test PRs and releases** and comment with `play.log` metrics (`FPS`, `1% low`, GPU/CPU ms, VRAM).

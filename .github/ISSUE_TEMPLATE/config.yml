@@ -1,11 +1,14 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Setup Help & Community Chat (Fluxer)
-    url: https://fluxer.gg/AIsq2bg7
-    about: Ask general installation, controls, or tuning questions on Fluxer before opening an issue.
+  - name: Setup & Build Guide
+    url: https://github.com/ira-koze/solstice-vi/blob/main/docs/SETUP.md
+    about: Check hardware prerequisites (ReBAR/SAM), FSR/DLSS setup, and Solstice Studio install steps first.
   - name: Troubleshooting & Crash Guide
-    url: https://git.gtahub.st/TrustNo1/Darner/src/branch/main/docs/troubleshooting-and-crashes.md
-    about: Check known errors (0x887A0005/0006, exit codes, black world, audio, cache) first.
-  - name: Frequently Asked Questions
-    url: https://git.gtahub.st/TrustNo1/Darner/src/branch/main/docs/faq.md
-    about: Read the FAQ for common questions on saves, performance, upscalers, and updates.
+    url: https://github.com/ira-koze/solstice-vi/blob/main/docs/troubleshooting-and-crashes.md
+    about: Check known errors (0x887A0005/0006, exit codes, driver timeouts, cache resets) before filing.
+  - name: Support & FAQ
+    url: https://github.com/ira-koze/solstice-vi/blob/main/SUPPORT.md
+    about: Find where to ask setup questions or share hardware feedback.
+  - name: Report a Security Issue Privately
+    url: https://github.com/ira-koze/solstice-vi/blob/main/SECURITY.md#report-a-security-issue
+    about: Do not post security vulnerabilities or private files in public issues.

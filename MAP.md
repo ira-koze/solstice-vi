@@ -6,21 +6,29 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 
 ## Rules and status
 
-- `AGENTS.md`: rules for contributors and agents. Topics: invariants, issues, duplicates, PR gate, project goals, non-goals, reviews, verdicts, release candidates, Forgejo API.
-- `CONTRIBUTING.md`: PR rules and the checks to run before a PR. Topics: cargo checks, tests, platform gating, cache impact, maintainers, triage queues.
-- `.github/PULL_REQUEST_TEMPLATE.md`: the PR description form. Topics: should this land, cache impact, evidence, testing boxes.
-- `.github/ISSUE_TEMPLATE/`: issue forms. Topics: bug report form, feature request form.
-- `.github/CODEOWNERS`: who reviews which paths. Topics: code owners, reviewers, admin-only paths.
-- `CARRY.md`: earlier Darner features still to bring to `base-next`. Topics: port PRs, carry list, switches.
+- `AGENTS.md`: rules for contributors and agents. Topics: invariants, issues, duplicates, PR gate, project goals, non-goals, reviews, verdicts, release candidates.
+- `CONTRIBUTING.md`: PR rules and the checks to run before a PR. Topics: cargo checks, tests, platform gating, cache impact, hygiene.
+- `.github/PULL_REQUEST_TEMPLATE.md`: the PR description form. Topics: cache impact, evidence, testing boxes, hygiene.
+- `.github/ISSUE_TEMPLATE/`: issue forms. Topics: bug report form, benchmark feedback form, feature request form.
+- `.github/CODEOWNERS`: who reviews which paths. Topics: code owners, reviewers.
+- `.github/FUNDING.yml`: optional Ko-fi sponsorship link. Topics: funding, sponsorship.
+- `.github/workflows/ci-verify.yml`: CI verification workflow. Topics: GitHub Actions, Solstice Studio tests, MAP.md check, hygiene.
+- `CARRY.md`: earlier Darner features brought to `base-next`. Topics: port PRs, carry list, switches.
 - `PARITY.md`: checks before `base-next` replaces `main`. Topics: parity checklist, switch-over.
-- `README.md`: overview and building from source. Topics: build, runtime files, Agility SDK, DLSS, FSR, SDL3, data and cache folders, licence.
-- `NOTICE.md`: upstream projects and licences. Topics: licence, upstream, attribution.
-- `CREDITS.md`: contributors. Topics: credits, authors.
+- `README.md`: Solstice VI overview, quick start, presets, and highlights. Topics: download, quick start, presets, Solstice Studio, FAQ, licence.
+- `ROADMAP.md`: Wave 33 release status, community testing priorities, and Wave 1–33 history. Topics: roadmap, milestones, benchmarks, wave history.
+- `SECURITY.md`: safety boundaries, loopback/allowlist guarantees, and private vulnerability reporting. Topics: security, privacy, boundaries, legal.
+- `SUPPORT.md`: how to get setup help, triage crashes, or submit F11 forensics and FPS benchmarks. Topics: support, troubleshooting, feedback.
+- `NOTICE.md`: upstream projects and licences. Topics: licence, upstream, attribution, Solstice VI Wave 1–33 credits.
+- `CREDITS.md`: contributors and Solstice VI ecosystem credits. Topics: credits, authors, 34-mod catalog.
 - `THIRD-PARTY-NOTICES.md`: licence texts for code adapted from other projects. Topics: licence, BCPack BC2, attribution.
 
 ## Code
 
 - `apps/darner/`: the `darner` command and app. Topics: commands, start, preload, F1 rows, profiles, mods, translate, zip-logs, play log, update check, SDK downloads.
+- `apps/solstice-launcher/`: native Win32 WebView2 desktop launcher (`Solstice-Launcher.exe`). Topics: desktop shell, WebView2, Explorer allowlist, loopback handoff.
+- `apps/solstice-studio/`: zero-dependency Python 3.10+ local desktop studio & Mod Forge. Topics: presets, VRAM budget, Mod Forge, ViceRPF, Saves Vault, Benchmark Lab, Crash Doctor.
+- `crates/darner-archive/`: console archive reader and inspection helpers. Topics: archives, RPF, container parsing.
 - `crates/darner-core/`: shared plumbing. Topics: config, user folders, cache folders, source-tree guard, logging, switches, switch registry, locales loading, supersampling, run info.
 - `crates/darner-coop/`: F1 > Online's multiplayer, Menyoo DX12's co-op engine. Topics: online, co-op, sessions, players, chat.
 - `crates/darner-formats/`: console data formats. Topics: texture layouts, tiling, compressed textures, audio codecs.
@@ -30,12 +38,15 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 - `crates/darner-loader/`: runs the title's x86-64 image in-process. Topics: loading, relocation, imports, thunks, TLS, threads, title patches, detours, crash handling.
 - `crates/darner-mp/`: the multiplayer wire protocol and sync engine. Topics: online, protocol, synchronisation.
 - `crates/darner-mp-relay/`: the room-code relay and hole-punching server. Topics: online, room codes, relay, NAT.
+- `crates/darner-pack/`: card-matched native DXIL shader pack builder (`render.pack`, `render.raw.pack`). Topics: native pack, amd-64-rdna2, Wave64, CONVERTER.
 - `crates/darner-pe/`: PE32+ image reading. Topics: PE layout, sections, imports, import libraries.
 - `crates/darner-pipeline/`: offline conversion of game data. Topics: asset conversion, conversion cache.
-- `crates/darner-shader/`: shader translation. Topics: DXBC, DXIL, translator, rules by hash, shader cache key, cache invalidation.
+- `crates/darner-shader/`: shader translation. Topics: DXBC, DXIL, translator, rules by hash, shader cache key, cache invalidation, Wave64, RDNA 2.
 - `crates/darner-tracy/`: profiler hooks. Topics: Tracy, profiling, zones.
+- `native/`: direct in-process Windows DirectX 12 native runtime (`darner_native.dll`, `darner-native.exe`) and TrueKeys KBM (`native/truekeys/`). Topics: native renderer, 4-way lighting split, spins, masked stores, OpenSix VFS, F1/F3/F4/F11.
 - `shaders/`: replacement shaders. Topics: replacement HLSL, shaders by hash.
 - `locales/`: translated UI strings. Topics: translations, languages, i18n.
+- `scripts/`: portable Windows readiness and helper scripts. Topics: readiness check, ReBAR, SDK verification.
 
 ## Tools
 
@@ -51,7 +62,10 @@ A PR that adds, moves or removes a crate, app, tool, top-level doc or `docs/` pa
 
 ## Player and developer docs
 
-- `docs/setup-and-quickstart.md`: Windows setup. Topics: install, folders, consoles, laptop GPU, save migration.
+- `docs/SETUP.md`: Solstice VI release install, SDK fetch, Solstice Studio setup, and building from source. Topics: install, FSR, DLSS, Agility SDK, build, hotkeys.
+- `docs/ARCHITECTURE.md`: workspace layout and rendering/CPU/VFS engineering overview. Topics: architecture, lighting split, RDNA 2, OpenSix, F11 forensics.
+- `docs/images/`: README cover art and visual assets. Topics: cover art, GitHub presentation.
+- `docs/setup-and-quickstart.md`: upstream Windows setup notes. Topics: install, folders, consoles, laptop GPU, save migration.
 - `docs/linux-proton.md`: playing through Steam on Linux. Topics: Proton, Steam, Steam Deck.
 - `docs/building-on-linux.md`: building and testing on Linux. Topics: cargo-xwin, cross-compile, Wine tests.
 - `docs/releases.md`: releases. Topics: what a release is, downloads, release names, updating, update notice, bug reports, zip-logs.

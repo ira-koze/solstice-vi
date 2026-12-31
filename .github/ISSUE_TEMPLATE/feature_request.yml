@@ -1,32 +1,44 @@
-name: Feature / QoL Request
-description: Suggest an improvement, setting, or quality-of-life feature.
+name: Feature Request / Optimization Idea
+description: Suggest a performance optimization, rendering improvement, preset, or Solstice Studio UX enhancement.
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Rendering / Shaders / Ray Tracing
+        - CPU Scheduling / Frame Pacing
+        - Upscaling / Frame Generation
+        - Solstice Studio / WebView2 Launcher UX
+        - Mod Forge / OpenSix / ViceRPF
+        - In-Game F1 / F3 / F4 / F11 Tools
+        - Controls / TrueKeys / Gamepad
+        - Documentation / Setup
+    validations:
+      required: true
+
   - type: textarea
     id: problem
     attributes:
-      label: Problem or Motivation
-      description: What limitation or annoyance does this solve?
+      label: Problem or Opportunity
+      description: What bottleneck, limitation, or rough edge does this solve?
     validations:
       required: true
 
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed Solution
-      description: Describe the option, env var, F10 menu row, or behavior you want (and whether it should be opt-in).
+      label: Proposed Solution or Reference
+      description: Describe the approach, relevant telemetry, or any open-source reference/paper (GPL/MIT-compatible).
     validations:
       required: true
 
-  - type: dropdown
-    id: scope
+  - type: checkboxes
+    id: checks
     attributes:
-      label: Target Platform
+      label: Boundaries
       options:
-        - All platforms
-        - Windows (NVIDIA)
-        - Windows (AMD)
-        - Linux / Proton / SteamOS
-    validations:
-      required: true
+        - label: This request does not ask to bundle copyrighted game files, keys, or piracy links.
+          required: true

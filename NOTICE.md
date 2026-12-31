@@ -114,6 +114,22 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 
 Darner's own contributors are in the git history.
 
+## Solstice VI Additions (Waves 1–33)
+
+Solstice VI (`github.com/ira-koze/solstice-vi`) builds directly on Darner (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later) and Hustler (`git.gtahub.st/skodar/CoinTosser`, GPL-3.0-or-later) and incorporates findings, patches, and architectural ports from the following open-source projects (all credited in [CREDITS.md](CREDITS.md) and in-game F1 > Credits):
+
+- **hustler-amd** by Macko (`git.gtahub.st/Macko/hustler-amd`, GPL-3.0-or-later): surgical AMD RDNA 2 conformance (`PerUav` coherence, `FINITE_PRODUCTS`, Wave64 shader lowering), FSR 3.1.6 Frame Generation slot isolation (`between_car`), double-pane glass normal unification (`panes`), and lifted FPS cap.
+- **VCRR** by sh4rron (`github.com/sh4rron/vcrr`, GPL-3.0-or-later): settled-PSO `AtomicPtr` fast-path, per-list CBV raw-SRV dedup, 32-entry batched descriptor seqlock gathers, hoisted bind plan, full-res reflection grid guard, and 30-frame FG hitch recovery.
+- **clancy-larp** by ka1qux / middwestindigo (`github.com/ka1qux/clancy-larp`, GPL-3.0-or-later): 16-thread `job_share`, `559d` shadow LDS barrier fix, unaligned 16-byte CBV raw reads, vacated typed null-UAV preservation, FG multiplier drain/pause, lock-elided texture snapshots, spilled-RT `MakeResident`, `tree_quality` & `child_guard`, and StickyKeys suppression.
+- **tequila** (`github.com/recompdev/tequila`, GPL-3.0-or-later; `fast_startup` 1.2.0 by Zlizz3R, MIT), **larp-more-better**, and **cuddlyblanket/larp-frontier** (GPL-3.0-or-later): 4-way Lighting Split + Dynamic LPT Scheduler (`engine/split.rs`, `PopCredit::InheritInitial`), AMD Zen 1–4 `masked_stores` (`LAMPS` & `BATCHES`), TTAS+`PAUSE` critical-section & MPMC `QueuePop` spin fixes (`engine/spins.rs`), 262k GPU/draw `release_lists`, 4× `job_room` / `object_room`, matching null SRV/UAV descriptors, 8-way sharded MRU PSO lookup, driver-dropped slow-PSO self-heal, 16× AF static samplers, FG `vblanks` disengage, `fast_startup` + in-memory `shaders.rpf`, 10m `tree_fade`, truncated `D3DSCache` check, and severe-hole compaction.
+- **EngineHook** (`dfd0ad8`) & **Coroq / Rum** (`f0fef15e`, `37a5c331a0`): AMD Zen 1–4 `vpmaskmovd` batch-list store replacement (`BATCHES`) and 262,144 release-list sizing.
+- **Water** by WaterFB (`github.com/WaterFB/Water`, GPL-3.0-or-later): default-on `ALLOW_TEARING` MPO Independent Flip VRR policy for FSR & XeSS Frame Generation.
+- **larp-nerr** by Nerr (`git.gtahub.st/Nerr/larp-nerr`, GPL-3.0-or-later): O(1) SM 6.5 `WaveMatch` ray-binning histograms and 5-queue vector-clock submit wait elision.
+- **PengVIn** (`0.3.3`, GPL-3.0-or-later): AVX2/FMA/POPCNT native-job accelerators and distance-scaled Fast Simulation architecture.
+- **Mothercore** by ERROR890 (`motherforge/mothercore`, GPL-3.0-or-later): task-graph `join_wake`, AVX2+FMA `occlusion` rasterizer, `driver_threads` core isolation, and longest-first `phaseorder` render scheduling.
+- **OpenSix** (`opensix.org` / `github.com/mybugga/OpenSix`, GPL-3.0-or-later): `O6LITE1` zero-copy virtual archive tail specification (`opensix_vfs.rs`, `opensix_lite.rs`).
+- **ViceHook**, **vicerpf** by 0x000NULL (`github.com/0x000NULL/vicehook`, `github.com/0x000NULL/vicerpf`), **VISE** by letilav0 (`github.com/letilav0/VISE`), **Kerosene** by ACDevkit (`github.com/ACDevkit/Kerosene`), and **worldsmith by worldsmithh** (`git.gtahub.st/WorldSmith/WorldSmithTrainerVI`): script-hook / true add-on vehicle integration, weapon inventory (`Fit::SwapRemove` / `SET_WEAPONS_ENABLED`), Criminal Profile / Temper natives, and F4 Native Trainer research.
+
 ## Third-party files not in this repository
 
 These are redistributable SDK files that a release package supplies; each stays under its own licence:

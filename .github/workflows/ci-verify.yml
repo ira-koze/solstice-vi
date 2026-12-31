@@ -1,0 +1,105 @@
+name: Verify Studio & Repo Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Studio Tests, Locales & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Solstice Studio unit & API security tests
+        run: python3 -m unittest discover -s apps/solstice-studio/tests -v
+
+      - name: Verify MAP.md, JSON schemas, and repo hygiene
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(".")
+
+          # 1. Verify all JSON catalogs & 12 locale dictionaries parse cleanly
+          json_files = list((root / "locales").glob("*.json")) + [
+              root / "apps/solstice-studio/catalog/mods.json",
+          ]
+          for jf in json_files:
+              data = json.loads(jf.read_text(encoding="utf-8"))
+              assert data, f"Empty JSON file: {jf}"
+          print(f"[OK] Validated {len(json_files)} JSON files")
+
+          # 2. Mirror crates/darner-core/tests/repo_map.rs check
+          map_text = (root / "MAP.md").read_text(encoding="utf-8")
+          mapped = set()
+          for line in map_text.splitlines():
+              if line.startswith("- `") and "`:" in line:
+                  mapped.add(line[3:].split("`:", 1)[0])
+
+          required = set()
+          for parent in ("crates", "apps"):
+              for child in sorted((root / parent).iterdir()):
+                  if child.is_dir() and (child / "Cargo.toml").is_file():
+                      required.add(f"{parent}/{child.name}/")
+          for child in sorted((root / "tools").iterdir()):
+              required.add(f"tools/{child.name}/" if child.is_dir() else f"tools/{child.name}")
+          for child in sorted((root / "docs").iterdir()):
+              if child.is_file() and child.suffix == ".md":
+                  required.add(f"docs/{child.name}")
+          for child in sorted(root.iterdir()):
+              if child.is_file() and child.suffix == ".md" and child.name != "MAP.md":
+                  required.add(child.name)
+
+          missing = sorted(required - mapped)
+          gone = sorted(
+              p for p in mapped
+              if (p.endswith("/") and not (root / p[:-1]).is_dir())
+              or (not p.endswith("/") and not (root / p).is_file())
+          )
+          assert not missing, f"Paths missing from MAP.md: {missing}"
+          assert not gone, f"MAP.md points to missing paths: {gone}"
+          print(f"[OK] MAP.md covers all {len(required)} required paths ({len(mapped)} total mapped)")
+
+          # 3. Verify zero forbidden binaries, game archives, or personal paths
+          forbidden_ext = {".exe", ".dll", ".pdb", ".rpf", ".pack", ".o6tail", ".o6meta", ".pyc"}
+          personal_pat = re.compile(r"(?i)(C:\\Users\\koze|W:\\GTA6|CYBERLEEK|D:\\vodka-cache)")
+          bad_files = []
+          personal_hits = []
+          for dp, dn, fns in os.walk(root):
+              dn[:] = [d for d in dn if d not in (".git", "target", "__pycache__")]
+              for fn in fns:
+                  p = Path(dp) / fn
+                  rel = p.relative_to(root).as_posix()
+                  if p.suffix.lower() in forbidden_ext:
+                      bad_files.append(rel)
+                      continue
+                  if rel == ".github/workflows/ci-verify.yml":
+                      continue
+                  if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".ico", ".bin", ".lock"}:
+                      continue
+                  try:
+                      txt = p.read_text(encoding="utf-8", errors="ignore")
+                  except OSError:
+                      continue
+                  if personal_pat.search(txt):
+                      personal_hits.append(rel)
+
+          assert not bad_files, f"Forbidden binary/archive files tracked: {bad_files}"
+          assert not personal_hits, f"Personal/local drive paths found in: {personal_hits}"
+          print("[OK] Hygiene scan passed (0 forbidden files, 0 personal paths)")
+          PY

@@ -1,66 +1,84 @@
-# Darner
+<h1><a href="https://github.com/ira-koze/solstice-vi/releases/latest"><picture><source media="(max-width: 600px)" srcset="docs/images/cover-small.jpg"><img src="docs/images/cover.jpg" width="100%" alt="Solstice VI — Open-Source Native DirectX 12 Runtime, AMD RDNA 2 &amp; Zen 4 Optimizations, and Solstice Studio"></picture></a></h1>
 
-Darner runs an Xbox Series title natively on Windows from files you supply: the title's own x86-64 code runs on the PC, and the console's system and graphics are provided by Darner.
+<p align="center">
+  <a href="https://github.com/ira-koze/solstice-vi/releases/latest"><strong>Download</strong></a> &nbsp;·&nbsp;
+  <a href="docs/SETUP.md"><strong>Setup</strong></a> &nbsp;·&nbsp;
+  <a href="#choose-a-preset"><strong>Presets</strong></a> &nbsp;·&nbsp;
+  <a href="docs/ARCHITECTURE.md"><strong>Architecture</strong></a> &nbsp;·&nbsp;
+  <a href="ROADMAP.md"><strong>Roadmap</strong></a> &nbsp;·&nbsp;
+  <a href="CREDITS.md"><strong>Credits</strong></a>
+</p>
 
-**This repository contains no game files, code or assets.** You need your own copy of the game. Darner is not affiliated with or endorsed by the game's developer or publisher.
+Run your own copy of the Xbox Series title natively on Windows with a **direct DirectX 12 renderer**, **4-way parallel lighting & zero spin-poll CPU scheduling**, **AMD RDNA 2 & Zen 4 optimizations**, and the **Solstice Studio** desktop launcher and Mod Forge. Solstice VI is free and open source under GPL-3.0.
 
-> **Branch `base-next`:** Darner on its new base. It is being set up and has no release yet. Releases and support for players stay on `main` until it switches. See [CARRY.md](CARRY.md) for the features still to bring over and [PARITY.md](PARITY.md) for the checks before the switch.
+**For Windows 10/11 x64 with a DirectX 12 GPU and Resizable BAR / AMD SAM enabled.** You supply your own Xbox Series title files (`game_scarlett_master.exe` and archives).
 
-- Help and bug reports: the Darner Fluxer server and the repository's issues (attach `darner zip-logs`).
+> [!WARNING]
+> **This repository contains no copyrighted game files, archives, shaders, keys, or saves.** Solstice VI is an independent open-source project built on [Darner](https://git.gtahub.st/TrustNo1/Darner) and [Hustler](https://git.gtahub.st/skodar/CoinTosser), and is not affiliated with or endorsed by the title's developer or publisher. Use at your own risk. [Safety & security](SECURITY.md)
 
-## Documentation
+## Quick start
 
-| Guide | What it covers |
-|---|---|
-| [Setup and save migration](docs/setup-and-quickstart.md) | Folder layout, `nv-profile`, `series-s` / `series-x`, laptop GPU choice, save transfers |
-| [Troubleshooting](docs/troubleshooting-and-crashes.md) | Exit codes and crash offsets |
-| [Controls and input](docs/controls-and-input.md) | Mouse and keyboard, DualSense, `controls.ini`, `mods\` |
-| [Achievements](docs/achievements.md) | Unlock notices, the pause menu's Achievements and Darner menu entries, saved progress |
-| [FAQ](docs/faq.md) | Common questions |
-| [Switches](docs/environment-variables.md) | Every `darner.exe` command and `DARNER_*` switch |
+1. **[Download the latest release](https://github.com/ira-koze/solstice-vi/releases/latest)** (`Solstice-VI-v0.33.0-win64.zip`) and extract it to a short folder path (for example `D:\Solstice-VI`).
+2. **Fetch redistributable GPU SDKs and point to your game folder.** Run `darner.exe get-fsr` (AMD/universal FSR) or `darner.exe get-dlss` (NVIDIA DLSS), then set `SOLSTICE_GAME_DIR` (or create a local `solstice_paths.json`) pointing to the folder containing your supplied `game_scarlett_master.exe`.
+3. **Open Solstice Studio.** Double-click `Solstice-Launcher.exe` (or `Launch-Solstice-Studio.cmd`), pick a preset, verify hardware readiness (`scripts/check-ready.ps1`), and click **Launch**. First launch compiles a card-matched shader pack once so gameplay runs stutter-free.
 
-## Folders
+[Full setup & build guide](docs/SETUP.md) · [Troubleshooting & crashes](docs/troubleshooting-and-crashes.md) · [Controls & input](docs/controls-and-input.md)
 
-- Saves and settings: `%LOCALAPPDATA%\darner\data` (the same place as earlier Darner builds, so saves carry over).
-- Caches: `%LOCALAPPDATA%\darner\cache-next`. This is not `cache`, because earlier Darner builds keep other formats there.
+## Choose a preset
 
-## Building from Source
+| Preset | Target experience | Key defaults |
+| --- | --- | --- |
+| **Solstice Quality** | Balanced 1080p/1440p native crispness without frame-gen latency | FSR 4.1.2 Quality, RCAS 0.2, 16× AF, GI & Reflections Medium, RT Shadows Low, FG Off |
+| **80fps No-FG** | High-framerate responsiveness with zero frame-gen ghosting | FSR 4.1.2 Balanced, full-res texture streaming boost, GI/Reflections Medium, FG Off |
+| **Solstice Ultra RT** | Maximum ray-traced lighting and reflection fidelity | FSR 4.1.2 Ultra Quality, GI & Reflections High, RT Dir Medium / Local Low, FG Off |
+| **FSR Frame Gen** | High-refresh FreeSync / G-Sync smoothness | FSR 4.1.2 Ultra Quality + FSR 3.1.6 2× Frame Gen (4-slot ring + MPO VRR tearing) |
+| **Native AA** | Zero upscaling softness at native output resolution | FSR 4.1.2 Native AA (100% render scale), GI & Reflections High, FG Off |
+| **Safe Bisect** | Minimal-surface diagnostic profile for isolating driver or visual bugs | Conservative shader/render toggles + DRED fault breadcrumbs enabled |
 
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+> Standard console profiles (`series-s`, `series-x`, `ps5-pro`) and all live settings remain editable in-game from **F1 (Control Center)** without restarting.
 
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo test --workspace
-cargo build --release -p darner
-# Then run target\release\darner.exe where it is, or copy it beside the release darner.exe you play with
-```
+## What's inside (Wave 33)
 
-### Running a source build in place
+| Area | Highlights |
+| --- | --- |
+| **CPU & Threading** | 4-way parallel lighting split with dynamic LPT scheduling (`PopCredit::InheritInitial`), `JOB_LOOK=0` zero spin-poll on `<= 16`-thread CPUs, TTAS+`PAUSE` critical-section & MPMC queue spin fixes, Zen 1–4 `vpmaskmovd` masked-store replacements, and 262k GPU/draw release lists (`4×` job & object rooms). |
+| **DirectX 12 & RDNA 2** | Native shader pack compiler (`CONVERTER=11`), Wave64 conformance (`PerUav` coherence, `FINITE_PRODUCTS`), 8-way sharded MRU PSO lookup + `AtomicPtr` fast-path, `ExecuteIndirect` mesh multidraw & batched BVH unpack, 16× AF embedded static samplers, and MPO `ALLOW_TEARING` VRR flip policy. |
+| **Upscaling & Frame Gen** | FSR 4.1.2 upscaling, FSR 3.1.6 2× Frame Generation (`between_car` ghost/foot-shadow isolation + 30-frame hitch recovery), NVIDIA DLSS / Ray Reconstruction / Frame Warp support, and `fast_startup` in-memory `shaders.rpf`. |
+| **Solstice Studio** | Native WebView2 desktop launcher (`Solstice-Launcher.exe`) + zero-dependency Python 3.10+ loopback backend (`127.0.0.1`) with live VRAM budget estimator, Mod Forge (34 indexed community mods), ViceRPF true add-on vehicle manager, Saves Vault, Benchmark Lab, and Crash Doctor. |
+| **In-Game Tools** | **F1** Control Center (12 locales), **F3** Telemetry & Frame-Pacing HUD, **F4** Native Trainer (Vehicle Showroom, Garage, Weapons, Bookmarks, Criminal Profile), **F11** 12-Frame Visual Forensics Burst & Temporal Jumpiness Heatmap, and **TrueKeys** native KBM controls. |
 
-`cargo build --release -p darner` makes `target\release\darner.exe` and compiles the replacement shaders into `target\shader-replace\`, which `target\release\darner.exe` finds on its own. The other runtime files are redistributable SDK files that are not in this repository. Releases are a single `darner.exe` (there is no package with a `bin\` folder): the release exe carries the D3D12 runtime and writes it to `D3D12\` beside itself on its first start, and offers NVIDIA's and AMD's files (`darner get-dlss`, `darner get-fsr`) when they are missing. The easiest way to give a source build all of them is to run a release `darner.exe` once in a folder, then put the source build's `darner.exe` in that folder. To run `target\release\darner.exe` where it was built, give it each piece:
+## Common questions
 
-| Runtime piece | Where `darner.exe` looks | For `target\release\darner.exe` |
-|---|---|---|
-| Replacement shaders | `DARNER_SHADER_REPLACE`, else in a build tree its `target\shader-replace`, else the set the exe carries (a `shader-replace\` folder beside a release `darner.exe` is not used) | Nothing to do: `target\release\darner.exe` finds `target\shader-replace` on its own (#1897). With a custom `CARGO_TARGET_DIR`, set `DARNER_SHADER_REPLACE` to that folder's `shader-replace`. Do not point it at `shaders\replace\`: those are the HLSL sources, and every file there is refused. |
-| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside `darner.exe` | Copy the `D3D12\` folder a release `darner.exe` wrote beside itself to `target\release\D3D12\`, or take `D3D12Core.dll` and `d3d12SDKLayers.dll` from `build\native\bin\x64\` of the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) (the version `apps/darner/src/agility.rs` asks for). Without it, darner runs on Windows' own D3D12 runtime, logs `D3D12 runtime: asking Windows for SDK version ... (no D3D12\D3D12Core.dll beside darner.exe)`, byte-offset buffer views are off, and DLSS 5 is refused (F1 says the D3D12 folder is missing). |
-| DLSS | `DARNER_DLSS_PATH`, else `dlss\` beside `darner.exe` | Run `darner get-dlss` (it fetches NVIDIA's files), or copy a `dlss\` folder you already have to `target\release\dlss\`, or set `DARNER_DLSS_PATH` to it. For `DARNER_RR=1` (Ray Reconstruction), keep `nvngx_dlssd.dll` in the same folder (`darner get-dlss` fetches it); note that `DARNER_RR=1` disables the title's reflection denoisers at startup, so any frame that falls back to DLSS Super Resolution has undenoised reflections. |
-| FSR | `DARNER_FSR_PATH`, else `fsr\` beside `darner.exe` | Run `darner get-fsr` (it fetches AMD's files), or copy an `fsr\` folder you already have to `target\release\fsr\`, or set `DARNER_FSR_PATH` to it. With neither, FSR is unavailable. |
-| SDL3 (pads, optional) | `DARNER_SDL_PATH`'s folder, else `SDL3.dll` beside `darner.exe` | Not in the release exe. If you want it (Switch Pro, 8BitDo and generic pads), take `SDL3.dll` from an official SDL 3.4.x or newer Windows x64 release, as in [controls-and-input.md §3](docs/controls-and-input.md#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads). Put it in `target\release\`, or set `DARNER_SDL_PATH` to its folder. A DualSense read through SDL gets no adaptive triggers or light bar effects. Without it, darner's own backend reads XInput pads and DualSense / DualShock 4 pads over HID. By default it reads the PlayStation pads only while no XInput pad is connected. `DARNER_DUALSENSE=1` reads both kinds, and `DARNER_DUALSENSE=0` reads no PlayStation pad. |
+<details>
+<summary>Do I need to build from source to try Solstice VI?</summary>
 
-`darner.exe` links the Visual C++ runtime dynamically (it imports `MSVCP140.dll` and `VCRUNTIME140.dll`). Copied to a PC without the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe), it will not start, so install that there first.
+No. Download the ready-to-run Windows package from [Releases](https://github.com/ira-koze/solstice-vi/releases/latest), supply your own Xbox Series title directory, and run `darner.exe get-fsr` or `darner.exe get-dlss`. Building from source only requires Rust stable, Visual Studio 2022 C++ Build Tools, and the Windows 10/11 SDK (`dxc.exe`) — see [docs/SETUP.md](docs/SETUP.md#building-from-source).
 
-With no DLSS or FSR folder, nothing answers the title's upscaler and its own path runs; on NVIDIA with `series-s` that path can leave the 3D scene black (#81). Give darner the `dlss\` folder (or `DARNER_UPSCALER=dlss` with `DARNER_DLSS_PATH`) before reporting a black picture from a source build.
+</details>
 
-A launch from the repository root, in PowerShell:
+<details>
+<summary>Does Solstice VI work on both AMD and NVIDIA GPUs?</summary>
 
-```powershell
-$env:DARNER_DLSS_PATH = 'C:\path\to\dlss'      # folder with nvngx_dlss.dll
-$env:DARNER_UPSCALER  = 'dlss'
-& .\target\release\darner.exe run "C:\path\to\game_scarlett_master.exe" --execute --console series-s
-```
+Yes. While many of Solstice VI's shader and memory tuning waves were profiled heavily on AMD RDNA 2 (`RX 6950 XT`) and Ryzen Zen 4 (`7800X3D`), all AMD-specific lowering is cleanly vendor-gated (`is_amd()`) so NVIDIA (DLSS, Ray Reconstruction, Reflex, Frame Warp) and Intel GPUs continue working on the same build. Community benchmarks across RTX 30/40/50, RDNA 3/4, and 6–16 core CPUs are very welcome via the [Benchmark & Feedback form](https://github.com/ira-koze/solstice-vi/issues/new/choose).
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for PR rules.
+</details>
 
-## Licence and credits
+<details>
+<summary>Why does the first launch build a shader pack?</summary>
 
-Darner is licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)). Its sources and upstream projects are credited in [NOTICE.md](NOTICE.md), and everyone who has helped in [CREDITS.md](CREDITS.md).
+Solstice VI recompiles console shaders once into a card-matched local `native\render.pack` DXIL pack and pre-warms D3D12 pipelines (`render.pipelines`) for your exact GPU and driver version. Subsequent launches load cached pipelines in seconds instead of stuttering during gameplay.
+
+</details>
+
+<details>
+<summary>How do I report a crash, visual bug, or FPS result?</summary>
+
+Run `darner.exe zip-logs` (or press **F11** in-game to capture a 12-frame forensics burst + `burst.json` heatmap), review your logs to make sure no private paths are exposed, and open a [Bug Report](https://github.com/ira-koze/solstice-vi/issues/new?template=bug_report.yml) or [Benchmark & Feedback report](https://github.com/ira-koze/solstice-vi/issues/new?template=benchmark_report.yml).
+
+</details>
+
+## Project links
+
+[Solstice Studio source](apps/solstice-studio/) · [Native Launcher source](apps/solstice-launcher/) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Get help](SUPPORT.md) · [Report a security issue](SECURITY.md#report-a-security-or-safety-issue)
+
+[GPL-3.0](LICENSE) · [Upstream notices](NOTICE.md) · [Full credits](CREDITS.md) · [Support development on Ko-fi](https://ko-fi.com/hrntirakoze)
